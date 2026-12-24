@@ -58,7 +58,7 @@ export function SourceManagerView({
   const [newGenreInput, setNewGenreInput] = useState('');
 
   // In-app update check state
-  const CURRENT_VERSION = '3.0.0';
+  const CURRENT_VERSION = '3.0.1';
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<{
     status: 'latest' | 'available' | 'error';
