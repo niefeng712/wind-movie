@@ -10,6 +10,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
+import { DEFAULT_GENRES } from '../data/catalog';
 import {
   clearAllLocalData,
   exportBackupJson,
@@ -21,8 +22,10 @@ import type { AppSettings, VodSource, VodSourceType } from '../types/movie';
 
 interface SourceManagerViewProps {
   sources: VodSource[];
+  genres: string[];
   settings: AppSettings;
   onUpdateSources: (sources: VodSource[]) => void;
+  onUpdateGenres: (genres: string[]) => void;
   onUpdateSettings: (settings: AppSettings) => void;
   onRestoreBackup: (payload: BackupPayload) => void;
   onResetAll: () => void;
@@ -37,8 +40,10 @@ const TYPE_LABELS: Record<VodSourceType, string> = {
 
 export function SourceManagerView({
   sources,
+  genres,
   settings,
   onUpdateSources,
+  onUpdateGenres,
   onUpdateSettings,
   onRestoreBackup,
   onResetAll,
@@ -46,6 +51,7 @@ export function SourceManagerView({
   const [probingId, setProbingId] = useState<string | null>(null);
   const [probingAll, setProbingAll] = useState(false);
   const [message, setMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [newGenreInput, setNewGenreInput] = useState('');
 
   // Add source form
   const [showAddForm, setShowAddForm] = useState(false);
@@ -505,8 +511,80 @@ export function SourceManagerView({
         </table>
       </div>
 
+      {/* Genre Taxonomy Management */}
+      <section className="mt-8 rounded-2xl border border-hairline bg-surface p-6">
+        <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+          <div>
+            <h2 className="font-display text-lg font-semibold text-ink">片库类型管理</h2>
+            <p className="mt-1 text-xs text-ink-muted">
+              自定义片库「类型」筛选标签，添加或删除后会实时同步到片库页面参与筛选匹配
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              onUpdateGenres(DEFAULT_GENRES);
+              flash('ok', '已恢复默认类型标签');
+            }}
+            className="cursor-pointer self-start rounded-lg border border-hairline bg-canvas px-3 py-1.5 text-xs font-medium text-ink-muted hover:text-ink sm:self-auto"
+          >
+            恢复默认类型
+          </button>
+        </div>
+
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            const val = newGenreInput.trim();
+            if (!val) return;
+            if (genres.includes(val)) {
+              flash('err', `类型「${val}」已存在`);
+              return;
+            }
+            onUpdateGenres([...genres, val]);
+            setNewGenreInput('');
+            flash('ok', `已添加类型：${val}`);
+          }}
+          className="mt-4 flex flex-wrap items-center gap-2"
+        >
+          <input
+            type="text"
+            value={newGenreInput}
+            onChange={(e) => setNewGenreInput(e.target.value)}
+            placeholder="输入新类型名称（如：武侠、仙侠、传记）"
+            className="w-64 max-w-full rounded-lg border border-hairline bg-canvas px-3 py-2 text-xs text-ink focus:border-accent focus:outline-none"
+          />
+          <button
+            type="submit"
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-accent px-4 py-2 text-xs font-semibold text-accent-ink hover:opacity-90"
+          >
+            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>添加类型</span>
+          </button>
+        </form>
+
+        <div className="mt-4 flex flex-wrap gap-2">
+          {genres.map((g) => (
+            <span
+              key={g}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-canvas px-3 py-1.5 text-xs text-ink"
+            >
+              <span>{g}</span>
+              <button
+                type="button"
+                aria-label={`删除类型 ${g}`}
+                onClick={() => onUpdateGenres(genres.filter((item) => item !== g))}
+                className="cursor-pointer text-ink-subtle transition-colors hover:text-rose-500"
+              >
+                ×
+              </button>
+            </span>
+          ))}
+        </div>
+      </section>
+
       {/* Preferences & Local Backup */}
-      <div className="mt-8 grid grid-cols-1 gap-6 lg:grid-cols-2">
+      <div className="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-2">
         {/* Player & Appearance Settings */}
         <section className="rounded-2xl border border-hairline bg-surface p-6">
           <h2 className="font-display text-lg font-semibold text-ink">播放与外观偏好</h2>

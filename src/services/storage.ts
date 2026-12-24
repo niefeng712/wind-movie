@@ -1,4 +1,4 @@
-import { DEFAULT_SETTINGS, DEFAULT_SOURCES } from '../data/catalog';
+import { DEFAULT_GENRES, DEFAULT_SETTINGS, DEFAULT_SOURCES } from '../data/catalog';
 import type {
   AppSettings,
   BookmarkItem,
@@ -16,6 +16,7 @@ const STORAGE_KEYS = {
   searchHistory: 'wind_movie_search_history_v1',
   skipConfigs: 'wind_movie_skip_configs_v1',
   danmaku: 'wind_movie_danmaku_v1',
+  genres: 'wind_movie_genres_v1',
 } as const;
 
 function safeRead<T>(key: string, fallback: T): T {
@@ -102,6 +103,18 @@ export function saveDanmaku(notes: DanmakuNote[]): void {
   safeWrite(STORAGE_KEYS.danmaku, notes.slice(-500));
 }
 
+export function loadGenres(): string[] {
+  const saved = safeRead<string[] | null>(STORAGE_KEYS.genres, null);
+  if (!saved || !Array.isArray(saved) || saved.length === 0) {
+    return DEFAULT_GENRES;
+  }
+  return saved.filter((g) => typeof g === 'string' && g.trim().length > 0);
+}
+
+export function saveGenres(genres: string[]): void {
+  safeWrite(STORAGE_KEYS.genres, genres);
+}
+
 export interface BackupPayload {
   app: 'wind-movie';
   version: number;
@@ -111,6 +124,7 @@ export interface BackupPayload {
   history: WatchHistoryItem[];
   settings: AppSettings;
   skipConfigs: Record<string, SkipConfig>;
+  genres?: string[];
 }
 
 export function exportBackupJson(): string {
@@ -123,6 +137,7 @@ export function exportBackupJson(): string {
     history: loadHistory(),
     settings: loadSettings(),
     skipConfigs: loadSkipConfigs(),
+    genres: loadGenres(),
   };
   return JSON.stringify(payload, null, 2);
 }
@@ -144,6 +159,7 @@ export function parseBackupJson(raw: string): BackupPayload {
     history: Array.isArray(parsed.history) ? parsed.history : [],
     settings: { ...DEFAULT_SETTINGS, ...(parsed.settings || {}) },
     skipConfigs: parsed.skipConfigs && typeof parsed.skipConfigs === 'object' ? parsed.skipConfigs : {},
+    genres: Array.isArray(parsed.genres) && parsed.genres.length > 0 ? parsed.genres : DEFAULT_GENRES,
   };
 }
 

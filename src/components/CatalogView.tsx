@@ -1,34 +1,200 @@
 import { useEffect, useMemo, useState } from 'react';
-import { AlertCircle, ChevronLeft, ChevronRight, RefreshCw } from 'lucide-react';
-import { BUILTIN_SOURCE_ID, CURATED_CATALOG } from '../data/catalog';
-import { fetchRemoteCatalog } from '../services/vodAdapter';
+import {
+  AlertCircle,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
+  RefreshCw,
+  RotateCcw,
+} from 'lucide-react';
+import {
+  BUILTIN_SOURCE_ID,
+  CURATED_CATALOG,
+  getDynamicYearOptions,
+} from '../data/catalog';
+import { fetchAggregatedMacCmsCatalog, fetchRemoteCatalog } from '../services/vodAdapter';
 import type { MediaItem, VodSource, WatchHistoryItem } from '../types/movie';
 import { PosterCard } from './PosterCard';
 
 interface CatalogViewProps {
   sources: VodSource[];
+  genres: string[];
   history: WatchHistoryItem[];
   onPlay: (item: MediaItem) => void;
   onOpenDetail: (item: MediaItem) => void;
+  onGoSources?: () => void;
 }
 
-type SortKey = 'default' | 'rating' | 'year' | 'title';
+type SortKey = 'default' | 'latest' | 'rating' | 'year' | 'title';
+
+const CHANNEL_OPTIONS = ['全部', '电影', '剧集', '动漫', '综艺', '纪录片', '短剧'];
+const REGION_OPTIONS = [
+  '全部',
+  '中国大陆',
+  '中国香港',
+  '中国台湾',
+  '美国',
+  '日本',
+  '韩国',
+  '英国',
+  '法国',
+  '荷兰',
+  '其他',
+];
+const LANG_OPTIONS = ['全部', '国语', '粤语', '英语', '日语', '韩语', '无对白', '其他'];
+
+function isRealMacCmsSource(source: VodSource): boolean {
+  if (!source.enabled || source.type !== 'maccms') return false;
+  try {
+    const host = new URL(source.url).hostname.toLowerCase();
+    return host !== 'example.com' && host !== 'www.example.com';
+  } catch {
+    return false;
+  }
+}
+
+function matchChannel(item: MediaItem, channel: string): boolean {
+  if (channel === '全部') return true;
+  const text = `${item.category} ${item.tags.join(' ')}`.toLowerCase();
+  if (channel === '电影') {
+    return (
+      /电影|片|科幻|奇幻|动作|喜剧|剧情|悬疑|爱情|恐怖|惊悚|战争|冒险/.test(text) &&
+      !/剧|动漫|综艺|纪录/.test(item.category)
+    );
+  }
+  if (channel === '剧集') return /剧|连续|电视剧|韩剧|美剧|日剧|国产|港剧|台剧|泰剧/.test(text);
+  if (channel === '动漫') return /动漫|动画|番剧/.test(text);
+  if (channel === '综艺') return /综艺|真人秀|脱口秀/.test(text);
+  if (channel === '纪录片') return /纪录|记录|自然|人文/.test(text);
+  if (channel === '短剧') return /短剧|微剧/.test(text);
+  return text.includes(channel.toLowerCase());
+}
+
+function matchGenre(item: MediaItem, genre: string): boolean {
+  if (genre === '全部') return true;
+  const g = genre.trim().toLowerCase();
+  const hay = `${item.category} ${item.tags.join(' ')} ${item.title} ${item.synopsis}`.toLowerCase();
+  if (hay.includes(g)) return true;
+  // Smart aliases for common AppleCMS category naming
+  if (g === '动画' && /动漫|番剧|卡通/.test(hay)) return true;
+  if (g === '动漫' && /动画|番剧/.test(hay)) return true;
+  if (g === '纪录' && /纪录片|记录片|纪实/.test(hay)) return true;
+  if (g === '古装' && /历史|武侠|仙侠|宫廷/.test(hay)) return true;
+  return false;
+}
+
+function matchRegion(item: MediaItem, region: string): boolean {
+  if (region === '全部') return true;
+  const r = (item.region || '').trim();
+  if (region === '其他') {
+    const known = ['中国', '大陆', '内地', '香港', '台湾', '美国', '日本', '韩国', '英国', '法国', '荷兰'];
+    return !known.some((k) => r.includes(k));
+  }
+  if (region === '中国大陆') return /中国|大陆|内地/.test(r) && !/香港|台湾/.test(r);
+  if (region === '中国香港') return r.includes('香港') || r.toLowerCase().includes('hk');
+  if (region === '中国台湾') return r.includes('台湾') || r.toLowerCase().includes('tw');
+  return r.includes(region);
+}
+
+function matchYear(item: MediaItem, year: string): boolean {
+  if (year === '全部') return true;
+  if (!item.year || item.year <= 0) return false;
+  if (year === '90年代') return item.year >= 1990 && item.year <= 1999;
+  if (year === '80年代') return item.year >= 1980 && item.year <= 1989;
+  if (year === '70年代') return item.year >= 1970 && item.year <= 1979;
+  if (year === '60年代') return item.year >= 1960 && item.year <= 1969;
+  return String(item.year) === year;
+}
+
+function matchLanguage(item: MediaItem, lang: string): boolean {
+  if (lang === '全部') return true;
+  const l = (item.language || '').trim();
+  if (lang === '其他') {
+    const known = ['国语', '普通话', '汉语', '中文', '华语', '粤语', '英语', '英文', '日语', '韩语', '无对白'];
+    return !known.some((k) => l.includes(k));
+  }
+  if (lang === '国语') return /国语|普通话|汉语|中文|华语/.test(l);
+  if (lang === '英语') return /英语|英文/.test(l);
+  return l.includes(lang);
+}
+
+function FilterRow({
+  label,
+  options,
+  value,
+  onChange,
+}: {
+  label: string;
+  options: { value: string; label: string }[];
+  value: string;
+  onChange: (next: string) => void;
+}) {
+  return (
+    <div className="flex flex-col gap-2 py-2.5 sm:flex-row sm:items-start sm:gap-4">
+      <span className="w-12 shrink-0 pt-1 text-xs font-medium text-ink-subtle">
+        {label}
+      </span>
+      <div className="flex flex-1 flex-wrap items-center gap-1.5">
+        {options.map((opt) => {
+          const active = value === opt.value;
+          return (
+            <button
+              key={opt.value}
+              type="button"
+              onClick={() => onChange(opt.value)}
+              className={`cursor-pointer whitespace-nowrap rounded-md px-2.5 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
+                active
+                  ? 'bg-accent font-semibold text-accent-ink'
+                  : 'text-ink-muted hover:bg-surface-hover hover:text-ink'
+              }`}
+            >
+              {opt.label}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
 
 export function CatalogView({
   sources,
+  genres,
   history,
   onPlay,
   onOpenDetail,
+  onGoSources,
 }: CatalogViewProps) {
-  const browsableSources = useMemo(
-    () => sources.filter((s) => s.enabled && (s.type === 'builtin' || s.type === 'maccms')),
+  const macCmsSources = useMemo(
+    () => sources.filter(isRealMacCmsSource),
     [sources]
   );
 
-  const [selectedSourceId, setSelectedSourceId] = useState(
-    browsableSources[0]?.id || BUILTIN_SOURCE_ID
-  );
-  const [category, setCategory] = useState('全部');
+  // Dropdown ONLY contains 風之精选 · 开源影院 and individual imported AppleCMS sources
+  const dropdownSources = useMemo(() => {
+    const curatedEntry = sources.find((s) => s.id === BUILTIN_SOURCE_ID) || {
+      id: BUILTIN_SOURCE_ID,
+      name: '風之精选 · 开源影院',
+      type: 'builtin' as const,
+    };
+    return [
+      { id: curatedEntry.id, name: curatedEntry.name, isHomeAggregate: true },
+      ...macCmsSources.map((s) => ({ id: s.id, name: s.name, isHomeAggregate: false })),
+    ];
+  }, [sources, macCmsSources]);
+
+  const yearOptions = useMemo(() => getDynamicYearOptions(), []);
+  const genreOptions = useMemo(() => ['全部', ...genres], [genres]);
+
+  const [selectedSourceId, setSelectedSourceId] = useState<string>(BUILTIN_SOURCE_ID);
+  const [filtersExpanded, setFiltersExpanded] = useState(true);
+
+  const [channel, setChannel] = useState('全部');
+  const [genre, setGenre] = useState('全部');
+  const [region, setRegion] = useState('全部');
+  const [year, setYear] = useState('全部');
+  const [language, setLanguage] = useState('全部');
   const [remoteTypeId, setRemoteTypeId] = useState('');
   const [sortBy, setSortBy] = useState<SortKey>('default');
   const [page, setPage] = useState(1);
@@ -40,15 +206,34 @@ export function CatalogView({
   const [error, setError] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
 
-  const activeSource = useMemo(
-    () => browsableSources.find((s) => s.id === selectedSourceId) || browsableSources[0],
-    [browsableSources, selectedSourceId]
+  // Keep selected source valid if user deletes/disables a source
+  useEffect(() => {
+    if (!dropdownSources.some((s) => s.id === selectedSourceId)) {
+      setSelectedSourceId(BUILTIN_SOURCE_ID);
+    }
+  }, [dropdownSources, selectedSourceId]);
+
+  // Reset genre selection if that genre was deleted in SourceManager
+  useEffect(() => {
+    if (genre !== '全部' && !genres.includes(genre)) {
+      setGenre('全部');
+    }
+  }, [genres, genre]);
+
+  // "風之精选 · 开源影院" acts as the home feed aggregating ALL enabled imported AppleCMS sources
+  const isHomeAggregate = selectedSourceId === BUILTIN_SOURCE_ID;
+  const activeRemoteSource = useMemo(
+    () => (isHomeAggregate ? undefined : macCmsSources.find((s) => s.id === selectedSourceId)),
+    [isHomeAggregate, macCmsSources, selectedSourceId]
   );
 
-  const isBuiltin = !activeSource || activeSource.type === 'builtin';
+  const shouldUseRemote = macCmsSources.length > 0;
 
   useEffect(() => {
-    if (!activeSource || activeSource.type === 'builtin') {
+    if (!shouldUseRemote) {
+      setRemoteItems([]);
+      setRemoteCategories([]);
+      setPageCount(1);
       setError(null);
       setLoading(false);
       return;
@@ -58,19 +243,23 @@ export function CatalogView({
     setLoading(true);
     setError(null);
 
-    fetchRemoteCatalog(
-      activeSource,
-      { page, typeId: remoteTypeId || undefined },
-      controller.signal
-    )
+    const task = isHomeAggregate
+      ? fetchAggregatedMacCmsCatalog(macCmsSources, page, controller.signal)
+      : fetchRemoteCatalog(
+          activeRemoteSource!,
+          { page, typeId: remoteTypeId || undefined },
+          controller.signal
+        );
+
+    task
       .then((res) => {
         setRemoteItems(res.items);
-        if (res.categories.length > 0) setRemoteCategories(res.categories);
+        setRemoteCategories(res.categories);
         setPageCount(res.pageCount);
       })
       .catch((err) => {
         if (controller.signal.aborted) return;
-        setError(err instanceof Error ? err.message : '加载远端片库失败');
+        setError(err instanceof Error ? err.message : '读取苹果CMS源失败');
         setRemoteItems([]);
       })
       .finally(() => {
@@ -78,24 +267,57 @@ export function CatalogView({
       });
 
     return () => controller.abort();
-  }, [activeSource, page, remoteTypeId, refreshTick]);
+  }, [shouldUseRemote, isHomeAggregate, macCmsSources, activeRemoteSource, page, remoteTypeId, refreshTick]);
 
-  const builtinCategories = useMemo(() => {
-    const set = new Set<string>(CURATED_CATALOG.map((i) => i.category));
-    return ['全部', ...Array.from(set)];
-  }, []);
+  const hasActiveFilters =
+    channel !== '全部' ||
+    genre !== '全部' ||
+    region !== '全部' ||
+    year !== '全部' ||
+    language !== '全部' ||
+    remoteTypeId !== '' ||
+    sortBy !== 'default';
+
+  const resetFilters = () => {
+    setChannel('全部');
+    setGenre('全部');
+    setRegion('全部');
+    setYear('全部');
+    setLanguage('全部');
+    setRemoteTypeId('');
+    setSortBy('default');
+    setPage(1);
+  };
+
+  const useRemoteCategories = !isHomeAggregate && remoteCategories.length > 0;
+  const channelOptions = useMemo(() => {
+    if (useRemoteCategories) {
+      return [
+        { value: '', label: '全部' },
+        ...remoteCategories.slice(0, 14).map((c) => ({ value: c.id, label: c.name })),
+      ];
+    }
+    return CHANNEL_OPTIONS.map((c) => ({ value: c, label: c }));
+  }, [useRemoteCategories, remoteCategories]);
 
   const displayedItems = useMemo(() => {
-    const base = isBuiltin
-      ? CURATED_CATALOG.filter((i) => category === '全部' || i.category === category)
-      : remoteItems;
+    const base = shouldUseRemote ? remoteItems : CURATED_CATALOG;
 
-    const copy = [...base];
+    const filtered = base.filter((item) => {
+      if (!useRemoteCategories && !matchChannel(item, channel)) return false;
+      if (!matchGenre(item, genre)) return false;
+      if (!matchRegion(item, region)) return false;
+      if (!matchYear(item, year)) return false;
+      if (!matchLanguage(item, language)) return false;
+      return true;
+    });
+
+    const copy = [...filtered];
     if (sortBy === 'rating') copy.sort((a, b) => b.rating - a.rating);
-    else if (sortBy === 'year') copy.sort((a, b) => b.year - a.year);
+    else if (sortBy === 'year' || sortBy === 'latest') copy.sort((a, b) => b.year - a.year);
     else if (sortBy === 'title') copy.sort((a, b) => a.title.localeCompare(b.title, 'zh-CN'));
     return copy;
-  }, [isBuiltin, category, remoteItems, sortBy]);
+  }, [shouldUseRemote, remoteItems, useRemoteCategories, channel, genre, region, year, language, sortBy]);
 
   const historyMap = useMemo(() => {
     const map = new Map<string, number>();
@@ -105,106 +327,154 @@ export function CatalogView({
     return map;
   }, [history]);
 
+  const subtitleLabel = isHomeAggregate
+    ? shouldUseRemote
+      ? `已汇总 ${macCmsSources.map((s) => s.name).join('、')} 首页影片`
+      : '尚未导入并启用苹果CMS源，当前展示内置演示影片'
+    : `当前数据源：${activeRemoteSource?.name || ''}`;
+
   return (
     <div className="mx-auto max-w-[1440px] px-5 py-8 sm:px-8">
-      <div className="flex flex-col justify-between gap-4 border-b border-hairline pb-6 sm:flex-row sm:items-end">
+      {/* Header row */}
+      <div className="flex flex-col justify-between gap-4 border-b border-hairline pb-5 sm:flex-row sm:items-end">
         <div>
-          <h1 className="font-display text-3xl font-bold tracking-tight text-ink">片库</h1>
-          <p className="mt-1 text-sm text-ink-muted tabular-nums">
-            共 {displayedItems.length} 部影片 · 当前数据源：{activeSource?.name || '内置精选'}
+          <h1 className="font-display text-3xl font-bold tracking-tight text-ink">
+            片库
+          </h1>
+          <p className="mt-1 text-xs text-ink-muted tabular-nums">
+            {displayedItems.length} 部匹配影片 · {subtitleLabel}
+            {!shouldUseRemote && onGoSources && (
+              <>
+                <span className="mx-1.5 text-ink-subtle" aria-hidden="true">·</span>
+                <button
+                  type="button"
+                  onClick={onGoSources}
+                  className="cursor-pointer font-medium text-accent hover:underline"
+                >
+                  前往源管理导入
+                </button>
+              </>
+            )}
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
-          {/* Source Switcher */}
+        <div className="flex flex-wrap items-center gap-2.5">
+          {/* Clean dropdown: ONLY 風之精选 · 开源影院 + individual imported AppleCMS sources */}
           <select
             aria-label="选择数据源"
-            value={activeSource?.id || BUILTIN_SOURCE_ID}
+            value={selectedSourceId}
             onChange={(e) => {
               setSelectedSourceId(e.target.value);
-              setCategory('全部');
-              setRemoteTypeId('');
-              setPage(1);
+              resetFilters();
             }}
             className="cursor-pointer rounded-lg border border-hairline bg-surface px-3 py-2 text-xs font-medium text-ink focus:border-accent focus:outline-none"
           >
-            {browsableSources.map((src) => (
+            {dropdownSources.map((src) => (
               <option key={src.id} value={src.id}>
                 {src.name}
               </option>
             ))}
           </select>
 
-          {/* Sort Switcher */}
-          <select
-            aria-label="排序方式"
-            value={sortBy}
-            onChange={(e) => setSortBy(e.target.value as SortKey)}
-            className="cursor-pointer rounded-lg border border-hairline bg-surface px-3 py-2 text-xs font-medium text-ink focus:border-accent focus:outline-none"
+          <button
+            type="button"
+            onClick={() => setFiltersExpanded((v) => !v)}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-hairline bg-surface px-3 py-2 text-xs font-medium text-ink transition-colors hover:bg-surface-hover"
           >
-            <option value="default">默认排序</option>
-            <option value="rating">评分最高</option>
-            <option value="year">年份最新</option>
-            <option value="title">片名排序</option>
-          </select>
+            {filtersExpanded ? (
+              <>
+                <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>收起筛选</span>
+              </>
+            ) : (
+              <>
+                <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>展开筛选</span>
+              </>
+            )}
+          </button>
+
+          {hasActiveFilters && (
+            <button
+              type="button"
+              onClick={resetFilters}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-hairline bg-surface px-3 py-2 text-xs font-medium text-ink-muted transition-colors hover:text-ink"
+            >
+              <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>重置</span>
+            </button>
+          )}
         </div>
       </div>
 
-      {/* Category Filter Bar */}
-      <div className="mt-5 flex flex-wrap items-center gap-2">
-        {isBuiltin
-          ? builtinCategories.map((cat) => (
-              <button
-                key={cat}
-                type="button"
-                onClick={() => setCategory(cat)}
-                className={`cursor-pointer whitespace-nowrap rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors ${
-                  category === cat
-                    ? 'bg-accent text-accent-ink'
-                    : 'border border-hairline bg-surface text-ink-muted hover:text-ink'
-                }`}
-              >
-                {cat}
-              </button>
-            ))
-          : (
-              <>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setRemoteTypeId('');
-                    setPage(1);
-                  }}
-                  className={`cursor-pointer whitespace-nowrap rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors ${
-                    remoteTypeId === ''
-                      ? 'bg-accent text-accent-ink'
-                      : 'border border-hairline bg-surface text-ink-muted hover:text-ink'
-                  }`}
-                >
-                  全部
-                </button>
-                {remoteCategories.map((cat) => (
-                  <button
-                    key={cat.id}
-                    type="button"
-                    onClick={() => {
-                      setRemoteTypeId(cat.id);
-                      setPage(1);
-                    }}
-                    className={`cursor-pointer whitespace-nowrap rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors ${
-                      remoteTypeId === cat.id
-                        ? 'bg-accent text-accent-ink'
-                        : 'border border-hairline bg-surface text-ink-muted hover:text-ink'
-                    }`}
-                  >
-                    {cat.name}
-                  </button>
-                ))}
-              </>
-            )}
-      </div>
+      {/* Multi-dimension cinema filter matrix */}
+      {filtersExpanded && (
+        <section
+          aria-label="多维分类筛选"
+          className="mt-5 divide-y divide-hairline rounded-2xl border border-hairline bg-surface px-5 py-1.5"
+        >
+          <FilterRow
+            label="频道"
+            options={channelOptions}
+            value={useRemoteCategories ? remoteTypeId : channel}
+            onChange={(val) => {
+              if (useRemoteCategories) setRemoteTypeId(val);
+              else setChannel(val);
+              setPage(1);
+            }}
+          />
+          <FilterRow
+            label="类型"
+            options={genreOptions.map((g) => ({ value: g, label: g }))}
+            value={genre}
+            onChange={(val) => {
+              setGenre(val);
+              setPage(1);
+            }}
+          />
+          <FilterRow
+            label="地区"
+            options={REGION_OPTIONS.map((r) => ({ value: r, label: r }))}
+            value={region}
+            onChange={(val) => {
+              setRegion(val);
+              setPage(1);
+            }}
+          />
+          <FilterRow
+            label="年份"
+            options={yearOptions.map((y) => ({ value: y, label: y }))}
+            value={year}
+            onChange={(val) => {
+              setYear(val);
+              setPage(1);
+            }}
+          />
+          <FilterRow
+            label="语言"
+            options={LANG_OPTIONS.map((l) => ({ value: l, label: l }))}
+            value={language}
+            onChange={(val) => {
+              setLanguage(val);
+              setPage(1);
+            }}
+          />
+          <FilterRow
+            label="排序"
+            options={[
+              { value: 'default', label: '默认排序' },
+              { value: 'latest', label: '最近更新' },
+              { value: 'rating', label: '评分最高' },
+              { value: 'year', label: '年份最新' },
+              { value: 'title', label: '片名排序' },
+            ]}
+            value={sortBy}
+            onChange={(val) => setSortBy(val as SortKey)}
+          />
+        </section>
+      )}
 
-      {/* States */}
+      {/* Loading skeleton */}
       {loading && (
         <div className="mt-8 grid grid-cols-2 gap-5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
           {Array.from({ length: 10 }).map((_, idx) => (
@@ -217,29 +487,54 @@ export function CatalogView({
         </div>
       )}
 
+      {/* Error state */}
       {!loading && error && (
         <div className="mt-10 flex flex-col items-center justify-center rounded-2xl border border-hairline bg-surface px-6 py-16 text-center">
           <AlertCircle className="mb-3 h-8 w-8 text-accent" aria-hidden="true" />
-          <p className="text-sm font-medium text-ink">无法读取远端片库</p>
+          <p className="text-sm font-medium text-ink">无法读取已导入的苹果CMS源数据</p>
           <p className="mt-1 max-w-md text-xs text-ink-muted">{error}</p>
-          <button
-            type="button"
-            onClick={() => setRefreshTick((t) => t + 1)}
-            className="mt-5 inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-accent px-4 py-2 text-xs font-semibold text-accent-ink"
-          >
-            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>重试加载</span>
-          </button>
+          <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
+            <button
+              type="button"
+              onClick={() => setRefreshTick((t) => t + 1)}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-accent px-4 py-2 text-xs font-semibold text-accent-ink"
+            >
+              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>重试加载</span>
+            </button>
+            {onGoSources && (
+              <button
+                type="button"
+                onClick={onGoSources}
+                className="cursor-pointer rounded-lg border border-hairline px-4 py-2 text-xs font-medium text-ink hover:bg-surface-hover"
+              >
+                检查源地址与测速
+              </button>
+            )}
+          </div>
         </div>
       )}
 
+      {/* Empty state */}
       {!loading && !error && displayedItems.length === 0 && (
         <div className="mt-10 rounded-2xl border border-hairline bg-surface px-6 py-16 text-center">
-          <p className="text-sm font-medium text-ink">当前筛选下暂无影片</p>
-          <p className="mt-1 text-xs text-ink-muted">切换分类或数据源后再试</p>
+          <p className="text-sm font-medium text-ink">当前分类筛选下暂无匹配影片</p>
+          <p className="mt-1 text-xs text-ink-muted">
+            可点击「重置」放宽筛选条件，或翻到下一页继续筛选
+          </p>
+          {hasActiveFilters && (
+            <button
+              type="button"
+              onClick={resetFilters}
+              className="mt-5 cursor-pointer rounded-lg bg-accent px-4 py-2 text-xs font-semibold text-accent-ink"
+            >
+              重置全部筛选
+            </button>
+          )}
         </div>
       )}
 
+      {/* Poster grid */}
       {!loading && !error && displayedItems.length > 0 && (
         <div className="mt-8 grid grid-cols-2 gap-x-5 gap-y-8 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
           {displayedItems.map((item) => (
@@ -254,8 +549,8 @@ export function CatalogView({
         </div>
       )}
 
-      {/* Remote pagination */}
-      {!isBuiltin && !loading && !error && pageCount > 1 && (
+      {/* Pagination */}
+      {shouldUseRemote && !loading && !error && pageCount > 1 && (
         <div className="mt-10 flex items-center justify-center gap-4">
           <button
             type="button"

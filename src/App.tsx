@@ -10,11 +10,17 @@ import { PlayerView } from './components/PlayerView';
 import { PosterCard } from './components/PosterCard';
 import { SearchModal } from './components/SearchModal';
 import { SourceManagerView } from './components/SourceManagerView';
-import { CURATED_CATALOG, DEFAULT_SETTINGS, DEFAULT_SOURCES } from './data/catalog';
+import {
+  CURATED_CATALOG,
+  DEFAULT_GENRES,
+  DEFAULT_SETTINGS,
+  DEFAULT_SOURCES,
+} from './data/catalog';
 import {
   formatTime,
   loadBookmarks,
   loadDanmaku,
+  loadGenres,
   loadHistory,
   loadSearchHistory,
   loadSettings,
@@ -22,6 +28,7 @@ import {
   loadSources,
   saveBookmarks,
   saveDanmaku,
+  saveGenres,
   saveHistory,
   saveSearchHistory,
   saveSettings,
@@ -55,6 +62,7 @@ export default function App() {
 
   // Persisted states
   const [sources, setSources] = useState<VodSource[]>(() => loadSources());
+  const [genres, setGenres] = useState<string[]>(() => loadGenres());
   const [history, setHistory] = useState<WatchHistoryItem[]>(() => loadHistory());
   const [bookmarks, setBookmarks] = useState<BookmarkItem[]>(() => loadBookmarks());
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
@@ -76,6 +84,7 @@ export default function App() {
 
   // Persist changes
   useEffect(() => saveSources(sources), [sources]);
+  useEffect(() => saveGenres(genres), [genres]);
   useEffect(() => saveHistory(history), [history]);
   useEffect(() => saveBookmarks(bookmarks), [bookmarks]);
   useEffect(() => saveSettings(settings), [settings]);
@@ -250,6 +259,9 @@ export default function App() {
 
   const handleRestoreBackup = useCallback((payload: BackupPayload) => {
     setSources(payload.sources);
+    if (Array.isArray(payload.genres) && payload.genres.length > 0) {
+      setGenres(payload.genres);
+    }
     setBookmarks(payload.bookmarks);
     setHistory(payload.history);
     setSettings(payload.settings);
@@ -258,6 +270,7 @@ export default function App() {
 
   const handleResetAll = useCallback(() => {
     setSources(DEFAULT_SOURCES);
+    setGenres(DEFAULT_GENRES);
     setBookmarks([]);
     setHistory([]);
     setSettings(DEFAULT_SETTINGS);
@@ -492,9 +505,11 @@ export default function App() {
         {view === 'catalog' && (
           <CatalogView
             sources={sources}
+            genres={genres}
             history={history}
             onPlay={(item) => handlePlay(item)}
             onOpenDetail={(item) => setDetailItem(item)}
+            onGoSources={() => navigate('sources')}
           />
         )}
 
@@ -545,8 +560,10 @@ export default function App() {
         {view === 'sources' && (
           <SourceManagerView
             sources={sources}
+            genres={genres}
             settings={settings}
             onUpdateSources={setSources}
+            onUpdateGenres={setGenres}
             onUpdateSettings={setSettings}
             onRestoreBackup={handleRestoreBackup}
             onResetAll={handleResetAll}

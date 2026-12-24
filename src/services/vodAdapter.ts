@@ -105,7 +105,8 @@ function mapMacCmsItem(raw: MacCmsRawItem, source: VodSource): MediaItem {
   const rawId = String(raw.vod_id ?? Math.random().toString(36).slice(2));
   const id = `${source.id}::${rawId}`;
   const score = Number(raw.vod_douban_score || raw.vod_score || 0);
-  const year = Number(raw.vod_year) || new Date().getFullYear();
+  const yearMatch = String(raw.vod_year ?? '').match(/(19|20)\d{2}/);
+  const year = yearMatch ? Number(yearMatch[0]) : 0;
   const actors = (raw.vod_actor || '')
     .split(/[,，/]/)
     .map((a) => a.trim())
@@ -154,16 +155,34 @@ async function fetchJsonViaSource(
   targetUrl: string,
   signal?: AbortSignal
 ): Promise<MacCmsApiPayload> {
-  const fetchUrl = source.useProxy
-    ? `/api/proxy/vod?url=${encodeURIComponent(targetUrl)}`
-    : targetUrl;
+  const proxyUrl = `/api/proxy/vod?url=${encodeURIComponent(targetUrl)}`;
 
-  const res = await fetch(fetchUrl, { signal });
-  if (!res.ok) {
-    const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
-    throw new Error(errBody?.error || `HTTP ${res.status}`);
+  if (source.useProxy) {
+    const res = await fetch(proxyUrl, { signal });
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
+      throw new Error(errBody?.error || `HTTP ${res.status}`);
+    }
+    return (await res.json()) as MacCmsApiPayload;
   }
-  return (await res.json()) as MacCmsApiPayload;
+
+  // Try direct fetch first; automatically fall back to built-in CORS relay if blocked
+  try {
+    const directRes = await fetch(targetUrl, { signal });
+    if (!directRes.ok) {
+      throw new Error(`HTTP ${directRes.status}`);
+    }
+    const text = (await directRes.text()).replace(/^\uFEFF/, '').trim();
+    return JSON.parse(text) as MacCmsApiPayload;
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    const proxyRes = await fetch(proxyUrl, { signal });
+    if (!proxyRes.ok) {
+      const errBody = (await proxyRes.json().catch(() => null)) as { error?: string } | null;
+      throw new Error(errBody?.error || `HTTP ${proxyRes.status}`);
+    }
+    return (await proxyRes.json()) as MacCmsApiPayload;
+  }
 }
 
 export async function probeVodSource(source: VodSource): Promise<ProbeResult> {
@@ -203,7 +222,13 @@ export async function probeVodSource(source: VodSource): Promise<ProbeResult> {
 
 export async function fetchRemoteCatalog(
   source: VodSource,
-  options: { page?: number; typeId?: string; keyword?: string } = {},
+  options: {
+    page?: number;
+    typeId?: string;
+    keyword?: string;
+    year?: string;
+    area?: string;
+  } = {},
   signal?: AbortSignal
 ): Promise<RemoteCatalogPage> {
   if (source.type === 'builtin') {
@@ -237,9 +262,30 @@ export async function fetchRemoteCatalog(
   if (options.typeId) params.t = options.typeId;
   if (options.keyword) params.wd = options.keyword;
 
-  const targetUrl = buildVodApiUrl(source.url, params);
-  const payload = await fetchJsonViaSource(source, targetUrl, signal);
-  const rawList = Array.isArray(payload.list) ? payload.list : [];
+  let payload = await fetchJsonViaSource(
+    source,
+    buildVodApiUrl(source.url, params),
+    signal
+  );
+  let rawList = Array.isArray(payload.list) ? payload.list : [];
+
+  // Some AppleCMS sites (e.g. certain resource stations) respond with ac=videolist
+  if (rawList.length === 0) {
+    try {
+      const altParams = { ...params, ac: 'videolist' };
+      const altPayload = await fetchJsonViaSource(
+        source,
+        buildVodApiUrl(source.url, altParams),
+        signal
+      );
+      if (Array.isArray(altPayload.list) && altPayload.list.length > 0) {
+        payload = altPayload;
+        rawList = altPayload.list;
+      }
+    } catch {
+      // Keep original response
+    }
+  }
 
   return {
     items: rawList.map((item) => mapMacCmsItem(item, source)),
@@ -249,6 +295,51 @@ export async function fetchRemoteCatalog(
     page: Number(payload.page) || 1,
     pageCount: Number(payload.pagecount) || 1,
     total: Number(payload.total) || rawList.length,
+  };
+}
+
+export async function fetchAggregatedMacCmsCatalog(
+  macCmsSources: VodSource[],
+  page = 1,
+  signal?: AbortSignal
+): Promise<RemoteCatalogPage> {
+  if (macCmsSources.length === 0) {
+    return { items: [], categories: [], page: 1, pageCount: 1, total: 0 };
+  }
+
+  const settled = await Promise.allSettled(
+    macCmsSources.map((src) => fetchRemoteCatalog(src, { page }, signal))
+  );
+
+  const items: MediaItem[] = [];
+  const categoryMap = new Map<string, string>();
+  let maxPageCount = 1;
+  let totalSum = 0;
+  let firstError: string | null = null;
+
+  settled.forEach((res) => {
+    if (res.status === 'fulfilled') {
+      items.push(...res.value.items);
+      maxPageCount = Math.max(maxPageCount, res.value.pageCount);
+      totalSum += res.value.total;
+      res.value.categories.forEach((c) => {
+        if (!categoryMap.has(c.name)) categoryMap.set(c.name, c.id);
+      });
+    } else if (!firstError) {
+      firstError = res.reason instanceof Error ? res.reason.message : '远端源加载失败';
+    }
+  });
+
+  if (items.length === 0 && firstError) {
+    throw new Error(firstError);
+  }
+
+  return {
+    items,
+    categories: Array.from(categoryMap.entries()).map(([name, id]) => ({ id, name })),
+    page,
+    pageCount: maxPageCount,
+    total: totalSum || items.length,
   };
 }
 

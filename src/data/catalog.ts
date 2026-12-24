@@ -65,6 +65,38 @@ export const DEFAULT_SETTINGS: AppSettings = {
   rememberAspectRatio: 'contain',
 };
 
+export const DEFAULT_GENRES: string[] = [
+  '动作',
+  '喜剧',
+  '爱情',
+  '科幻',
+  '奇幻',
+  '悬疑',
+  '惊悚',
+  '恐怖',
+  '剧情',
+  '动画',
+  '战争',
+  '冒险',
+  '家庭',
+  '古装',
+  '犯罪',
+  '纪录',
+];
+
+export const DECADE_OPTIONS: string[] = ['90年代', '80年代', '70年代', '60年代'];
+
+export function getDynamicYearOptions(): string[] {
+  const now = new Date();
+  // Starting in December, include the upcoming year automatically
+  const maxYear = now.getMonth() === 11 ? now.getFullYear() + 1 : now.getFullYear();
+  const years: string[] = ['全部'];
+  for (let y = maxYear; y >= 2000; y -= 1) {
+    years.push(String(y));
+  }
+  return [...years, ...DECADE_OPTIONS];
+}
+
 export const CURATED_CATALOG: MediaItem[] = [
   {
     id: 'open-sintel',

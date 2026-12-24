@@ -168,7 +168,7 @@ async function createServer() {
       let detectedFormat: 'maccms-json' | 'm3u8' | 'json' | 'text' | 'unknown' = 'unknown';
       let itemCount: number | undefined;
 
-      const trimmed = text.trim();
+      const trimmed = text.replace(/^\uFEFF/, '').trim();
       if (trimmed.startsWith('#EXTM3U')) {
         detectedFormat = 'm3u8';
         itemCount = (trimmed.match(/^#EXTINF:/gm) || []).length;
@@ -226,11 +226,12 @@ async function createServer() {
         return;
       }
       const text = await readTextCapped(upstream);
+      const cleaned = text.replace(/^\uFEFF/, '').trim();
       let data: unknown;
       try {
-        data = JSON.parse(text);
+        data = JSON.parse(cleaned);
       } catch {
-        res.status(502).json({ error: '源站返回的不是有效的 JSON 数据' });
+        res.status(502).json({ error: '源站返回的不是有效的 JSON 数据（请确认接口地址是否以 /api.php/provide/vod/ 结尾）' });
         return;
       }
       res.setHeader('Cache-Control', 'public, max-age=120');
