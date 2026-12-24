@@ -13,7 +13,13 @@ import {
   CURATED_CATALOG,
   getDynamicYearOptions,
 } from '../data/catalog';
-import { fetchAggregatedMacCmsCatalog, fetchRemoteCatalog } from '../services/vodAdapter';
+import {
+  fetchAggregatedMacCmsCatalog,
+  fetchRemoteCatalog,
+  fetchSourceCategories,
+  findMatchingTypeIds,
+  isRealMacCmsSource,
+} from '../services/vodAdapter';
 import type { MediaItem, VodSource, WatchHistoryItem } from '../types/movie';
 import { PosterCard } from './PosterCard';
 
@@ -44,30 +50,23 @@ const REGION_OPTIONS = [
 ];
 const LANG_OPTIONS = ['全部', '国语', '粤语', '英语', '日语', '韩语', '无对白', '其他'];
 
-function isRealMacCmsSource(source: VodSource): boolean {
-  if (!source.enabled || source.type !== 'maccms') return false;
-  try {
-    const host = new URL(source.url).hostname.toLowerCase();
-    return host !== 'example.com' && host !== 'www.example.com';
-  } catch {
-    return false;
-  }
-}
-
 function matchChannel(item: MediaItem, channel: string): boolean {
   if (channel === '全部') return true;
   const text = `${item.category} ${item.tags.join(' ')}`.toLowerCase();
   if (channel === '电影') {
     return (
-      /电影|片|科幻|奇幻|动作|喜剧|剧情|悬疑|爱情|恐怖|惊悚|战争|冒险/.test(text) &&
-      !/剧|动漫|综艺|纪录/.test(item.category)
+      /电影|动作片|喜剧片|爱情片|科幻片|恐怖片|剧情片|战争片|灾难片|奇幻片|悬疑片|惊悚片|犯罪片|邵氏|片/.test(
+        text
+      ) && !/连续剧|电视剧|国产剧|香港剧|台湾剧|韩国剧|欧美剧|日本剧|泰国剧|海外剧|动漫|综艺|纪录|短剧/.test(item.category)
     );
   }
-  if (channel === '剧集') return /剧|连续|电视剧|韩剧|美剧|日剧|国产|港剧|台剧|泰剧/.test(text);
-  if (channel === '动漫') return /动漫|动画|番剧/.test(text);
+  if (channel === '剧集') {
+    return /剧|连续|电视|韩剧|美剧|日剧|国产|港剧|台剧|泰剧|海外/.test(text);
+  }
+  if (channel === '动漫') return /动漫|动画|番剧|国漫|日漫/.test(text);
   if (channel === '综艺') return /综艺|真人秀|脱口秀/.test(text);
-  if (channel === '纪录片') return /纪录|记录|自然|人文/.test(text);
-  if (channel === '短剧') return /短剧|微剧/.test(text);
+  if (channel === '纪录片') return /纪录|记录|自然|人文|纪实/.test(text);
+  if (channel === '短剧') return /短剧|微剧|爽文|重生|穿越/.test(text);
   return text.includes(channel.toLowerCase());
 }
 
@@ -76,7 +75,6 @@ function matchGenre(item: MediaItem, genre: string): boolean {
   const g = genre.trim().toLowerCase();
   const hay = `${item.category} ${item.tags.join(' ')} ${item.title} ${item.synopsis}`.toLowerCase();
   if (hay.includes(g)) return true;
-  // Smart aliases for common AppleCMS category naming
   if (g === '动画' && /动漫|番剧|卡通/.test(hay)) return true;
   if (g === '动漫' && /动画|番剧/.test(hay)) return true;
   if (g === '纪录' && /纪录片|记录片|纪实/.test(hay)) return true;
@@ -179,8 +177,8 @@ export function CatalogView({
       type: 'builtin' as const,
     };
     return [
-      { id: curatedEntry.id, name: curatedEntry.name, isHomeAggregate: true },
-      ...macCmsSources.map((s) => ({ id: s.id, name: s.name, isHomeAggregate: false })),
+      { id: curatedEntry.id, name: curatedEntry.name },
+      ...macCmsSources.map((s) => ({ id: s.id, name: s.name })),
     ];
   }, [sources, macCmsSources]);
 
@@ -201,26 +199,24 @@ export function CatalogView({
 
   const [remoteItems, setRemoteItems] = useState<MediaItem[]>([]);
   const [remoteCategories, setRemoteCategories] = useState<{ id: string; name: string }[]>([]);
+  const [matchedByTypeId, setMatchedByTypeId] = useState(false);
   const [pageCount, setPageCount] = useState(1);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
 
-  // Keep selected source valid if user deletes/disables a source
   useEffect(() => {
     if (!dropdownSources.some((s) => s.id === selectedSourceId)) {
       setSelectedSourceId(BUILTIN_SOURCE_ID);
     }
   }, [dropdownSources, selectedSourceId]);
 
-  // Reset genre selection if that genre was deleted in SourceManager
   useEffect(() => {
     if (genre !== '全部' && !genres.includes(genre)) {
       setGenre('全部');
     }
   }, [genres, genre]);
 
-  // "風之精选 · 开源影院" acts as the home feed aggregating ALL enabled imported AppleCMS sources
   const isHomeAggregate = selectedSourceId === BUILTIN_SOURCE_ID;
   const activeRemoteSource = useMemo(
     () => (isHomeAggregate ? undefined : macCmsSources.find((s) => s.id === selectedSourceId)),
@@ -233,6 +229,7 @@ export function CatalogView({
     if (!shouldUseRemote) {
       setRemoteItems([]);
       setRemoteCategories([]);
+      setMatchedByTypeId(false);
       setPageCount(1);
       setError(null);
       setLoading(false);
@@ -243,31 +240,70 @@ export function CatalogView({
     setLoading(true);
     setError(null);
 
-    const task = isHomeAggregate
-      ? fetchAggregatedMacCmsCatalog(macCmsSources, page, controller.signal)
-      : fetchRemoteCatalog(
-          activeRemoteSource!,
-          { page, typeId: remoteTypeId || undefined },
-          controller.signal
+    const run = async () => {
+      if (isHomeAggregate) {
+        // Real category-aware home aggregation across all imported AppleCMS sources
+        const res = await fetchAggregatedMacCmsCatalog(
+          macCmsSources,
+          page,
+          controller.signal,
+          { channel, genre }
         );
+        return res;
+      }
 
-    task
+      // Single AppleCMS source: map genre to its real type_id if user didn't pick a specific channel id
+      let targetTypeId = remoteTypeId;
+      let cats = remoteCategories;
+      if (!targetTypeId && genre !== '全部') {
+        if (cats.length === 0) {
+          cats = await fetchSourceCategories(activeRemoteSource!, controller.signal);
+        }
+        const matched = findMatchingTypeIds(cats, '全部', genre);
+        if (matched.length > 0) targetTypeId = matched[0];
+      }
+
+      const res = await fetchRemoteCatalog(
+        activeRemoteSource!,
+        { page, typeId: targetTypeId || undefined },
+        controller.signal
+      );
+      return {
+        ...res,
+        categories: res.categories.length > 0 ? res.categories : cats,
+        matchedByTypeId: Boolean(targetTypeId),
+      };
+    };
+
+    run()
       .then((res) => {
         setRemoteItems(res.items);
-        setRemoteCategories(res.categories);
+        if (res.categories.length > 0) setRemoteCategories(res.categories);
+        setMatchedByTypeId(res.matchedByTypeId);
         setPageCount(res.pageCount);
       })
       .catch((err) => {
         if (controller.signal.aborted) return;
         setError(err instanceof Error ? err.message : '读取苹果CMS源失败');
         setRemoteItems([]);
+        setMatchedByTypeId(false);
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false);
       });
 
     return () => controller.abort();
-  }, [shouldUseRemote, isHomeAggregate, macCmsSources, activeRemoteSource, page, remoteTypeId, refreshTick]);
+  }, [
+    shouldUseRemote,
+    isHomeAggregate,
+    macCmsSources,
+    activeRemoteSource,
+    page,
+    remoteTypeId,
+    channel,
+    genre,
+    refreshTick,
+  ]);
 
   const hasActiveFilters =
     channel !== '全部' ||
@@ -294,7 +330,7 @@ export function CatalogView({
     if (useRemoteCategories) {
       return [
         { value: '', label: '全部' },
-        ...remoteCategories.slice(0, 14).map((c) => ({ value: c.id, label: c.name })),
+        ...remoteCategories.slice(0, 16).map((c) => ({ value: c.id, label: c.name })),
       ];
     }
     return CHANNEL_OPTIONS.map((c) => ({ value: c, label: c }));
@@ -304,8 +340,11 @@ export function CatalogView({
     const base = shouldUseRemote ? remoteItems : CURATED_CATALOG;
 
     const filtered = base.filter((item) => {
-      if (!useRemoteCategories && !matchChannel(item, channel)) return false;
-      if (!matchGenre(item, genre)) return false;
+      // Only run local channel/genre regex when API did not already filter by real type_id
+      if (!matchedByTypeId) {
+        if (!useRemoteCategories && !matchChannel(item, channel)) return false;
+        if (!matchGenre(item, genre)) return false;
+      }
       if (!matchRegion(item, region)) return false;
       if (!matchYear(item, year)) return false;
       if (!matchLanguage(item, language)) return false;
@@ -317,7 +356,18 @@ export function CatalogView({
     else if (sortBy === 'year' || sortBy === 'latest') copy.sort((a, b) => b.year - a.year);
     else if (sortBy === 'title') copy.sort((a, b) => a.title.localeCompare(b.title, 'zh-CN'));
     return copy;
-  }, [shouldUseRemote, remoteItems, useRemoteCategories, channel, genre, region, year, language, sortBy]);
+  }, [
+    shouldUseRemote,
+    remoteItems,
+    matchedByTypeId,
+    useRemoteCategories,
+    channel,
+    genre,
+    region,
+    year,
+    language,
+    sortBy,
+  ]);
 
   const historyMap = useMemo(() => {
     const map = new Map<string, number>();
@@ -329,13 +379,12 @@ export function CatalogView({
 
   const subtitleLabel = isHomeAggregate
     ? shouldUseRemote
-      ? `已汇总 ${macCmsSources.map((s) => s.name).join('、')} 首页影片`
+      ? `已汇总 ${macCmsSources.map((s) => s.name).join('、')} 真实数据`
       : '尚未导入并启用苹果CMS源，当前展示内置演示影片'
     : `当前数据源：${activeRemoteSource?.name || ''}`;
 
   return (
     <div className="mx-auto max-w-[1440px] px-5 py-8 sm:px-8">
-      {/* Header row */}
       <div className="flex flex-col justify-between gap-4 border-b border-hairline pb-5 sm:flex-row sm:items-end">
         <div>
           <h1 className="font-display text-3xl font-bold tracking-tight text-ink">
@@ -359,7 +408,6 @@ export function CatalogView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          {/* Clean dropdown: ONLY 風之精选 · 开源影院 + individual imported AppleCMS sources */}
           <select
             aria-label="选择数据源"
             value={selectedSourceId}
@@ -407,7 +455,6 @@ export function CatalogView({
         </div>
       </div>
 
-      {/* Multi-dimension cinema filter matrix */}
       {filtersExpanded && (
         <section
           aria-label="多维分类筛选"
@@ -429,6 +476,7 @@ export function CatalogView({
             value={genre}
             onChange={(val) => {
               setGenre(val);
+              if (useRemoteCategories) setRemoteTypeId('');
               setPage(1);
             }}
           />
@@ -474,7 +522,6 @@ export function CatalogView({
         </section>
       )}
 
-      {/* Loading skeleton */}
       {loading && (
         <div className="mt-8 grid grid-cols-2 gap-5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
           {Array.from({ length: 10 }).map((_, idx) => (
@@ -487,7 +534,6 @@ export function CatalogView({
         </div>
       )}
 
-      {/* Error state */}
       {!loading && error && (
         <div className="mt-10 flex flex-col items-center justify-center rounded-2xl border border-hairline bg-surface px-6 py-16 text-center">
           <AlertCircle className="mb-3 h-8 w-8 text-accent" aria-hidden="true" />
@@ -515,7 +561,6 @@ export function CatalogView({
         </div>
       )}
 
-      {/* Empty state */}
       {!loading && !error && displayedItems.length === 0 && (
         <div className="mt-10 rounded-2xl border border-hairline bg-surface px-6 py-16 text-center">
           <p className="text-sm font-medium text-ink">当前分类筛选下暂无匹配影片</p>
@@ -534,7 +579,6 @@ export function CatalogView({
         </div>
       )}
 
-      {/* Poster grid */}
       {!loading && !error && displayedItems.length > 0 && (
         <div className="mt-8 grid grid-cols-2 gap-x-5 gap-y-8 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
           {displayedItems.map((item) => (
@@ -549,7 +593,6 @@ export function CatalogView({
         </div>
       )}
 
-      {/* Pagination */}
       {shouldUseRemote && !loading && !error && pageCount > 1 && (
         <div className="mt-10 flex items-center justify-center gap-4">
           <button

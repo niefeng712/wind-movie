@@ -36,6 +36,10 @@ import {
   saveSources,
   type BackupPayload,
 } from './services/storage';
+import {
+  fetchAggregatedMacCmsCatalog,
+  isRealMacCmsSource,
+} from './services/vodAdapter';
 import type {
   AppSettings,
   AppView,
@@ -116,10 +120,56 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [searchOpen, detailItem]);
 
-  const featuredItems = useMemo(
-    () => CURATED_CATALOG.filter((i) => i.featured),
-    []
+  // Real AppleCMS home feed for Discover page
+  const macCmsSources = useMemo(
+    () => sources.filter(isRealMacCmsSource),
+    [sources]
   );
+  const [discoverRemoteItems, setDiscoverRemoteItems] = useState<MediaItem[]>([]);
+  const [discoverLoading, setDiscoverLoading] = useState(false);
+  const [discoverError, setDiscoverError] = useState<string | null>(null);
+  const [discoverRefreshTick, setDiscoverRefreshTick] = useState(0);
+
+  useEffect(() => {
+    if (macCmsSources.length === 0) {
+      setDiscoverRemoteItems([]);
+      setDiscoverError(null);
+      setDiscoverLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    setDiscoverLoading(true);
+    setDiscoverError(null);
+    fetchAggregatedMacCmsCatalog(macCmsSources, 1, controller.signal)
+      .then((res) => {
+        setDiscoverRemoteItems(res.items);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted) return;
+        setDiscoverError(err instanceof Error ? err.message : '读取导入源失败');
+        setDiscoverRemoteItems([]);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setDiscoverLoading(false);
+      });
+    return () => controller.abort();
+  }, [macCmsSources, discoverRefreshTick]);
+
+  const usingRemoteDiscover = macCmsSources.length > 0 && discoverRemoteItems.length > 0;
+  const discoverPool = usingRemoteDiscover ? discoverRemoteItems : CURATED_CATALOG;
+
+  const featuredItems = useMemo(() => {
+    if (usingRemoteDiscover) {
+      return discoverRemoteItems.slice(0, 4);
+    }
+    return CURATED_CATALOG.filter((i) => i.featured);
+  }, [usingRemoteDiscover, discoverRemoteItems]);
+
+  useEffect(() => {
+    if (heroIndex >= featuredItems.length) {
+      setHeroIndex(0);
+    }
+  }, [heroIndex, featuredItems.length]);
 
   const historyMap = useMemo(() => {
     const map = new Map<string, WatchHistoryItem>();
@@ -375,29 +425,46 @@ export default function App() {
                 </section>
               )}
 
-              {/* Primary Curated Shelf */}
+              {/* Primary Curated / Imported Shelf */}
               <section>
-                <div className="mb-6 flex items-end justify-between">
+                <div className="mb-6 flex items-end justify-between gap-4">
                   <div>
                     <h2 className="font-display text-2xl font-bold tracking-tight text-ink">
-                      本周精选
+                      {usingRemoteDiscover ? '最新上架' : '本周精选'}
                     </h2>
-                    <p className="mt-1 text-xs text-ink-muted">
-                      内置多线路高清 HLS 影片，支持自适应清晰度与断流自愈
+                    <p className="mt-1 text-xs text-ink-muted tabular-nums">
+                      {usingRemoteDiscover
+                        ? `数据来源：${macCmsSources.map((s) => s.name).join('、')} · 已加载 ${discoverRemoteItems.length} 部影片`
+                        : discoverLoading
+                          ? `正在从 ${macCmsSources.map((s) => s.name).join('、')} 加载最新影片...`
+                          : discoverError
+                            ? `读取导入源失败（${discoverError}），暂显示内置演示影片`
+                            : '内置多线路高清 HLS 影片，导入苹果CMS源后将自动切换为你的源数据'}
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => navigate('catalog')}
-                    className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-ink-muted transition-colors hover:text-accent"
-                  >
-                    <span>进入片库</span>
-                    <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-                  </button>
+                  <div className="flex shrink-0 items-center gap-3">
+                    {discoverError && (
+                      <button
+                        type="button"
+                        onClick={() => setDiscoverRefreshTick((t) => t + 1)}
+                        className="cursor-pointer text-xs font-medium text-accent hover:underline"
+                      >
+                        重试
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => navigate('catalog')}
+                      className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-ink-muted transition-colors hover:text-accent"
+                    >
+                      <span>进入片库</span>
+                      <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-2 gap-x-5 gap-y-8 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-                  {CURATED_CATALOG.slice(0, 5).map((item) => {
+                  {discoverPool.slice(0, usingRemoteDiscover ? 10 : 5).map((item) => {
                     const h = historyMap.get(item.id);
                     const pct =
                       h && h.duration > 0 ? (h.currentTime / h.duration) * 100 : undefined;
@@ -415,67 +482,74 @@ export default function App() {
               </section>
 
               {/* Secondary Shelf */}
-              <section>
-                <div className="mb-6 flex items-end justify-between">
-                  <div>
-                    <h2 className="font-display text-2xl font-bold tracking-tight text-ink">
-                      剧集与典藏短片
-                    </h2>
-                    <p className="mt-1 text-xs text-ink-muted">
-                      可体验选集正倒序切换、自动连播、片头片尾跳过与本地弹幕笔记
-                    </p>
+              {discoverPool.length > (usingRemoteDiscover ? 10 : 5) && (
+                <section>
+                  <div className="mb-6 flex items-end justify-between">
+                    <div>
+                      <h2 className="font-display text-2xl font-bold tracking-tight text-ink">
+                        {usingRemoteDiscover ? '更多推荐' : '剧集与典藏短片'}
+                      </h2>
+                      <p className="mt-1 text-xs text-ink-muted">
+                        {usingRemoteDiscover
+                          ? `来自 ${macCmsSources.map((s) => s.name).join('、')} 的更多影片`
+                          : '可体验选集正倒序切换、自动连播、片头片尾跳过与本地弹幕笔记'}
+                      </p>
+                    </div>
                   </div>
-                </div>
 
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                  {CURATED_CATALOG.slice(5).map((item) => {
-                    const h = historyMap.get(item.id);
-                    return (
-                      <article
-                        key={item.id}
-                        className="flex flex-col justify-between rounded-2xl border border-hairline bg-surface p-5 transition-colors hover:bg-surface-hover/50"
-                      >
-                        <div>
-                          <p className="text-xs text-ink-muted tabular-nums">
-                            {item.category} · {item.year} · {item.region} · {item.durationLabel}
-                          </p>
-                          <h3 className="mt-2 font-display text-xl font-bold text-ink">
-                            {item.title}
-                          </h3>
-                          <p className="mt-2 line-clamp-2 text-xs leading-relaxed text-ink-muted">
-                            {item.synopsis}
-                          </p>
-                        </div>
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                    {discoverPool
+                      .slice(usingRemoteDiscover ? 10 : 5, usingRemoteDiscover ? 19 : undefined)
+                      .map((item) => {
+                        const h = historyMap.get(item.id);
+                        return (
+                          <article
+                            key={item.id}
+                            className="flex flex-col justify-between rounded-2xl border border-hairline bg-surface p-5 transition-colors hover:bg-surface-hover/50"
+                          >
+                            <div>
+                              <p className="text-xs text-ink-muted tabular-nums">
+                                {item.category} · {item.year || '未知'} · {item.region} · {item.durationLabel}
+                              </p>
+                              <h3 className="mt-2 font-display text-xl font-bold text-ink">
+                                {item.title}
+                              </h3>
+                              <p className="mt-2 line-clamp-2 text-xs leading-relaxed text-ink-muted">
+                                {item.synopsis}
+                              </p>
+                            </div>
 
-                        <div className="mt-5 flex items-center justify-between border-t border-hairline pt-4">
-                          <span className="text-xs font-medium text-accent tabular-nums">
-                            {item.rating.toFixed(1)} 分 · {item.lines.length} 条线路
-                          </span>
-                          <div className="flex items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => setDetailItem(item)}
-                              className="cursor-pointer rounded-lg border border-hairline bg-canvas px-3 py-1.5 text-xs font-medium text-ink hover:bg-surface"
-                            >
-                              详情
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                handlePlay(item, h?.lineId, h?.episodeId)
-                              }
-                              className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-accent px-3.5 py-1.5 text-xs font-semibold text-accent-ink hover:opacity-90"
-                            >
-                              <Play className="h-3 w-3 fill-current" aria-hidden="true" />
-                              <span>{h ? '续播' : '播放'}</span>
-                            </button>
-                          </div>
-                        </div>
-                      </article>
-                    );
-                  })}
-                </div>
-              </section>
+                            <div className="mt-5 flex items-center justify-between border-t border-hairline pt-4">
+                              <span className="text-xs font-medium text-accent tabular-nums">
+                                {item.rating > 0 ? `${item.rating.toFixed(1)} 分 · ` : ''}
+                                {item.lines.length} 条线路
+                              </span>
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setDetailItem(item)}
+                                  className="cursor-pointer rounded-lg border border-hairline bg-canvas px-3 py-1.5 text-xs font-medium text-ink hover:bg-surface"
+                                >
+                                  详情
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handlePlay(item, h?.lineId, h?.episodeId)
+                                  }
+                                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-accent px-3.5 py-1.5 text-xs font-semibold text-accent-ink hover:opacity-90"
+                                >
+                                  <Play className="h-3 w-3 fill-current" aria-hidden="true" />
+                                  <span>{h ? '续播' : '播放'}</span>
+                                </button>
+                              </div>
+                            </div>
+                          </article>
+                        );
+                      })}
+                  </div>
+                </section>
+              )}
 
               {/* Upgrade / Extension Sources Strip */}
               <section className="flex flex-col justify-between gap-6 border-t border-hairline pt-10 md:flex-row md:items-center">

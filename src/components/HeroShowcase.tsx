@@ -52,12 +52,27 @@ export function HeroShowcase({
           <div className="max-w-2xl">
             <p className="mb-3 text-xs font-medium text-amber-300/90 tabular-nums">
               {current.category}
-              <span className="mx-2 text-white/35" aria-hidden="true">·</span>
-              {current.year}
+              {current.year > 0 && (
+                <>
+                  <span className="mx-2 text-white/35" aria-hidden="true">·</span>
+                  {current.year}
+                </>
+              )}
               <span className="mx-2 text-white/35" aria-hidden="true">·</span>
               {current.region}
-              <span className="mx-2 text-white/35" aria-hidden="true">·</span>
-              {current.rating.toFixed(1)} 分
+              {current.rating > 0 ? (
+                <>
+                  <span className="mx-2 text-white/35" aria-hidden="true">·</span>
+                  {current.rating.toFixed(1)} 分
+                </>
+              ) : (
+                current.remarks && (
+                  <>
+                    <span className="mx-2 text-white/35" aria-hidden="true">·</span>
+                    {current.remarks}
+                  </>
+                )
+              )}
             </p>
 
             <h1 className="text-balance font-display text-4xl font-bold tracking-tight text-white sm:text-5xl lg:text-6xl">

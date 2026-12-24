@@ -298,19 +298,166 @@ export async function fetchRemoteCatalog(
   };
 }
 
+export function isRealMacCmsSource(source: VodSource): boolean {
+  if (!source.enabled || source.type !== 'maccms') return false;
+  try {
+    const host = new URL(source.url).hostname.toLowerCase();
+    return host !== 'example.com' && host !== 'www.example.com';
+  } catch {
+    return false;
+  }
+}
+
+const sourceCategoryCache = new Map<string, { id: string; name: string }[]>();
+
+export async function fetchSourceCategories(
+  source: VodSource,
+  signal?: AbortSignal
+): Promise<{ id: string; name: string }[]> {
+  if (sourceCategoryCache.has(source.id)) {
+    return sourceCategoryCache.get(source.id)!;
+  }
+  try {
+    const payload = await fetchJsonViaSource(
+      source,
+      buildVodApiUrl(source.url, { ac: 'list' }),
+      signal
+    );
+    const cats = Array.isArray(payload.class)
+      ? payload.class.map((c) => ({ id: String(c.type_id), name: String(c.type_name || '').trim() })).filter((c) => c.id && c.name)
+      : [];
+    if (cats.length > 0) {
+      sourceCategoryCache.set(source.id, cats);
+    }
+    return cats;
+  } catch {
+    return [];
+  }
+}
+
+const CHANNEL_KEYWORDS: Record<string, RegExp> = {
+  电影: /电影|动作片|喜剧片|爱情片|科幻片|恐怖片|剧情片|战争片|灾难片|奇幻片|悬疑片|惊悚片|犯罪片|动画片|记录片|邵氏/,
+  剧集: /连续剧|电视剧|国产剧|香港剧|港剧|台湾剧|台剧|韩国剧|韩剧|欧美剧|美剧|日本剧|日剧|泰国剧|泰剧|海外剧|剧集/,
+  动漫: /动漫|动画片|番剧|国漫|日漫|欧美动漫|港台动漫|国产动漫|日韩动漫/,
+  综艺: /综艺|真人秀|脱口秀|大陆综艺|港台综艺|日韩综艺|欧美综艺/,
+  纪录片: /纪录|记录|纪实/,
+  短剧: /短剧|微剧|爽文|反转|都市日常|现代言情|古装仙侠|重生|穿越|脑洞/,
+};
+
+const GENRE_ALIASES: Record<string, RegExp> = {
+  动画: /动画|动漫|番剧|卡通/,
+  动漫: /动漫|动画|番剧/,
+  纪录: /纪录|记录|纪实/,
+  古装: /古装|历史|武侠|仙侠|宫廷/,
+};
+
+export function findMatchingTypeIds(
+  categories: { id: string; name: string }[],
+  channel = '全部',
+  genre = '全部'
+): string[] {
+  if (!categories.length) return [];
+
+  const genreRe =
+    genre !== '全部'
+      ? GENRE_ALIASES[genre] || new RegExp(genre.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i')
+      : null;
+
+  const channelRe = channel !== '全部' ? CHANNEL_KEYWORDS[channel] || new RegExp(channel, 'i') : null;
+
+  // 1. Exact/combined match (channel + genre)
+  if (genreRe && channelRe) {
+    const both = categories.filter((c) => channelRe.test(c.name) && genreRe.test(c.name));
+    if (both.length > 0) return both.slice(0, 3).map((c) => c.id);
+  }
+
+  // 2. Genre match across categories (e.g. 动作 -> 动作片)
+  if (genreRe) {
+    const byGenre = categories.filter((c) => genreRe.test(c.name));
+    if (byGenre.length > 0) return byGenre.slice(0, 3).map((c) => c.id);
+  }
+
+  // 3. Channel match (e.g. 电影 -> 电影片/动作片/喜剧片...)
+  if (channelRe) {
+    const byChannel = categories.filter((c) => channelRe.test(c.name));
+    if (byChannel.length > 0) {
+      // Prefer explicit parent category name first if present
+      const exactParent = byChannel.find((c) =>
+        channel === '电影'
+          ? /^(电影|电影片)$/.test(c.name)
+          : channel === '剧集'
+            ? /^(连续剧|电视剧|剧集)$/.test(c.name)
+            : channel === '动漫'
+              ? /^(动漫|动画片)$/.test(c.name)
+              : channel === '综艺'
+                ? /^综艺$/.test(c.name)
+                : channel === '短剧'
+                  ? /^短剧$/.test(c.name)
+                  : c.name === channel
+      );
+      if (exactParent) return [exactParent.id];
+      return byChannel.slice(0, 3).map((c) => c.id);
+    }
+  }
+
+  return [];
+}
+
 export async function fetchAggregatedMacCmsCatalog(
   macCmsSources: VodSource[],
   page = 1,
-  signal?: AbortSignal
-): Promise<RemoteCatalogPage> {
+  signal?: AbortSignal,
+  filterOptions?: { channel?: string; genre?: string }
+): Promise<{
+  items: MediaItem[];
+  categories: { id: string; name: string }[];
+  page: number;
+  pageCount: number;
+  total: number;
+  matchedByTypeId: boolean;
+}> {
   if (macCmsSources.length === 0) {
-    return { items: [], categories: [], page: 1, pageCount: 1, total: 0 };
+    return {
+      items: [],
+      categories: [],
+      page: 1,
+      pageCount: 1,
+      total: 0,
+      matchedByTypeId: false,
+    };
   }
 
-  const settled = await Promise.allSettled(
-    macCmsSources.map((src) => fetchRemoteCatalog(src, { page }, signal))
-  );
+  const channel = filterOptions?.channel || '全部';
+  const genre = filterOptions?.genre || '全部';
+  const needsCategoryLookup = channel !== '全部' || genre !== '全部';
 
+  const requests: Promise<RemoteCatalogPage>[] = [];
+  let matchedByTypeId = false;
+
+  if (needsCategoryLookup) {
+    const catLists = await Promise.all(
+      macCmsSources.map((src) => fetchSourceCategories(src, signal))
+    );
+    macCmsSources.forEach((src, idx) => {
+      const matchedIds = findMatchingTypeIds(catLists[idx], channel, genre);
+      if (matchedIds.length > 0) {
+        matchedByTypeId = true;
+        matchedIds.forEach((typeId) => {
+          requests.push(fetchRemoteCatalog(src, { page, typeId }, signal));
+        });
+      } else {
+        requests.push(fetchRemoteCatalog(src, { page }, signal));
+      }
+    });
+  } else {
+    macCmsSources.forEach((src) => {
+      requests.push(fetchRemoteCatalog(src, { page }, signal));
+    });
+  }
+
+  const settled = await Promise.allSettled(requests);
+
+  const seenIds = new Set<string>();
   const items: MediaItem[] = [];
   const categoryMap = new Map<string, string>();
   let maxPageCount = 1;
@@ -319,7 +466,12 @@ export async function fetchAggregatedMacCmsCatalog(
 
   settled.forEach((res) => {
     if (res.status === 'fulfilled') {
-      items.push(...res.value.items);
+      res.value.items.forEach((item) => {
+        if (!seenIds.has(item.id)) {
+          seenIds.add(item.id);
+          items.push(item);
+        }
+      });
       maxPageCount = Math.max(maxPageCount, res.value.pageCount);
       totalSum += res.value.total;
       res.value.categories.forEach((c) => {
@@ -340,6 +492,7 @@ export async function fetchAggregatedMacCmsCatalog(
     page,
     pageCount: maxPageCount,
     total: totalSum || items.length,
+    matchedByTypeId,
   };
 }
 
@@ -352,7 +505,7 @@ export async function searchAllSources(
   if (!q) return [];
 
   const enabled = sources.filter(
-    (s) => s.enabled && (s.type === 'builtin' || s.type === 'maccms')
+    (s) => s.enabled && (s.type === 'builtin' || isRealMacCmsSource(s))
   );
 
   const settled = await Promise.allSettled(
