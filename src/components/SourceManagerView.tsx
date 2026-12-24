@@ -17,7 +17,11 @@ import {
   parseBackupJson,
   type BackupPayload,
 } from '../services/storage';
-import { probeVodSource, validateSourceImportJson } from '../services/vodAdapter';
+import {
+  fetchAndParseSourceImportUrl,
+  parseSourceImportDetailed,
+  probeVodSource,
+} from '../services/vodAdapter';
 import type { AppSettings, VodSource, VodSourceType } from '../types/movie';
 
 interface SourceManagerViewProps {
@@ -119,9 +123,11 @@ export function SourceManagerView({
   const [newProxy, setNewProxy] = useState(true);
   const [newDesc, setNewDesc] = useState('');
 
-  // Import JSON modal state
+  // Import JSON / TVBox subscription modal state
   const [showImportBox, setShowImportBox] = useState(false);
   const [importText, setImportText] = useState('');
+  const [importUrl, setImportUrl] = useState('');
+  const [importingUrl, setImportingUrl] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const flash = (type: 'ok' | 'err', text: string) => {
@@ -196,21 +202,59 @@ export function SourceManagerView({
     onUpdateSources(copy.map((s, i) => ({ ...s, priority: i + 1 })));
   };
 
+  const applyImportSummary = (summary: ReturnType<typeof parseSourceImportDetailed>) => {
+    if (summary.sources.length === 0) {
+      flash(
+        'err',
+        summary.tvboxSpiderCount > 0
+          ? `未找到可直接兼容的 MacCMS/M3U8 源（检测到 ${summary.tvboxSpiderCount} 个原生 Spider/JAR 规则）`
+          : '未解析到有效的源配置'
+      );
+      return;
+    }
+    const existingUrls = new Set(sources.map((s) => s.url));
+    const fresh = summary.sources.filter((s) => !existingUrls.has(s.url));
+    onUpdateSources([...sources, ...fresh]);
+    setShowImportBox(false);
+    setImportText('');
+    setImportUrl('');
+
+    if (summary.format === 'tvbox') {
+      const maccmsCount = fresh.filter((s) => s.type === 'maccms' && s.enabled).length;
+      const spiderNote =
+        summary.tvboxSpiderCount > 0
+          ? `，检测到 ${summary.tvboxSpiderCount} 个原生 Spider/JAR 规则（Web 端无法直接运行，已停用或跳过）`
+          : '';
+      flash(
+        'ok',
+        `已识别 TVBox 配置：新增 ${fresh.length} 个源（含 ${maccmsCount} 个可直接使用的 MacCMS 源）${spiderNote}`
+      );
+    } else {
+      flash('ok', `成功导入 ${fresh.length} 个新源（自动跳过重复地址）`);
+    }
+  };
+
   const handleImportSourcesJson = () => {
     try {
-      const parsed = validateSourceImportJson(importText);
-      if (parsed.length === 0) {
-        flash('err', '未解析到有效的源配置');
-        return;
-      }
-      const existingUrls = new Set(sources.map((s) => s.url));
-      const fresh = parsed.filter((s) => !existingUrls.has(s.url));
-      onUpdateSources([...sources, ...fresh]);
-      setShowImportBox(false);
-      setImportText('');
-      flash('ok', `成功导入 ${fresh.length} 个新源（自动跳过重复地址）`);
+      applyImportSummary(parseSourceImportDetailed(importText));
     } catch (err) {
       flash('err', err instanceof Error ? err.message : 'JSON 解析失败');
+    }
+  };
+
+  const handleImportTvboxUrl = async () => {
+    if (!importUrl.trim()) {
+      flash('err', '请输入 TVBox 或 JSON 源订阅地址');
+      return;
+    }
+    setImportingUrl(true);
+    try {
+      const summary = await fetchAndParseSourceImportUrl(importUrl);
+      applyImportSummary(summary);
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : '拉取订阅地址失败');
+    } finally {
+      setImportingUrl(false);
     }
   };
 
@@ -261,7 +305,7 @@ export function SourceManagerView({
             源管理与设置
           </h1>
           <p className="mt-1 text-sm text-ink-muted">
-            兼容小猫影视 / MacCMS v10 JSON 接口与 M3U8 清单 · 默认直连播放，网页端可选内置跨域中转（无需 VPN）
+            兼容 TVBox 订阅 / 小猫影视 / MacCMS v10 JSON 接口与 M3U8 清单 · 实时直连源站最新内容，无需手动采集
           </p>
         </div>
 
@@ -408,18 +452,38 @@ export function SourceManagerView({
         </form>
       )}
 
-      {/* Bulk import JSON box */}
+      {/* Bulk import JSON / TVBox subscription box */}
       {showImportBox && (
         <div className="mt-5 rounded-2xl border border-hairline bg-surface p-5">
-          <p className="text-sm font-semibold text-ink">粘贴 JSON 源列表</p>
+          <p className="text-sm font-semibold text-ink">批量导入源（兼容 TVBox JSON 订阅）</p>
           <p className="mt-1 text-xs text-ink-muted">
-            支持数组格式或 <code className="font-mono text-ink">{'{ "sources": [...] }'}</code> 格式，自动跳过重复地址。
+            支持 TVBox <code className="font-mono text-ink">{'{ "sites": [...] }'}</code>（含注释容错）、源数组或{' '}
+            <code className="font-mono text-ink">{'{ "sources": [...] }'}</code> 格式，自动跳过重复地址；TVBox 原生 JAR/Spider 规则在网页端无法运行，会自动停用或跳过。
           </p>
+
+          <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center">
+            <input
+              type="url"
+              value={importUrl}
+              onChange={(e) => setImportUrl(e.target.value)}
+              placeholder="输入 TVBox / JSON 订阅链接（https://.../tvbox.json）"
+              className="flex-1 rounded-lg border border-hairline bg-canvas px-3 py-2 font-mono text-xs text-ink focus:border-accent focus:outline-none"
+            />
+            <button
+              type="button"
+              disabled={importingUrl}
+              onClick={handleImportTvboxUrl}
+              className="cursor-pointer whitespace-nowrap rounded-lg bg-accent px-4 py-2 text-xs font-semibold text-accent-ink hover:opacity-90 disabled:opacity-50"
+            >
+              {importingUrl ? '正在拉取解析...' : '从链接导入'}
+            </button>
+          </div>
+
           <textarea
             rows={6}
             value={importText}
             onChange={(e) => setImportText(e.target.value)}
-            placeholder={`[\n  {\n    "name": "示例影视源",\n    "type": "maccms",\n    "url": "https://example.com/api.php/provide/vod/",\n    "useProxy": true\n  }\n]`}
+            placeholder={`或者直接粘贴 TVBox / JSON 配置文本：\n{\n  "sites": [\n    {\n      "key": "baofeng",\n      "name": "暴风资源",\n      "type": 1,\n      "api": "https://example.com/api.php/provide/vod/"\n    }\n  ]\n}`}
             className="mt-3 w-full rounded-xl border border-hairline bg-canvas p-3 font-mono text-xs text-ink focus:border-accent focus:outline-none"
           />
           <div className="mt-3 flex justify-end gap-2">
@@ -435,7 +499,7 @@ export function SourceManagerView({
               onClick={handleImportSourcesJson}
               className="cursor-pointer rounded-lg bg-accent px-4 py-2 text-xs font-semibold text-accent-ink"
             >
-              确认导入
+              导入粘贴内容
             </button>
           </div>
         </div>

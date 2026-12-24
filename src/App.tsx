@@ -37,6 +37,7 @@ import {
   type BackupPayload,
 } from './services/storage';
 import {
+  dedupeMediaItems,
   fetchAggregatedMacCmsCatalog,
   isRealMacCmsSource,
 } from './services/vodAdapter';
@@ -142,7 +143,7 @@ export default function App() {
     setDiscoverError(null);
     fetchAggregatedMacCmsCatalog(macCmsSources, 1, controller.signal)
       .then((res) => {
-        setDiscoverRemoteItems(res.items);
+        setDiscoverRemoteItems(dedupeMediaItems(res.items));
       })
       .catch((err) => {
         if (controller.signal.aborted) return;

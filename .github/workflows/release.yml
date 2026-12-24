@@ -110,7 +110,8 @@ jobs:
 
   build-macos:
     needs: prepare-release
-    runs-on: macos-latest
+    runs-on: macos-14
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -227,8 +228,10 @@ jobs:
           gh release upload "$TAG" "$APK_OUT" --clobber
 
   build-ios:
-    needs: prepare-release
-    runs-on: macos-latest
+    needs: [prepare-release, build-macos]
+    if: always() && needs.prepare-release.result == 'success'
+    runs-on: macos-14
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -297,7 +300,7 @@ jobs:
           import json, os, subprocess
           tag = os.environ["TAG"]
           repo = os.environ["REPO"]
-          raw = subprocess.check_output(["gh", "release", "view", tag, "--json", "assets,body,publishedAt"], text=True)
+          raw = subprocess.check_output(["gh", "release", "view", tag, "-R", repo, "--json", "assets,body,publishedAt"], text=True)
           info = json.loads(raw)
           assets = {}
           for a in info.get("assets", []):
@@ -327,4 +330,4 @@ jobs:
               json.dump(manifest, f, ensure_ascii=False, indent=2)
           print(json.dumps(manifest, ensure_ascii=False, indent=2))
           EOF
-          gh release upload "$TAG" latest.json --clobber
+          gh release upload "$TAG" latest.json -R "$REPO" --clobber

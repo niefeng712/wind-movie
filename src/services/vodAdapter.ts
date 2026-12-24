@@ -765,13 +765,14 @@ export async function fetchAggregatedMacCmsCatalog(
   }
 
   const { totalSum, sourceTotals, maxPageCount } = summarizePerSourceTotals(settled, metas);
+  const dedupedItems = dedupeMediaItems(items);
 
   return {
-    items,
+    items: dedupedItems,
     categories: Array.from(categoryMap.entries()).map(([name, id]) => ({ id, name })),
     page,
     pageCount: matchedByTypeId ? maxPageCount : Math.max(1, Math.ceil(maxPageCount / 2)),
-    total: totalSum || items.length,
+    total: totalSum || dedupedItems.length,
     sourceTotals,
     matchedByTypeId,
     matchedChannelByTypeId: matchedByTypeId && allMatchedChannel,
@@ -1133,14 +1134,16 @@ export async function scanCatalogWithFilters(
 
   const sourceTotals = Array.from(sourceTotalsMap.values());
   const totalSum = sourceTotals.reduce((acc, s) => acc + s.total, 0);
+  const dedupedCollected =
+    macCmsSources.length > 1 ? dedupeMediaItems(collected) : collected;
 
   return {
-    items: collected,
+    items: dedupedCollected,
     categories: Array.from(categoryMap.entries()).map(([name, id]) => ({ id, name })),
     page: startPage,
     nextPage: cursorPage,
     pageCount: maxPageCount,
-    total: totalSum || collected.length,
+    total: totalSum || dedupedCollected.length,
     sourceTotals,
     scannedPages: totalScannedPages,
     exhausted,
@@ -1221,14 +1224,14 @@ export interface AlternativeSourceMatch {
 }
 
 const TITLE_SUFFIX_RE =
-  /[\s·\-_:：]*[(\[（【]?\s*(?:hd|bd|4k|1080p|720p|tc|ts|cam|国语版?|粤语版?|英语版?|中字|中英双字|抢先版|完整版|未删减版?|修复版|导演剪辑版|剧场版|加长版|纯净版|高清)\s*[)\]）】]?$/gi;
+  /[\s·\-_:：]*[(\[（【]?\s*(?:hd|bd|4k|1080p|720p|tc|ts|cam|国语版?|粤语版?|英语版?|中字|中英双字|抢先版|完整版|未删减版?|修复版|导演剪辑版|剧场版|加长版|纯净版|高清|(?:19|20)\d{2})\s*[)\]）】]?$/gi;
 
 export function extractSearchTitle(rawTitle: string): string {
   let clean = (rawTitle || '').trim();
-  // Repeatedly strip trailing quality/edition tags
-  for (let i = 0; i < 3; i += 1) {
+  // Repeatedly strip trailing quality/edition/year tags
+  for (let i = 0; i < 4; i += 1) {
     const next = clean.replace(TITLE_SUFFIX_RE, '').trim();
-    if (next === clean) break;
+    if (next === clean || next.length === 0) break;
     clean = next;
   }
   return clean || rawTitle.trim();
@@ -1238,6 +1241,40 @@ export function normalizeMediaTitle(rawTitle: string): string {
   return extractSearchTitle(rawTitle)
     .toLowerCase()
     .replace(/[\s·\-_:：,，.。!！?？'"《》()（）[\]【】/\\]/g, '');
+}
+
+function getMediaDedupeScore(item: MediaItem): number {
+  let score = 0;
+  if (item.posterUrl) score += 20;
+  score += Math.min(10, item.lines.length * 3);
+  const epCount = item.lines[0]?.episodes.length || 0;
+  score += Math.min(10, epCount > 1 ? 4 + Math.floor(epCount / 10) : 2);
+  if (item.rating > 0) score += 5;
+  // Prefer cleaner title without redundant parenthetical year like （1978）
+  if (!/[(\[（【]\s*(?:19|20)\d{2}\s*[)\]）】]/.test(item.title)) score += 3;
+  return score;
+}
+
+export function dedupeMediaItems(items: MediaItem[]): MediaItem[] {
+  const bestByKey = new Map<string, { item: MediaItem; score: number; index: number }>();
+
+  items.forEach((item, idx) => {
+    const normTitle = normalizeMediaTitle(item.title);
+    const key = normTitle
+      ? `${normTitle}::${item.year > 0 ? item.year : (item.region || '').trim()}`
+      : item.id;
+    const score = getMediaDedupeScore(item);
+    const existing = bestByKey.get(key);
+    if (!existing) {
+      bestByKey.set(key, { item, score, index: idx });
+    } else if (score > existing.score) {
+      bestByKey.set(key, { item, score, index: existing.index });
+    }
+  });
+
+  return Array.from(bestByKey.values())
+    .sort((a, b) => a.index - b.index)
+    .map((entry) => entry.item);
 }
 
 const alternativeSourceCache = new Map<
@@ -1371,25 +1408,215 @@ export async function findAlternativeSourcesForMedia(
   return results;
 }
 
-export function validateSourceImportJson(raw: string): VodSource[] {
-  const parsed = JSON.parse(raw) as unknown;
+export interface SourceImportSummary {
+  sources: VodSource[];
+  format: 'wind-movie' | 'tvbox';
+  skippedCount: number;
+  tvboxSpiderCount: number;
+}
+
+/**
+ * Strips // line comments and /* *\/ block comments outside JSON strings,
+ * plus trailing commas — very common in community TVBox JSON configs.
+ */
+function stripJsonCommentsAndTrailingCommas(input: string): string {
+  const src = input.replace(/^\uFEFF/, '');
+  let out = '';
+  let inString = false;
+  let escape = false;
+
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i];
+    const next = src[i + 1];
+
+    if (inString) {
+      out += ch;
+      if (escape) {
+        escape = false;
+      } else if (ch === '\\') {
+        escape = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+
+    // Line comment
+    if (ch === '/' && next === '/') {
+      while (i < src.length && src[i] !== '\n') i += 1;
+      out += '\n';
+      continue;
+    }
+
+    // Block comment
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) i += 1;
+      i += 1;
+      continue;
+    }
+
+    out += ch;
+  }
+
+  return out.replace(/,\s*([}\]])/g, '$1').trim();
+}
+
+function parseJsonLoose(raw: string): unknown {
+  try {
+    return JSON.parse(raw.replace(/^\uFEFF/, '').trim());
+  } catch {
+    const cleaned = stripJsonCommentsAndTrailingCommas(raw);
+    return JSON.parse(cleaned);
+  }
+}
+
+export function parseSourceImportDetailed(raw: string): SourceImportSummary {
+  const parsed = parseJsonLoose(raw);
+
+  // Format 1: TVBox config ({ sites: [...] })
+  if (
+    typeof parsed === 'object' &&
+    parsed !== null &&
+    !Array.isArray(parsed) &&
+    Array.isArray((parsed as { sites?: unknown }).sites)
+  ) {
+    const sites = (parsed as { sites: unknown[] }).sites;
+    const sources: VodSource[] = [];
+    let skippedCount = 0;
+    let tvboxSpiderCount = 0;
+
+    sites.forEach((entry, idx) => {
+      if (!entry || typeof entry !== 'object') {
+        skippedCount += 1;
+        return;
+      }
+      const site = entry as Record<string, unknown>;
+      const rawName = typeof site.name === 'string' ? site.name.trim() : '';
+      const rawApi = typeof site.api === 'string' ? site.api.trim() : '';
+      const rawKey = typeof site.key === 'string' ? site.key.trim() : `tvbox-${idx}`;
+      const siteType = Number(site.type);
+
+      if (!rawName || !rawApi) {
+        skippedCount += 1;
+        return;
+      }
+
+      // Standard HTTP(S) MacCMS JSON API (TVBox type=1)
+      if (siteType === 1 && /^https?:\/\//i.test(rawApi)) {
+        sources.push({
+          id: `tvbox-${rawKey}-${Date.now()}-${idx}`,
+          name: rawName,
+          type: 'maccms',
+          url: rawApi,
+          enabled: true,
+          useProxy: true,
+          priority: 10 + idx,
+          description: '从 TVBox 配置导入（MacCMS JSON 采集接口）',
+        });
+        return;
+      }
+
+      // HTTP(S) XML MacCMS API (TVBox type=0) — try normalizing /at/xml to JSON endpoint if applicable
+      if (siteType === 0 && /^https?:\/\//i.test(rawApi)) {
+        const normalizedUrl = rawApi.replace(/\/at\/xml\/?$/i, '/');
+        sources.push({
+          id: `tvbox-${rawKey}-${Date.now()}-${idx}`,
+          name: rawName,
+          type: 'maccms',
+          url: normalizedUrl,
+          enabled: normalizedUrl !== rawApi || rawApi.includes('/provide/vod'),
+          useProxy: true,
+          priority: 20 + idx,
+          description: '从 TVBox 配置导入（原 type=0 接口，请测速确认支持 JSON 返回）',
+        });
+        return;
+      }
+
+      // Direct M3U8 playlist if present
+      if (/^https?:\/\/.*\.m3u8(\?|$)/i.test(rawApi)) {
+        sources.push({
+          id: `tvbox-${rawKey}-${Date.now()}-${idx}`,
+          name: rawName,
+          type: 'm3u8',
+          url: rawApi,
+          enabled: true,
+          useProxy: false,
+          priority: 30 + idx,
+          description: '从 TVBox 配置导入（M3U8 列表）',
+        });
+        return;
+      }
+
+      // HTTP(S) JS / JAR spider rules (type=3 or type=4) — keep disabled safely
+      if (/^https?:\/\//i.test(rawApi) && (siteType === 3 || siteType === 4)) {
+        tvboxSpiderCount += 1;
+        sources.push({
+          id: `tvbox-${rawKey}-${Date.now()}-${idx}`,
+          name: rawName,
+          type: 'js-rule',
+          url: rawApi,
+          enabled: false,
+          useProxy: true,
+          priority: 50 + idx,
+          description: `TVBox 扩展规则（type=${siteType}，浏览器端不支持直接运行原生 Spider/JS 脚本，已安全停用）`,
+        });
+        return;
+      }
+
+      // Skip non-HTTP pseudo APIs like csp_XPath / csp_AppYs / etc.
+      if (rawApi.startsWith('csp_')) {
+        tvboxSpiderCount += 1;
+      }
+      skippedCount += 1;
+    });
+
+    return {
+      sources,
+      format: 'tvbox',
+      skippedCount,
+      tvboxSpiderCount,
+    };
+  }
+
+  // Format 2: wind-movie array or { sources: [...] }
   const list = Array.isArray(parsed)
     ? parsed
-    : typeof parsed === 'object' && parsed && Array.isArray((parsed as { sources?: unknown }).sources)
+    : typeof parsed === 'object' &&
+        parsed &&
+        Array.isArray((parsed as { sources?: unknown }).sources)
       ? (parsed as { sources: unknown[] }).sources
       : null;
 
   if (!list) {
-    throw new Error('JSON 必须是源数组，或包含 sources 数组的对象');
+    throw new Error('无法识别的 JSON 格式：请粘贴源数组、{ "sources": [...] } 或 TVBox { "sites": [...] } 配置');
   }
 
-  return list
+  let skippedCount = 0;
+  const sources = list
     .map((entry, idx): VodSource | null => {
-      if (!entry || typeof entry !== 'object') return null;
+      if (!entry || typeof entry !== 'object') {
+        skippedCount += 1;
+        return null;
+      }
       const obj = entry as Record<string, unknown>;
-      const url = typeof obj.url === 'string' ? obj.url.trim() : '';
+      const url =
+        typeof obj.url === 'string'
+          ? obj.url.trim()
+          : typeof obj.api === 'string'
+            ? obj.api.trim()
+            : '';
       const name = typeof obj.name === 'string' ? obj.name.trim() : '';
-      if (!url || !name) return null;
+      if (!url || !name || !/^https?:\/\//i.test(url)) {
+        skippedCount += 1;
+        return null;
+      }
       const rawType = typeof obj.type === 'string' ? obj.type : 'maccms';
       const type =
         rawType === 'builtin' || rawType === 'm3u8' || rawType === 'js-rule'
@@ -1410,4 +1637,32 @@ export function validateSourceImportJson(raw: string): VodSource[] {
       };
     })
     .filter((s): s is VodSource => s !== null);
+
+  return {
+    sources,
+    format: 'wind-movie',
+    skippedCount,
+    tvboxSpiderCount: 0,
+  };
+}
+
+export function validateSourceImportJson(raw: string): VodSource[] {
+  return parseSourceImportDetailed(raw).sources;
+}
+
+export async function fetchAndParseSourceImportUrl(
+  configUrl: string
+): Promise<SourceImportSummary> {
+  const trimmed = configUrl.trim();
+  if (!/^https?:\/\//i.test(trimmed)) {
+    throw new Error('订阅地址必须以 http:// 或 https:// 开头');
+  }
+  const proxyUrl = `/api/proxy/config?url=${encodeURIComponent(trimmed)}`;
+  const res = await fetch(proxyUrl);
+  if (!res.ok) {
+    const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(errBody?.error || `读取订阅地址失败（HTTP ${res.status}）`);
+  }
+  const text = await res.text();
+  return parseSourceImportDetailed(text);
 }

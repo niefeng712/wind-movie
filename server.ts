@@ -247,6 +247,34 @@ async function createServer() {
     }
   });
 
+  // Remote config text proxy (supports TVBox JSON configs with comments)
+  app.get('/api/proxy/config', async (req: Request, res: Response) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url : '';
+    try {
+      const target = await validateExternalUrl(rawUrl);
+      const upstream = await fetchWithTimeout(target, 'application/json, text/plain, */*');
+      if (!upstream.ok) {
+        res.status(upstream.status).json({
+          error: `订阅地址返回错误状态 HTTP ${upstream.status}`,
+        });
+        return;
+      }
+      const text = await readTextCapped(upstream);
+      const cleaned = text.replace(/^\uFEFF/, '');
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(cleaned);
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? err.name === 'AbortError'
+            ? '订阅地址响应超时'
+            : err.message
+          : '获取订阅配置失败';
+      res.status(502).json({ error: message });
+    }
+  });
+
   // M3U8 playlist proxy with absolute URL rewriting
   app.get('/api/proxy/m3u8', async (req: Request, res: Response) => {
     const rawUrl = typeof req.query.url === 'string' ? req.query.url : '';
