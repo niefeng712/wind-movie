@@ -53,6 +53,57 @@ const REGION_OPTIONS = [
 ];
 const LANG_OPTIONS = ['全部', '国语', '粤语', '英语', '日语', '韩语', '无对白', '其他'];
 
+const PREFETCH_AHEAD_STANDARD = 5;
+const PREFETCH_AHEAD_DEEP = 4;
+const PREFETCH_DELAY_MS = 320;
+
+interface CachedPageEntry {
+  items: MediaItem[];
+  matchedChannelByTypeId: boolean;
+  matchedGenreByTypeId: boolean;
+}
+
+type PageToken = number | 'ellipsis-left' | 'ellipsis-right';
+
+function buildPageTokens(current: number, total: number): PageToken[] {
+  if (total <= 9) {
+    return Array.from({ length: total }, (_, i) => i + 1);
+  }
+
+  const start = current <= 4 ? 2 : Math.max(2, current - 2);
+  const end =
+    current <= 4
+      ? Math.min(total - 1, 6)
+      : current >= total - 3
+      ? total - 1
+      : Math.min(total - 1, current + 2);
+
+  const tokens: PageToken[] = [1];
+  if (start > 2) tokens.push('ellipsis-left');
+  for (let p = start; p <= end; p++) tokens.push(p);
+  if (end < total - 1) tokens.push('ellipsis-right');
+  tokens.push(total);
+  return tokens;
+}
+
+function delay(ms: number, signal: AbortSignal): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve(false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 function FilterRow({
   label,
   options,
@@ -141,20 +192,30 @@ export function CatalogView({
   const [sourceTotals, setSourceTotals] = useState<SourceTotalBreakdown[]>([]);
   const [pageCount, setPageCount] = useState(1);
   const [jumpPageInput, setJumpPageInput] = useState('');
-  const [appendMode, setAppendMode] = useState(false);
 
-  // Deep scan state (for year / region / language secondary filtering)
+  // Sequential page cache & background preloader state
+  const [cachedPages, setCachedPages] = useState<number[]>([]);
+  const [prefetchingPage, setPrefetchingPage] = useState<number | null>(null);
   const [scannedPages, setScannedPages] = useState(0);
-  const [scanNextPage, setScanNextPage] = useState(1);
   const [scanExhausted, setScanExhausted] = useState(false);
   const [serverFiltered, setServerFiltered] = useState(false);
-  const [scanningMore, setScanningMore] = useState(false);
-  const scanAbortRef = useRef<AbortController | null>(null);
-  const sentinelRef = useRef<HTMLDivElement | null>(null);
+
+  const pageCacheRef = useRef<Map<number, CachedPageEntry>>(new Map());
+  const cacheKeyRef = useRef('');
+  const foregroundAbortRef = useRef<AbortController | null>(null);
+  const prefetchAbortRef = useRef<AbortController | null>(null);
+  const deepSeenIdsRef = useRef<Set<string>>(new Set());
+  const deepNextScanPageRef = useRef(1);
+  const deepExhaustedRef = useRef(false);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
+
+  const syncCachedPages = () => {
+    const sorted = Array.from(pageCacheRef.current.keys()).sort((a, b) => a - b);
+    setCachedPages(sorted);
+  };
 
   useEffect(() => {
     if (!dropdownSources.some((s) => s.id === selectedSourceId)) {
@@ -170,7 +231,8 @@ export function CatalogView({
 
   useEffect(() => {
     return () => {
-      scanAbortRef.current?.abort();
+      foregroundAbortRef.current?.abort();
+      prefetchAbortRef.current?.abort();
     };
   }, []);
 
@@ -188,8 +250,87 @@ export function CatalogView({
     [isHomeAggregate, macCmsSources, activeRemoteSource]
   );
 
+  const queryKey = useMemo(
+    () =>
+      JSON.stringify({
+        selectedSourceId,
+        sourceIds: activeSourcesForQuery.map((s) => s.id),
+        channel,
+        genre,
+        region,
+        year,
+        language,
+        remoteTypeId,
+        refreshTick,
+        isDeepFilterActive,
+      }),
+    [
+      selectedSourceId,
+      activeSourcesForQuery,
+      channel,
+      genre,
+      region,
+      year,
+      language,
+      remoteTypeId,
+      refreshTick,
+      isDeepFilterActive,
+    ]
+  );
+
+  const fetchStandardPage = async (targetPage: number, signal: AbortSignal) => {
+    if (isHomeAggregate) {
+      return fetchAggregatedMacCmsCatalog(macCmsSources, targetPage, signal, {
+        channel,
+        genre,
+      });
+    }
+
+    // Single AppleCMS source: if genre is selected without explicit channel id, aggregate across matching sub-categories
+    if (!remoteTypeId && genre !== '全部') {
+      return fetchAggregatedMacCmsCatalog([activeRemoteSource!], targetPage, signal, {
+        channel: '全部',
+        genre,
+      });
+    }
+
+    const res = await fetchRemoteCatalog(
+      activeRemoteSource!,
+      { page: targetPage, typeId: remoteTypeId || undefined },
+      signal
+    );
+    return {
+      ...res,
+      sourceTotals: [
+        {
+          id: activeRemoteSource!.id,
+          name: activeRemoteSource!.name,
+          total: res.total,
+        },
+      ],
+      matchedByTypeId: Boolean(remoteTypeId),
+      matchedChannelByTypeId: Boolean(remoteTypeId),
+      matchedGenreByTypeId: false,
+    };
+  };
+
+  // Foreground fetch effect for active page (instant from cache if preloaded)
   useEffect(() => {
-    scanAbortRef.current?.abort();
+    foregroundAbortRef.current?.abort();
+    prefetchAbortRef.current?.abort();
+    setPrefetchingPage(null);
+
+    if (cacheKeyRef.current !== queryKey) {
+      cacheKeyRef.current = queryKey;
+      pageCacheRef.current.clear();
+      deepSeenIdsRef.current.clear();
+      deepNextScanPageRef.current = 1;
+      deepExhaustedRef.current = false;
+      setCachedPages([]);
+      setScannedPages(0);
+      setScanExhausted(false);
+      setServerFiltered(false);
+    }
 
     if (!shouldUseRemote || activeSourcesForQuery.length === 0) {
       setRemoteItems([]);
@@ -198,60 +339,78 @@ export function CatalogView({
       setMatchedGenreByTypeId(false);
       setPageCount(1);
       setScannedPages(0);
-      setScanNextPage(1);
       setScanExhausted(false);
       setServerFiltered(false);
       setError(null);
       setLoading(false);
-      setScanningMore(false);
+      return;
+    }
+
+    // Instant switch when target page is already preloaded in cache
+    const cached = pageCacheRef.current.get(page);
+    if (cached) {
+      setRemoteItems(cached.items);
+      setMatchedChannelByTypeId(cached.matchedChannelByTypeId);
+      setMatchedGenreByTypeId(cached.matchedGenreByTypeId);
+      setError(null);
+      setLoading(false);
       return;
     }
 
     const controller = new AbortController();
-    scanAbortRef.current = controller;
+    foregroundAbortRef.current = controller;
     setLoading(true);
     setError(null);
-    setScanningMore(false);
+    setRemoteItems([]);
 
     if (isDeepFilterActive) {
-      setRemoteItems([]);
-      setScannedPages(0);
-      setScanNextPage(1);
-      setScanExhausted(false);
-      setServerFiltered(false);
+      const startPage = page === 1 ? 1 : deepNextScanPageRef.current;
+      const baseScanned = page === 1 ? 0 : scannedPages;
+      const existingIds = page === 1 ? undefined : new Set(deepSeenIdsRef.current);
 
       scanCatalogWithFilters(
         activeSourcesForQuery,
         { channel, genre, region, year, language },
         {
-          startPage: 1,
+          startPage,
           explicitTypeId: !isHomeAggregate && remoteTypeId ? remoteTypeId : undefined,
           targetCount: 20,
           maxRounds: 4,
+          existingIds,
           signal: controller.signal,
           onProgress: (info) => {
             if (controller.signal.aborted) return;
-            setScannedPages(info.scannedPages);
+            setScannedPages(baseScanned + info.scannedPages);
             if (info.items.length > 0) {
-              setRemoteItems(info.items);
+              setRemoteItems(isHomeAggregate ? dedupeMediaItems(info.items) : info.items);
             }
           },
         }
       )
         .then((res) => {
           if (controller.signal.aborted) return;
-          setRemoteItems(res.items);
+          const finalItems = isHomeAggregate ? dedupeMediaItems(res.items) : res.items;
+          const entry: CachedPageEntry = {
+            items: finalItems,
+            matchedChannelByTypeId: res.matchedChannelByTypeId,
+            matchedGenreByTypeId: res.matchedGenreByTypeId,
+          };
+          finalItems.forEach((item) => deepSeenIdsRef.current.add(item.id));
+          pageCacheRef.current.set(page, entry);
+          syncCachedPages();
+
+          setRemoteItems(finalItems);
           if (res.categories.length > 0) setRemoteCategories(res.categories);
           setMatchedChannelByTypeId(res.matchedChannelByTypeId);
           setMatchedGenreByTypeId(res.matchedGenreByTypeId);
-          setRemoteTotal(res.total);
-          setSourceTotals(res.sourceTotals);
+          setRemoteTotal((prev) => (page === 1 ? res.total : Math.max(prev, res.total)));
+          if (res.sourceTotals.length > 0) setSourceTotals(res.sourceTotals);
           setPageCount(res.pageCount);
-          setScannedPages(res.scannedPages);
-          setScanNextPage(res.nextPage);
+          setScannedPages(baseScanned + res.scannedPages);
+          deepNextScanPageRef.current = res.nextPage;
+          deepExhaustedRef.current = res.exhausted;
           setScanExhausted(res.exhausted);
           setServerFiltered(res.serverFiltered);
-          setAppendMode(false);
         })
         .catch((err) => {
           if (controller.signal.aborted) return;
@@ -259,7 +418,6 @@ export function CatalogView({
           setRemoteItems([]);
           setMatchedChannelByTypeId(false);
           setMatchedGenreByTypeId(false);
-          setAppendMode(false);
         })
         .finally(() => {
           if (!controller.signal.aborted) setLoading(false);
@@ -273,191 +431,174 @@ export function CatalogView({
     setScanExhausted(false);
     setServerFiltered(false);
 
-    const run = async () => {
-      if (isHomeAggregate) {
-        return fetchAggregatedMacCmsCatalog(
-          macCmsSources,
-          page,
-          controller.signal,
-          { channel, genre }
-        );
-      }
-
-      // Single AppleCMS source: if genre is selected without explicit channel id, aggregate across matching sub-categories
-      if (!remoteTypeId && genre !== '全部') {
-        return fetchAggregatedMacCmsCatalog(
-          [activeRemoteSource!],
-          page,
-          controller.signal,
-          { channel: '全部', genre }
-        );
-      }
-
-      const res = await fetchRemoteCatalog(
-        activeRemoteSource!,
-        { page, typeId: remoteTypeId || undefined },
-        controller.signal
-      );
-      return {
-        ...res,
-        sourceTotals: [
-          {
-            id: activeRemoteSource!.id,
-            name: activeRemoteSource!.name,
-            total: res.total,
-          },
-        ],
-        matchedByTypeId: Boolean(remoteTypeId),
-        matchedChannelByTypeId: Boolean(remoteTypeId),
-        matchedGenreByTypeId: false,
-      };
-    };
-
-    run()
+    fetchStandardPage(page, controller.signal)
       .then((res) => {
         if (controller.signal.aborted) return;
-        setRemoteItems((prev) => {
-          if (appendMode && page > 1) {
-            const seen = new Set(prev.map((x) => x.id));
-            const merged = [...prev, ...res.items.filter((x) => !seen.has(x.id))];
-            return isHomeAggregate ? dedupeMediaItems(merged) : merged;
-          }
-          return isHomeAggregate ? dedupeMediaItems(res.items) : res.items;
-        });
+        const finalItems = isHomeAggregate ? dedupeMediaItems(res.items) : res.items;
+        const entry: CachedPageEntry = {
+          items: finalItems,
+          matchedChannelByTypeId: res.matchedChannelByTypeId,
+          matchedGenreByTypeId: res.matchedGenreByTypeId,
+        };
+        pageCacheRef.current.set(page, entry);
+        syncCachedPages();
+
+        setRemoteItems(finalItems);
         if (res.categories.length > 0) setRemoteCategories(res.categories);
         setMatchedChannelByTypeId(res.matchedChannelByTypeId);
         setMatchedGenreByTypeId(res.matchedGenreByTypeId);
-        setRemoteTotal(res.total || res.items.length);
+        setRemoteTotal(res.total || finalItems.length);
         setSourceTotals(res.sourceTotals);
         setPageCount(res.pageCount);
-        setAppendMode(false);
       })
       .catch((err) => {
         if (controller.signal.aborted) return;
         setError(err instanceof Error ? err.message : '读取苹果CMS源失败');
-        if (!appendMode) setRemoteItems([]);
+        setRemoteItems([]);
         setMatchedChannelByTypeId(false);
         setMatchedGenreByTypeId(false);
-        setAppendMode(false);
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false);
       });
 
     return () => controller.abort();
-  }, [
-    shouldUseRemote,
-    isHomeAggregate,
-    isDeepFilterActive,
-    activeSourcesForQuery,
-    macCmsSources,
-    activeRemoteSource,
-    page,
-    remoteTypeId,
-    channel,
-    genre,
-    region,
-    year,
-    language,
-    refreshTick,
-  ]);
+  }, [queryKey, page, shouldUseRemote, activeSourcesForQuery]);
 
-  const handleContinueScan = () => {
-    if (!shouldUseRemote || activeSourcesForQuery.length === 0 || scanningMore || scanExhausted) {
+  // Sequential background preloader: once current page is ready, preload next pages one by one
+  useEffect(() => {
+    if (!shouldUseRemote || activeSourcesForQuery.length === 0 || loading || error) {
+      setPrefetchingPage(null);
       return;
     }
-    scanAbortRef.current?.abort();
+
+    if (!pageCacheRef.current.has(page)) {
+      return;
+    }
+
     const controller = new AbortController();
-    scanAbortRef.current = controller;
-    setScanningMore(true);
-    setError(null);
+    prefetchAbortRef.current?.abort();
+    prefetchAbortRef.current = controller;
 
-    const baseScanned = scannedPages;
-    const baseIds = new Set(remoteItems.map((i) => i.id));
+    const runPrefetch = async () => {
+      if (isDeepFilterActive) {
+        while (!controller.signal.aborted && !deepExhaustedRef.current) {
+          const keys = Array.from(pageCacheRef.current.keys());
+          const highestCached = keys.length > 0 ? Math.max(...keys) : 0;
+          if (highestCached === 0 || highestCached >= page + PREFETCH_AHEAD_DEEP) {
+            break;
+          }
 
-    scanCatalogWithFilters(
-      activeSourcesForQuery,
-      { channel, genre, region, year, language },
-      {
-        startPage: scanNextPage,
-        explicitTypeId: !isHomeAggregate && remoteTypeId ? remoteTypeId : undefined,
-        targetCount: 20,
-        maxRounds: 4,
-        existingIds: baseIds,
-        signal: controller.signal,
-        onProgress: (info) => {
-          if (controller.signal.aborted) return;
-          setScannedPages(baseScanned + info.scannedPages);
-          if (info.items.length > 0) {
-            setRemoteItems((prev) => {
-              const seen = new Set(prev.map((x) => x.id));
-              const merged = [...prev, ...info.items.filter((x) => !seen.has(x.id))];
-              return isHomeAggregate ? dedupeMediaItems(merged) : merged;
+          const nextLogicalPage = highestCached + 1;
+          setPrefetchingPage(nextLogicalPage);
+
+          const ok = await delay(PREFETCH_DELAY_MS, controller.signal);
+          if (!ok || controller.signal.aborted) break;
+
+          try {
+            const res = await scanCatalogWithFilters(
+              activeSourcesForQuery,
+              { channel, genre, region, year, language },
+              {
+                startPage: deepNextScanPageRef.current,
+                explicitTypeId: !isHomeAggregate && remoteTypeId ? remoteTypeId : undefined,
+                targetCount: 20,
+                maxRounds: 3,
+                existingIds: new Set(deepSeenIdsRef.current),
+                signal: controller.signal,
+              }
+            );
+            if (controller.signal.aborted) break;
+
+            deepNextScanPageRef.current = res.nextPage;
+            deepExhaustedRef.current = res.exhausted;
+            setScanExhausted(res.exhausted);
+            setScannedPages((prev) => prev + res.scannedPages);
+            if (res.sourceTotals.length > 0) setSourceTotals(res.sourceTotals);
+            setRemoteTotal((prev) => Math.max(prev, res.total));
+            setPageCount(res.pageCount);
+
+            if (res.items.length > 0) {
+              const finalItems = isHomeAggregate ? dedupeMediaItems(res.items) : res.items;
+              finalItems.forEach((item) => deepSeenIdsRef.current.add(item.id));
+              pageCacheRef.current.set(nextLogicalPage, {
+                items: finalItems,
+                matchedChannelByTypeId: res.matchedChannelByTypeId,
+                matchedGenreByTypeId: res.matchedGenreByTypeId,
+              });
+              syncCachedPages();
+            } else {
+              // Avoid creating empty trailing page numbers when a scan batch hits nothing
+              break;
+            }
+          } catch {
+            // Silently stop background preloading on transient upstream error
+            break;
+          }
+        }
+      } else {
+        const endTarget = Math.min(pageCount, page + PREFETCH_AHEAD_STANDARD);
+        for (let target = page + 1; target <= endTarget; target++) {
+          if (controller.signal.aborted) break;
+          if (pageCacheRef.current.has(target)) continue;
+
+          setPrefetchingPage(target);
+
+          const ok = await delay(PREFETCH_DELAY_MS, controller.signal);
+          if (!ok || controller.signal.aborted) break;
+
+          try {
+            const res = await fetchStandardPage(target, controller.signal);
+            if (controller.signal.aborted) break;
+
+            const finalItems = isHomeAggregate ? dedupeMediaItems(res.items) : res.items;
+            pageCacheRef.current.set(target, {
+              items: finalItems,
+              matchedChannelByTypeId: res.matchedChannelByTypeId,
+              matchedGenreByTypeId: res.matchedGenreByTypeId,
             });
+            syncCachedPages();
+            if (res.total > 0) setRemoteTotal((prev) => Math.max(prev, res.total));
+            if (res.pageCount > 1) setPageCount(res.pageCount);
+          } catch {
+            // Silently stop background preloading on transient upstream error
+            break;
           }
-        },
+        }
       }
-    )
-      .then((res) => {
-        if (controller.signal.aborted) return;
-        if (res.items.length > 0) {
-          setRemoteItems((prev) => {
-            const seen = new Set(prev.map((x) => x.id));
-            const merged = [...prev, ...res.items.filter((x) => !seen.has(x.id))];
-            return isHomeAggregate ? dedupeMediaItems(merged) : merged;
-          });
-        }
-        setRemoteTotal((prev) => Math.max(prev, res.total));
-        if (res.sourceTotals.length > 0) setSourceTotals(res.sourceTotals);
-        setPageCount(res.pageCount);
-        setScannedPages(baseScanned + res.scannedPages);
-        setScanNextPage(res.nextPage);
-        setScanExhausted(res.exhausted);
-      })
-      .catch((err) => {
-        if (controller.signal.aborted) return;
-        setError(err instanceof Error ? err.message : '继续扫描失败');
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setScanningMore(false);
-      });
-  };
 
-  // Automatic silent background loading via IntersectionObserver (no load-more button needed)
-  useEffect(() => {
-    const node = sentinelRef.current;
-    if (!node || !shouldUseRemote || error || loading || scanningMore) return;
+      if (!controller.signal.aborted) {
+        setPrefetchingPage(null);
+      }
+    };
 
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (!entries.some((entry) => entry.isIntersecting)) return;
-        if (isDeepFilterActive) {
-          if (!scanExhausted) {
-            handleContinueScan();
-          }
-        } else if (page < pageCount) {
-          setAppendMode(true);
-          setPage((p) => Math.min(pageCount, p + 1));
-        }
-      },
-      { rootMargin: '700px 0px' }
-    );
+    runPrefetch();
 
-    observer.observe(node);
-    return () => observer.disconnect();
+    return () => {
+      controller.abort();
+      setPrefetchingPage(null);
+    };
   }, [
-    shouldUseRemote,
-    error,
-    loading,
-    scanningMore,
-    isDeepFilterActive,
-    scanExhausted,
+    queryKey,
     page,
+    loading,
+    error,
     pageCount,
-    scanNextPage,
-    scannedPages,
-    remoteItems.length,
+    shouldUseRemote,
+    isDeepFilterActive,
   ]);
+
+  const goToPage = (target: number) => {
+    const currentMaxCached =
+      cachedPages.length > 0 ? cachedPages[cachedPages.length - 1] : 0;
+    const maxAllowed = isDeepFilterActive
+      ? Math.max(1, currentMaxCached + (!scanExhausted ? 1 : 0))
+      : Math.max(1, pageCount);
+    const clamped = Math.max(1, Math.min(maxAllowed, target));
+    if (clamped === page) return;
+    setPage(clamped);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
 
   const hasActiveFilters =
     channel !== '全部' ||
@@ -476,7 +617,6 @@ export function CatalogView({
     setLanguage('全部');
     setRemoteTypeId('');
     setSortBy('default');
-    setAppendMode(false);
     setPage(1);
   };
 
@@ -548,27 +688,35 @@ export function CatalogView({
       : '尚未导入并启用苹果CMS源，当前展示内置演示影片'
     : `当前数据源：${activeRemoteSource?.name || ''}`;
 
+  const cachedPageSet = useMemo(() => new Set(cachedPages), [cachedPages]);
+  const maxCachedPage = cachedPages.length > 0 ? cachedPages[cachedPages.length - 1] : 0;
+  const displayPageCount = isDeepFilterActive ? Math.max(1, maxCachedPage, page) : pageCount;
+  const pageTokens = useMemo(
+    () => buildPageTokens(page, displayPageCount),
+    [page, displayPageCount]
+  );
+
   const renderCountSummary = () => {
     if (!shouldUseRemote) {
       return `${displayedItems.length} 部匹配影片`;
     }
     if (isDeepFilterActive) {
       if (loading) {
-        return `正在深度扫描第 ${Math.max(1, scannedPages)} 页 · 已命中 ${displayedItems.length} 部${
-          remoteTotal > 0 ? `（资源库共 ${remoteTotal.toLocaleString()} 部）` : ''
-        }`;
-      }
-      if (serverFiltered) {
-        return `已按源站筛选命中 ${displayedItems.length} 部${
+        return `正在深度检索第 ${page} 页（已扫描 ${Math.max(1, scannedPages)} 页 · 当前命中 ${displayedItems.length} 部）${
           remoteTotal > 0 ? ` · 资源库共 ${remoteTotal.toLocaleString()} 部` : ''
         }`;
       }
-      return `已扫描 ${scannedPages} 页 · 命中 ${displayedItems.length} 部${
+      if (serverFiltered) {
+        return `第 ${page} 页 · ${displayedItems.length} 部匹配${
+          remoteTotal > 0 ? ` · 资源库共 ${remoteTotal.toLocaleString()} 部` : ''
+        }`;
+      }
+      return `第 ${page} 页 · ${displayedItems.length} 部匹配 · 已扫描 ${scannedPages} 页${
         remoteTotal > 0 ? `（资源库共 ${remoteTotal.toLocaleString()} 部）` : ''
       }`;
     }
     if (remoteTotal > displayedItems.length) {
-      return `资源库共 ${remoteTotal.toLocaleString()} 部 · 当前已加载 ${displayedItems.length} 部`;
+      return `资源库共 ${remoteTotal.toLocaleString()} 部 · 第 ${page} / ${pageCount.toLocaleString()} 页（本页 ${displayedItems.length} 部）`;
     }
     return `${displayedItems.length} 部匹配影片`;
   };
@@ -658,7 +806,6 @@ export function CatalogView({
             options={channelOptions}
             value={useRemoteCategories ? remoteTypeId : channel}
             onChange={(val) => {
-              setAppendMode(false);
               if (useRemoteCategories) setRemoteTypeId(val);
               else setChannel(val);
               setPage(1);
@@ -669,7 +816,6 @@ export function CatalogView({
             options={genreOptions.map((g) => ({ value: g, label: g }))}
             value={genre}
             onChange={(val) => {
-              setAppendMode(false);
               setGenre(val);
               if (useRemoteCategories) setRemoteTypeId('');
               setPage(1);
@@ -680,7 +826,6 @@ export function CatalogView({
             options={REGION_OPTIONS.map((r) => ({ value: r, label: r }))}
             value={region}
             onChange={(val) => {
-              setAppendMode(false);
               setRegion(val);
               setPage(1);
             }}
@@ -690,7 +835,6 @@ export function CatalogView({
             options={yearOptions.map((y) => ({ value: y, label: y }))}
             value={year}
             onChange={(val) => {
-              setAppendMode(false);
               setYear(val);
               setPage(1);
             }}
@@ -700,7 +844,6 @@ export function CatalogView({
             options={LANG_OPTIONS.map((l) => ({ value: l, label: l }))}
             value={language}
             onChange={(val) => {
-              setAppendMode(false);
               setLanguage(val);
               setPage(1);
             }}
@@ -729,7 +872,7 @@ export function CatalogView({
         </div>
       )}
 
-      {loading && (!appendMode || displayedItems.length === 0) && displayedItems.length === 0 && (
+      {loading && displayedItems.length === 0 && (
         <div className="mt-8 grid grid-cols-2 gap-5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
           {Array.from({ length: 10 }).map((_, idx) => (
             <div key={idx} className="animate-pulse">
@@ -768,7 +911,7 @@ export function CatalogView({
         </div>
       )}
 
-      {!loading && !scanningMore && !error && displayedItems.length === 0 && (
+      {!loading && !error && displayedItems.length === 0 && (
         <div className="mt-10 rounded-2xl border border-hairline bg-surface px-6 py-16 text-center">
           <p className="text-sm font-medium text-ink">
             {isDeepFilterActive
@@ -777,8 +920,8 @@ export function CatalogView({
           </p>
           <p className="mt-1 text-xs text-ink-muted">
             {isDeepFilterActive && !scanExhausted
-              ? '向下滚动会自动在后台继续检索更早入库的影片，也可点击重置放宽筛选条件'
-              : '可点击「重置」放宽筛选条件，或翻到下一页继续筛选'}
+              ? '可点击下方「下一页」继续向后检索，或点击「重置」放宽筛选条件'
+              : '可点击「重置」放宽筛选条件，或切换到其他页码继续浏览'}
           </p>
           {hasActiveFilters && (
             <button
@@ -806,79 +949,121 @@ export function CatalogView({
         </div>
       )}
 
-      {/* Invisible infinite scroll sentinel — automatically loads next pages/batches in background */}
-      {shouldUseRemote && !error && (
-        <div ref={sentinelRef} className="mt-8 flex min-h-8 items-center justify-center">
-          {(scanningMore || (loading && appendMode)) && (
-            <div className="inline-flex items-center gap-2 text-xs text-ink-subtle">
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" aria-hidden="true" />
-              <span>后台正在加载更多影片...</span>
-            </div>
-          )}
-        </div>
-      )}
-
-      {shouldUseRemote && !error && !isDeepFilterActive && pageCount > 1 && (
-        <div className="mt-4 flex flex-wrap items-center justify-center gap-3">
-          <button
-            type="button"
-            disabled={page <= 1 || loading}
-            onClick={() => {
-              setAppendMode(false);
-              setPage((p) => Math.max(1, p - 1));
-              window.scrollTo({ top: 0, behavior: 'smooth' });
-            }}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-hairline bg-surface px-4 py-2 text-xs font-medium text-ink disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            <ChevronLeft className="h-4 w-4" aria-hidden="true" />
-            <span>上一页</span>
-          </button>
-          <span className="font-mono text-xs text-ink-muted tabular-nums">
-            {page} / {pageCount}
-          </span>
-          <button
-            type="button"
-            disabled={page >= pageCount || loading}
-            onClick={() => {
-              setAppendMode(false);
-              setPage((p) => Math.min(pageCount, p + 1));
-              window.scrollTo({ top: 0, behavior: 'smooth' });
-            }}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-hairline bg-surface px-4 py-2 text-xs font-medium text-ink disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            <span>下一页</span>
-            <ChevronRight className="h-4 w-4" aria-hidden="true" />
-          </button>
-
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              const target = Math.max(1, Math.min(pageCount, Number(jumpPageInput) || 1));
-              setAppendMode(false);
-              setPage(target);
-              setJumpPageInput('');
-              window.scrollTo({ top: 0, behavior: 'smooth' });
-            }}
-            className="flex items-center gap-1.5 text-xs text-ink-muted"
-          >
-            <span>跳至</span>
-            <input
-              type="number"
-              min={1}
-              max={pageCount}
-              value={jumpPageInput}
-              onChange={(e) => setJumpPageInput(e.target.value)}
-              placeholder={String(page)}
-              className="w-16 rounded-md border border-hairline bg-surface px-2 py-1.5 text-center font-mono text-xs text-ink tabular-nums focus:border-accent focus:outline-none"
-            />
+      {shouldUseRemote && !error && (displayPageCount > 1 || (!scanExhausted && isDeepFilterActive) || prefetchingPage !== null) && (
+        <nav aria-label="片库分页" className="mt-10 flex flex-col items-center gap-3">
+          <div className="flex flex-wrap items-center justify-center gap-1.5 sm:gap-2">
             <button
-              type="submit"
-              className="cursor-pointer rounded-md border border-hairline bg-surface px-2.5 py-1.5 text-xs font-medium text-ink hover:bg-surface-hover"
+              type="button"
+              disabled={page <= 1}
+              onClick={() => goToPage(page - 1)}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-hairline bg-surface px-3 py-2 text-xs font-medium text-ink transition-colors hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-40"
             >
-              前往
+              <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>上一页</span>
             </button>
-          </form>
-        </div>
+
+            {pageTokens.map((token) => {
+              if (typeof token !== 'number') {
+                return (
+                  <span
+                    key={token}
+                    className="px-1.5 text-xs text-ink-subtle select-none"
+                    aria-hidden="true"
+                  >
+                    …
+                  </span>
+                );
+              }
+
+              const isCurrent = token === page;
+              const isCached = cachedPageSet.has(token);
+              const isPrefetching = prefetchingPage === token;
+
+              return (
+                <button
+                  key={token}
+                  type="button"
+                  aria-current={isCurrent ? 'page' : undefined}
+                  aria-label={`第 ${token} 页${isCached ? '（已预加载）' : isPrefetching ? '（后台加载中）' : ''}`}
+                  title={isCached && !isCurrent ? '已预加载，点击秒切' : undefined}
+                  onClick={() => goToPage(token)}
+                  className={`relative inline-flex min-w-9 cursor-pointer items-center justify-center rounded-lg px-2.5 py-2 font-mono text-xs tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
+                    isCurrent
+                      ? 'bg-accent font-semibold text-accent-ink'
+                      : isCached
+                      ? 'border border-accent/40 bg-surface text-ink hover:bg-surface-hover'
+                      : 'border border-hairline bg-surface text-ink-muted hover:bg-surface-hover hover:text-ink'
+                  }`}
+                >
+                  <span>{token}</span>
+                  {!isCurrent && isCached && (
+                    <span
+                      className="absolute bottom-1 h-1 w-1 rounded-full bg-accent"
+                      aria-hidden="true"
+                    />
+                  )}
+                  {!isCurrent && !isCached && isPrefetching && (
+                    <span
+                      className="absolute bottom-1 h-1 w-1 animate-pulse rounded-full bg-accent/70"
+                      aria-hidden="true"
+                    />
+                  )}
+                </button>
+              );
+            })}
+
+            <button
+              type="button"
+              disabled={isDeepFilterActive ? page >= maxCachedPage && scanExhausted : page >= pageCount}
+              onClick={() => goToPage(page + 1)}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-hairline bg-surface px-3 py-2 text-xs font-medium text-ink transition-colors hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <span>下一页</span>
+              <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+
+            {displayPageCount > 1 && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const parsed = Number(jumpPageInput);
+                  if (!Number.isFinite(parsed) || parsed < 1) return;
+                  goToPage(Math.floor(parsed));
+                  setJumpPageInput('');
+                }}
+                className="ml-1 flex items-center gap-1.5 text-xs text-ink-muted"
+              >
+                <span>跳至</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={isDeepFilterActive ? Math.max(1, maxCachedPage + (!scanExhausted ? 1 : 0)) : pageCount}
+                  value={jumpPageInput}
+                  onChange={(e) => setJumpPageInput(e.target.value)}
+                  placeholder={String(page)}
+                  className="w-16 rounded-md border border-hairline bg-surface px-2 py-1.5 text-center font-mono text-xs text-ink tabular-nums focus:border-accent focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  className="cursor-pointer rounded-md border border-hairline bg-surface px-2.5 py-1.5 text-xs font-medium text-ink hover:bg-surface-hover"
+                >
+                  前往
+                </button>
+              </form>
+            )}
+          </div>
+
+          <p className="inline-flex min-h-4 items-center gap-1.5 text-[11px] text-ink-subtle tabular-nums">
+            {prefetchingPage !== null ? (
+              <>
+                <Loader2 className="h-3 w-3 animate-spin text-accent" aria-hidden="true" />
+                <span>后台正在按顺序预加载第 {prefetchingPage} 页...</span>
+              </>
+            ) : cachedPages.length > 1 ? (
+              <span>已预加载 {cachedPages.length} 页，点击带点页码可秒切</span>
+            ) : null}
+          </p>
+        </nav>
       )}
     </div>
   );

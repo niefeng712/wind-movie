@@ -711,6 +711,7 @@ export default function App() {
 
       <DetailModal
         item={detailItem}
+        sources={sources}
         historyEntry={detailItem ? historyMap.get(detailItem.id) : undefined}
         bookmarkStatus={detailItem ? bookmarkMap.get(detailItem.id)?.status : undefined}
         skipConfig={
@@ -723,6 +724,7 @@ export default function App() {
         }
         onClose={() => setDetailItem(null)}
         onPlay={handlePlay}
+        onSwitchSourceItem={(nextItem) => setDetailItem(nextItem)}
         onSetBookmarkStatus={handleSetBookmarkStatus}
         onUpdateSkipConfig={handleUpdateSkipConfig}
       />

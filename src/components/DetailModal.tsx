@@ -1,15 +1,37 @@
-import { useEffect, useState } from 'react';
-import { Bookmark, BookmarkCheck, Film, Play, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Bookmark,
+  BookmarkCheck,
+  Database,
+  Film,
+  Loader2,
+  Play,
+  RefreshCw,
+  X,
+} from 'lucide-react';
 import { formatTime } from '../services/storage';
-import type { BookmarkStatus, MediaItem, SkipConfig, WatchHistoryItem } from '../types/movie';
+import {
+  findAlternativeSourcesForMedia,
+  isRealMacCmsSource,
+  type AlternativeSourceMatch,
+} from '../services/vodAdapter';
+import type {
+  BookmarkStatus,
+  MediaItem,
+  SkipConfig,
+  VodSource,
+  WatchHistoryItem,
+} from '../types/movie';
 
 interface DetailModalProps {
   item: MediaItem | null;
+  sources: VodSource[];
   historyEntry?: WatchHistoryItem;
   bookmarkStatus?: BookmarkStatus;
   skipConfig: SkipConfig;
   onClose: () => void;
   onPlay: (item: MediaItem, lineId?: string, episodeId?: string) => void;
+  onSwitchSourceItem: (nextItem: MediaItem) => void;
   onSetBookmarkStatus: (item: MediaItem, status: BookmarkStatus | null) => void;
   onUpdateSkipConfig: (mediaId: string, config: SkipConfig) => void;
 }
@@ -22,16 +44,27 @@ const BOOKMARK_OPTIONS: { value: BookmarkStatus; label: string }[] = [
 
 export function DetailModal({
   item,
+  sources,
   historyEntry,
   bookmarkStatus,
   skipConfig,
   onClose,
   onPlay,
+  onSwitchSourceItem,
   onSetBookmarkStatus,
   onUpdateSkipConfig,
 }: DetailModalProps) {
   const [selectedLineId, setSelectedLineId] = useState('');
   const [imgFailed, setImgFailed] = useState(false);
+  const [altSources, setAltSources] = useState<AlternativeSourceMatch[]>([]);
+  const [loadingAltSources, setLoadingAltSources] = useState(false);
+  const [altRefreshTick, setAltRefreshTick] = useState(0);
+  const forceAltRefreshRef = useRef(false);
+
+  const realMacCmsSourceCount = useMemo(
+    () => sources.filter(isRealMacCmsSource).length,
+    [sources]
+  );
 
   useEffect(() => {
     if (item) {
@@ -39,6 +72,71 @@ export function DetailModal({
       setImgFailed(false);
     }
   }, [item, historyEntry]);
+
+  useEffect(() => {
+    if (!item) {
+      setAltSources([]);
+      setLoadingAltSources(false);
+      return;
+    }
+
+    if (!item.isRemote || realMacCmsSourceCount <= 1) {
+      setAltSources([
+        {
+          sourceId: item.sourceId,
+          sourceName: item.sourceName,
+          item,
+          latencyMs: 0,
+          isCurrent: true,
+        },
+      ]);
+      setLoadingAltSources(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    setLoadingAltSources(true);
+
+    const forceRefresh = forceAltRefreshRef.current;
+    forceAltRefreshRef.current = false;
+
+    findAlternativeSourcesForMedia(item, sources, {
+      signal: controller.signal,
+      forceRefresh,
+    })
+      .then((matches) => {
+        if (!controller.signal.aborted) {
+          setAltSources(matches);
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setAltSources([
+            {
+              sourceId: item.sourceId,
+              sourceName: item.sourceName,
+              item,
+              latencyMs: 0,
+              isCurrent: true,
+            },
+          ]);
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoadingAltSources(false);
+      });
+
+    return () => controller.abort();
+  }, [
+    item?.id,
+    item?.title,
+    item?.sourceId,
+    item?.sourceName,
+    item?.isRemote,
+    sources,
+    realMacCmsSourceCount,
+    altRefreshTick,
+  ]);
 
   useEffect(() => {
     if (!item) return;
@@ -117,7 +215,12 @@ export function DetailModal({
                 </span>
               )}
               <span>{item.durationLabel}</span>
-              <span>来源：{item.sourceName}</span>
+              <span>
+                来源：{item.sourceName}
+                {!loadingAltSources && altSources.length > 1
+                  ? `（共 ${altSources.length} 个片源）`
+                  : ''}
+              </span>
             </div>
 
             <p className="mt-4 text-sm leading-relaxed text-ink-muted">
@@ -189,6 +292,78 @@ export function DetailModal({
             </div>
           </div>
         </div>
+
+        {/* Multi-Source Switcher (synced with PlayerView) */}
+        {item.isRemote && realMacCmsSourceCount > 1 && (
+          <div className="border-t border-hairline px-6 py-4 sm:px-8">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <Database className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+                <h3 className="text-sm font-semibold text-ink">片源切换</h3>
+                <span className="font-mono text-[11px] text-ink-subtle tabular-nums">
+                  {loadingAltSources
+                    ? '检索中'
+                    : `${altSources.length}/${realMacCmsSourceCount}`}
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={loadingAltSources}
+                onClick={() => {
+                  forceAltRefreshRef.current = true;
+                  setAltRefreshTick((t) => t + 1);
+                }}
+                title="重新检索各源同名影片"
+                className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-ink-muted transition-colors hover:text-ink disabled:opacity-40"
+              >
+                {loadingAltSources ? (
+                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                ) : (
+                  <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                )}
+                <span>刷新</span>
+              </button>
+            </div>
+
+            <div className="mt-2.5 flex flex-wrap gap-2">
+              {altSources.map((srcMatch) => {
+                const isCurrent =
+                  srcMatch.sourceId === item.sourceId || srcMatch.item.id === item.id;
+                const epCount = srcMatch.item.lines[0]?.episodes.length || 0;
+                return (
+                  <button
+                    key={srcMatch.sourceId}
+                    type="button"
+                    disabled={isCurrent}
+                    onClick={() => {
+                      if (isCurrent) return;
+                      onSwitchSourceItem(srcMatch.item);
+                    }}
+                    className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs transition-colors ${
+                      isCurrent
+                        ? 'cursor-default border-accent bg-accent/10 font-semibold text-accent'
+                        : 'cursor-pointer border-hairline bg-canvas text-ink hover:border-accent/60 hover:bg-surface-hover'
+                    }`}
+                  >
+                    <span>{srcMatch.sourceName}</span>
+                    <span className="font-mono text-[11px] tabular-nums opacity-75">
+                      {isCurrent
+                        ? '当前'
+                        : epCount > 1
+                          ? `${epCount}集${srcMatch.latencyMs > 0 ? ` · ${srcMatch.latencyMs}ms` : ''}`
+                          : `${srcMatch.item.lines.length}线${srcMatch.latencyMs > 0 ? ` · ${srcMatch.latencyMs}ms` : ''}`}
+                    </span>
+                  </button>
+                );
+              })}
+              {!loadingAltSources && altSources.length === 1 && (
+                <p className="self-center text-[11px] text-ink-subtle">
+                  暂未在其他已启用源中找到同名影片
+                </p>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* Lines & Episodes */}
         {item.lines.length > 0 && activeLine && (
