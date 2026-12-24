@@ -197,7 +197,7 @@ export function SourceManagerView({
             源管理与设置
           </h1>
           <p className="mt-1 text-sm text-ink-muted">
-            兼容小猫影视 / MacCMS v10 JSON 接口与 M3U8 清单 · 内置服务端安全 CORS 代理与实时测速
+            兼容小猫影视 / MacCMS v10 JSON 接口与 M3U8 清单 · 默认直连播放，网页端可选内置跨域中转（无需 VPN）
           </p>
         </div>
 
@@ -322,7 +322,7 @@ export function SourceManagerView({
                 onChange={(e) => setNewProxy(e.target.checked)}
                 className="accent-accent"
               />
-              <span>默认通过服务端安全代理请求（推荐，解决浏览器 CORS 跨域）</span>
+              <span>如遇网页跨域拦截，开启内置跨域中转（非 VPN；打包客户端无需开启）</span>
             </label>
 
             <div className="flex items-center gap-2">
@@ -385,7 +385,7 @@ export function SourceManagerView({
               <th className="px-4 py-3 font-medium">启用</th>
               <th className="px-4 py-3 font-medium">源名称与地址</th>
               <th className="px-4 py-3 font-medium">类型</th>
-              <th className="px-4 py-3 font-medium">CORS 代理</th>
+              <th className="px-4 py-3 font-medium">跨域中转</th>
               <th className="px-4 py-3 font-medium">最近测速</th>
               <th className="px-4 py-3 text-right font-medium">操作</th>
             </tr>
@@ -439,7 +439,7 @@ export function SourceManagerView({
                           src.useProxy ? 'text-accent' : 'text-ink-muted hover:text-ink'
                         }`}
                       >
-                        {src.useProxy ? '已开启' : '直连'}
+                        {src.useProxy ? '中转' : '直连'}
                       </button>
                     )}
                   </td>
@@ -554,7 +554,7 @@ export function SourceManagerView({
             </label>
 
             <label className="flex cursor-pointer items-center justify-between">
-              <span className="text-ink-muted">远端 M3U8 流默认开启 CORS 代理</span>
+              <span className="text-ink-muted">远端 M3U8 流默认开启内置跨域中转（无需 VPN）</span>
               <input
                 type="checkbox"
                 checked={settings.preferProxyForRemote}

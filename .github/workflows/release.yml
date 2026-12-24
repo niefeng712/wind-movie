@@ -1,0 +1,254 @@
+name: Build and Release Multi-Platform
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag name (e.g. v3.0.0)'
+        required: true
+        default: 'v3.0.0'
+
+permissions:
+  contents: write
+
+env:
+  APP_NAME: wind-movie
+  DISPLAY_NAME: 風的影视屋
+
+jobs:
+  prepare-release:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.get_tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Determine release tag
+        id: get_tag
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ github.event.inputs.tag_name }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Create or verify GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.get_tag.outputs.tag }}"
+          gh release view "$TAG" || gh release create "$TAG" \
+            --title "風的影视屋 ($TAG)" \
+            --notes "多平台自动构建发布：Windows (.exe / .zip)、macOS (.dmg / .zip)、Android (.apk)、iOS (.ipa)" \
+            --generate-notes
+
+  build-windows:
+    needs: prepare-release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install dependencies and build web assets
+        run: |
+          npm install
+          npm run build
+
+      - name: Install Tauri CLI
+        run: npm install --no-save @tauri-apps/cli@^2
+
+      - name: Ensure desktop icons exist
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path src-tauri/icons | Out-Null
+          if (!(Test-Path src-tauri/icons/icon.ico)) {
+            Add-Type -AssemblyName System.Drawing
+            $bmp = New-Object System.Drawing.Bitmap(256, 256)
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.Clear([System.Drawing.Color]::FromArgb(8, 9, 12))
+            $brush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(245, 183, 66))
+            $g.FillEllipse($brush, 36, 36, 184, 184)
+            $bmp.Save("src-tauri/icons/icon.png", [System.Drawing.Imaging.ImageFormat]::Png)
+            npx tauri icon src-tauri/icons/icon.png
+          }
+
+      - name: Build Tauri Windows (.exe)
+        run: npx tauri build --target x86_64-pc-windows-msvc --bundles nsis
+
+      - name: Package portable ZIP and upload assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $TAG = "${{ needs.prepare-release.outputs.tag }}"
+          $nsis = Get-ChildItem src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe | Select-Object -First 1
+          $exeOut = "wind-movie-$TAG-windows-x64-setup.exe"
+          Copy-Item $nsis.FullName $exeOut
+
+          $portableDir = "portable-win"
+          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+          Copy-Item src-tauri/target/x86_64-pc-windows-msvc/release/wind-movie.exe "$portableDir/wind-movie.exe"
+          $zipOut = "wind-movie-$TAG-windows-x64-portable.zip"
+          Compress-Archive -Path "$portableDir/*" -DestinationPath $zipOut -Force
+
+          gh release upload $TAG $exeOut $zipOut --clobber
+
+  build-macos:
+    needs: prepare-release
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install dependencies and build web assets
+        run: |
+          npm install
+          npm run build
+
+      - name: Install Tauri CLI
+        run: npm install --no-save @tauri-apps/cli@^2
+
+      - name: Generate placeholder icon if missing
+        run: |
+          mkdir -p src-tauri/icons
+          if [ ! -f src-tauri/icons/icon.icns ]; then
+            python3 - <<'EOF'
+          import struct, zlib
+          w = h = 256
+          raw = b''.join(b'\x00' + b'\x08\x09\x0c\xff' * w for _ in range(h))
+          def chunk(t, d):
+              return struct.pack('!I', len(d)) + t + d + struct.pack('!I', zlib.crc32(t + d) & 0xffffffff)
+          png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('!IIBBBBB', w, h, 8, 6, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b'')
+          open('src-tauri/icons/icon.png', 'wb').write(png)
+          EOF
+            npx tauri icon src-tauri/icons/icon.png
+          fi
+
+      - name: Build Tauri macOS (.dmg & .app)
+        run: npx tauri build --bundles dmg,app
+
+      - name: Package macOS assets and upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ needs.prepare-release.outputs.tag }}"
+          DMG_SRC=$(find src-tauri/target/release/bundle/dmg -name "*.dmg" | head -n 1)
+          APP_SRC=$(find src-tauri/target/release/bundle/macos -name "*.app" -maxdepth 2 | head -n 1)
+
+          DMG_OUT="wind-movie-${TAG}-macos.dmg"
+          ZIP_OUT="wind-movie-${TAG}-macos-app.zip"
+
+          cp "$DMG_SRC" "$DMG_OUT"
+          ditto -c -k --sequesterRsrc --keepParent "$APP_SRC" "$ZIP_OUT"
+
+          gh release upload "$TAG" "$DMG_OUT" "$ZIP_OUT" --clobber
+
+  build-android:
+    needs: prepare-release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install dependencies and build web assets
+        run: |
+          npm install
+          npm run build
+
+      - name: Add and sync Capacitor Android project
+        run: |
+          npm install --no-save @capacitor/core@^6 @capacitor/cli@^6 @capacitor/android@^6
+          npx cap add android
+          npx cap sync android
+
+      - name: Allow cleartext HTTP VOD streams in AndroidManifest
+        run: |
+          python3 - <<'EOF'
+          p = 'android/app/src/main/AndroidManifest.xml'
+          s = open(p, encoding='utf-8').read()
+          if 'usesCleartextTraffic' not in s:
+              s = s.replace('<application', '<application android:usesCleartextTraffic="true"', 1)
+          open(p, 'w', encoding='utf-8').write(s)
+          EOF
+
+      - name: Build Android APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload APK to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ needs.prepare-release.outputs.tag }}"
+          APK_OUT="wind-movie-${TAG}-android.apk"
+          cp android/app/build/outputs/apk/debug/app-debug.apk "$APK_OUT"
+          gh release upload "$TAG" "$APK_OUT" --clobber
+
+  build-ios:
+    needs: prepare-release
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies and build web assets
+        run: |
+          npm install
+          npm run build
+
+      - name: Add and sync Capacitor iOS project
+        run: |
+          npm install --no-save @capacitor/core@^6 @capacitor/cli@^6 @capacitor/ios@^6
+          npx cap add ios
+          npx cap sync ios
+
+      - name: Build unsigned iOS IPA
+        run: |
+          cd ios/App
+          xcodebuild \
+            -workspace App.xcworkspace \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/App.app Payload/App.app
+          zip -r "../../wind-movie-${{ needs.prepare-release.outputs.tag }}-ios-unsigned.ipa" Payload
+
+      - name: Upload iOS IPA to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ needs.prepare-release.outputs.tag }}"
+          gh release upload "$TAG" "wind-movie-${TAG}-ios-unsigned.ipa" --clobber

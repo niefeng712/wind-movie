@@ -284,8 +284,8 @@ export function PlayerView({
           } else {
             setStreamError(
               useProxyStream
-                ? '当前线路无法加载（代理请求失败），请切换备用线路。'
-                : '视频流加载失败（可能是源站跨域限制或线路失效），可尝试开启「CORS 代理」或切换线路。'
+                ? '当前线路无法加载（内置跨域中转请求失败），请切换备用线路或改回直连模式。'
+                : '视频流加载失败（可能是源站未开启跨域允许或线路失效）。无需挂 VPN，可点击下方「开启内置跨域中转」重试或切换线路。'
             );
             setIsBuffering(false);
           }
@@ -716,7 +716,7 @@ export function PlayerView({
                     }}
                     className="cursor-pointer rounded-lg border border-white/25 px-4 py-2 text-xs font-medium text-white hover:bg-white/10"
                   >
-                    {useProxyStream ? '切换为直连模式' : '启用 CORS 代理重试'}
+                    {useProxyStream ? '切换为直连播放' : '开启内置跨域中转重试'}
                   </button>
                 </div>
               </div>
@@ -948,7 +948,7 @@ export function PlayerView({
                 onClick={() => {
                   setUseProxyStream((v) => !v);
                   setReloadNonce((n) => n + 1);
-                  showToast(useProxyStream ? '已切换直连' : '已开启 M3U8 代理');
+                  showToast(useProxyStream ? '已切换直连播放' : '已开启内置跨域中转（无需 VPN）');
                 }}
                 className={`cursor-pointer whitespace-nowrap rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
                   useProxyStream
@@ -956,7 +956,7 @@ export function PlayerView({
                     : 'border-hairline bg-canvas text-ink-muted hover:text-ink'
                 }`}
               >
-                {useProxyStream ? '代理播放中' : '直连播放'}
+                {useProxyStream ? '跨域中转中' : '直连播放'}
               </button>
 
               <button

@@ -60,7 +60,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   defaultPlaybackRate: 1,
   defaultSkipIntro: 0,
   defaultSkipOutro: 0,
-  preferProxyForRemote: true,
+  preferProxyForRemote: false,
   enableDanmaku: true,
   rememberAspectRatio: 'contain',
 };

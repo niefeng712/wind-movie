@@ -471,7 +471,7 @@ export default function App() {
                     自定义 VOD 与扩展源管理
                   </h2>
                   <p className="mt-2 text-sm leading-relaxed text-ink-muted">
-                    基于原小猫影视核心思路重构升级：修复浏览器跨域报错与断流卡死问题，新增服务端安全 CORS 代理、实时 HTTP 延迟测速、并发容错搜索、声明式安全规则导入与完整备份恢复。当前已启用 {enabledSourceCount} 个数据源。
+                    基于原小猫影视核心思路重构升级：支持 Windows / macOS / Android / iOS 四端自动打包发布，默认直连播放无需 VPN，网页端遇到跨域限制时可一键切换内置跨域中转，并支持实时延迟测速、并发容错搜索与配置备份。当前已启用 {enabledSourceCount} 个数据源。
                   </p>
                 </div>
                 <div className="shrink-0">
