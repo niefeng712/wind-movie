@@ -1,0 +1,101 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Outfit", "Noto Sans SC", system-ui, -apple-system, sans-serif;
+  --font-sans: "Noto Sans SC", "Outfit", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-canvas: var(--bg-canvas);
+  --color-surface: var(--bg-surface);
+  --color-surface-hover: var(--bg-surface-hover);
+  --color-hairline: var(--border-hairline);
+  --color-ink: var(--text-primary);
+  --color-ink-muted: var(--text-muted);
+  --color-ink-subtle: var(--text-subtle);
+  --color-accent: var(--accent-gold);
+  --color-accent-ink: var(--accent-ink);
+}
+
+:root {
+  --bg-canvas: #f5f5f3;
+  --bg-surface: #ffffff;
+  --bg-surface-hover: #ecece8;
+  --border-hairline: rgba(17, 19, 25, 0.1);
+  --text-primary: #111319;
+  --text-muted: #525766;
+  --text-subtle: #6e7485;
+  --accent-gold: #c98a12;
+  --accent-ink: #ffffff;
+}
+
+.dark {
+  --bg-canvas: #08090c;
+  --bg-surface: #111319;
+  --bg-surface-hover: #181b23;
+  --border-hairline: rgba(255, 255, 255, 0.08);
+  --text-primary: #f3f4f6;
+  --text-muted: #a1a8b8;
+  --text-subtle: #788096;
+  --accent-gold: #f5b742;
+  --accent-ink: #0a0b0e;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-display);
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.25);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.45);
+}
+
+/* Danmaku motion */
+@keyframes danmaku-scroll {
+  from {
+    transform: translateX(100vw);
+  }
+  to {
+    transform: translateX(-100%);
+  }
+}
+
+.animate-danmaku {
+  animation-name: danmaku-scroll;
+  animation-timing-function: linear;
+  animation-fill-mode: forwards;
+  will-change: transform;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-danmaku {
+    animation-duration: 0.01ms !important;
+  }
+}

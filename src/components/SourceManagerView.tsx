@@ -1,0 +1,655 @@
+import { useRef, useState } from 'react';
+import {
+  Activity,
+  ArrowDown,
+  ArrowUp,
+  Download,
+  Moon,
+  Plus,
+  Sun,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import {
+  clearAllLocalData,
+  exportBackupJson,
+  parseBackupJson,
+  type BackupPayload,
+} from '../services/storage';
+import { probeVodSource, validateSourceImportJson } from '../services/vodAdapter';
+import type { AppSettings, VodSource, VodSourceType } from '../types/movie';
+
+interface SourceManagerViewProps {
+  sources: VodSource[];
+  settings: AppSettings;
+  onUpdateSources: (sources: VodSource[]) => void;
+  onUpdateSettings: (settings: AppSettings) => void;
+  onRestoreBackup: (payload: BackupPayload) => void;
+  onResetAll: () => void;
+}
+
+const TYPE_LABELS: Record<VodSourceType, string> = {
+  builtin: '内置精选',
+  maccms: 'MacCMS JSON',
+  m3u8: 'M3U8 清单',
+  'js-rule': '声明式扩展',
+};
+
+export function SourceManagerView({
+  sources,
+  settings,
+  onUpdateSources,
+  onUpdateSettings,
+  onRestoreBackup,
+  onResetAll,
+}: SourceManagerViewProps) {
+  const [probingId, setProbingId] = useState<string | null>(null);
+  const [probingAll, setProbingAll] = useState(false);
+  const [message, setMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  // Add source form
+  const [showAddForm, setShowAddForm] = useState(false);
+  const [newName, setNewName] = useState('');
+  const [newType, setNewType] = useState<VodSourceType>('maccms');
+  const [newUrl, setNewUrl] = useState('');
+  const [newProxy, setNewProxy] = useState(true);
+  const [newDesc, setNewDesc] = useState('');
+
+  // Import JSON modal state
+  const [showImportBox, setShowImportBox] = useState(false);
+  const [importText, setImportText] = useState('');
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const flash = (type: 'ok' | 'err', text: string) => {
+    setMessage({ type, text });
+    window.setTimeout(() => {
+      setMessage((prev) => (prev?.text === text ? null : prev));
+    }, 3500);
+  };
+
+  const handleProbeOne = async (source: VodSource) => {
+    setProbingId(source.id);
+    const result = await probeVodSource(source);
+    onUpdateSources(
+      sources.map((s) => (s.id === source.id ? { ...s, lastProbe: result } : s))
+    );
+    setProbingId(null);
+    if (result.ok) {
+      flash('ok', `${source.name} 测速正常 (${result.latencyMs}ms)`);
+    } else {
+      flash('err', `${source.name} 连接失败：${result.error || `HTTP ${result.status}`}`);
+    }
+  };
+
+  const handleProbeAll = async () => {
+    setProbingAll(true);
+    const updated = [...sources];
+    for (let i = 0; i < updated.length; i++) {
+      if (!updated[i].enabled) continue;
+      updated[i] = { ...updated[i], lastProbe: await probeVodSource(updated[i]) };
+    }
+    onUpdateSources(updated);
+    setProbingAll(false);
+    flash('ok', '已完成全部已启用源的连通性测速');
+  };
+
+  const handleAddSource = (e: React.FormEvent) => {
+    e.preventDefault();
+    const name = newName.trim();
+    const url = newUrl.trim();
+    if (!name || !url) {
+      flash('err', '请填写源名称与接口地址');
+      return;
+    }
+    if (!/^https?:\/\//i.test(url)) {
+      flash('err', '接口地址必须以 http:// 或 https:// 开头');
+      return;
+    }
+    const created: VodSource = {
+      id: `src-${Date.now()}`,
+      name,
+      type: newType,
+      url,
+      enabled: true,
+      useProxy: newProxy,
+      priority: sources.length + 1,
+      description: newDesc.trim() || undefined,
+    };
+    onUpdateSources([...sources, created]);
+    setNewName('');
+    setNewUrl('');
+    setNewDesc('');
+    setShowAddForm(false);
+    flash('ok', `已添加数据源：${name}`);
+  };
+
+  const moveSource = (index: number, delta: -1 | 1) => {
+    const target = index + delta;
+    if (target < 0 || target >= sources.length) return;
+    const copy = [...sources];
+    const [moved] = copy.splice(index, 1);
+    copy.splice(target, 0, moved);
+    onUpdateSources(copy.map((s, i) => ({ ...s, priority: i + 1 })));
+  };
+
+  const handleImportSourcesJson = () => {
+    try {
+      const parsed = validateSourceImportJson(importText);
+      if (parsed.length === 0) {
+        flash('err', '未解析到有效的源配置');
+        return;
+      }
+      const existingUrls = new Set(sources.map((s) => s.url));
+      const fresh = parsed.filter((s) => !existingUrls.has(s.url));
+      onUpdateSources([...sources, ...fresh]);
+      setShowImportBox(false);
+      setImportText('');
+      flash('ok', `成功导入 ${fresh.length} 个新源（自动跳过重复地址）`);
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'JSON 解析失败');
+    }
+  };
+
+  const handleExportSources = () => {
+    const blob = new Blob([JSON.stringify({ sources }, null, 2)], {
+      type: 'application/json',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'wind-movie-sources.json';
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleExportBackup = () => {
+    const blob = new Blob([exportBackupJson()], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `wind-movie-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    flash('ok', '已导出完整配置与历史记录备份');
+  };
+
+  const handleImportBackupFile = (file?: File) => {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const payload = parseBackupJson(String(reader.result || ''));
+        onRestoreBackup(payload);
+        flash('ok', '备份已成功恢复');
+      } catch (err) {
+        flash('err', err instanceof Error ? err.message : '备份恢复失败');
+      }
+    };
+    reader.readAsText(file);
+  };
+
+  return (
+    <div className="mx-auto max-w-[1440px] px-5 py-8 sm:px-8">
+      {/* Header */}
+      <div className="flex flex-col justify-between gap-4 border-b border-hairline pb-6 lg:flex-row lg:items-end">
+        <div>
+          <h1 className="font-display text-3xl font-bold tracking-tight text-ink">
+            源管理与设置
+          </h1>
+          <p className="mt-1 text-sm text-ink-muted">
+            兼容小猫影视 / MacCMS v10 JSON 接口与 M3U8 清单 · 内置服务端安全 CORS 代理与实时测速
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={probingAll}
+            onClick={handleProbeAll}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-hairline bg-surface px-3.5 py-2 text-xs font-medium text-ink transition-colors hover:bg-surface-hover disabled:opacity-50"
+          >
+            <Activity className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{probingAll ? '测速中...' : '全部测速'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setShowImportBox((v) => !v);
+              setShowAddForm(false);
+            }}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-hairline bg-surface px-3.5 py-2 text-xs font-medium text-ink transition-colors hover:bg-surface-hover"
+          >
+            <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>批量导入源</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleExportSources}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-hairline bg-surface px-3.5 py-2 text-xs font-medium text-ink transition-colors hover:bg-surface-hover"
+          >
+            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>导出源</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setShowAddForm((v) => !v);
+              setShowImportBox(false);
+            }}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-accent px-4 py-2 text-xs font-semibold text-accent-ink transition-opacity hover:opacity-90"
+          >
+            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>添加数据源</span>
+          </button>
+        </div>
+      </div>
+
+      {message && (
+        <div
+          role="status"
+          className={`mt-4 rounded-lg border px-4 py-2.5 text-xs font-medium ${
+            message.type === 'ok'
+              ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300'
+              : 'border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-300'
+          }`}
+        >
+          {message.text}
+        </div>
+      )}
+
+      {/* Add source form */}
+      {showAddForm && (
+        <form
+          onSubmit={handleAddSource}
+          className="mt-5 grid grid-cols-1 gap-4 rounded-2xl border border-hairline bg-surface p-5 md:grid-cols-2"
+        >
+          <label className="flex flex-col gap-1.5 text-xs">
+            <span className="font-medium text-ink">源名称</span>
+            <input
+              type="text"
+              required
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+              placeholder="例如：我的高清 VOD 源"
+              className="rounded-lg border border-hairline bg-canvas px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none"
+            />
+          </label>
+
+          <label className="flex flex-col gap-1.5 text-xs">
+            <span className="font-medium text-ink">源类型</span>
+            <select
+              value={newType}
+              onChange={(e) => setNewType(e.target.value as VodSourceType)}
+              className="rounded-lg border border-hairline bg-canvas px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none"
+            >
+              <option value="maccms">MacCMS v10 JSON 接口</option>
+              <option value="m3u8">M3U8 播放列表</option>
+              <option value="js-rule">声明式 JSON 扩展规则</option>
+            </select>
+          </label>
+
+          <label className="flex flex-col gap-1.5 text-xs md:col-span-2">
+            <span className="font-medium text-ink">接口地址 (URL)</span>
+            <input
+              type="url"
+              required
+              value={newUrl}
+              onChange={(e) => setNewUrl(e.target.value)}
+              placeholder="https://example.com/api.php/provide/vod/"
+              className="rounded-lg border border-hairline bg-canvas px-3 py-2 font-mono text-sm text-ink focus:border-accent focus:outline-none"
+            />
+          </label>
+
+          <label className="flex flex-col gap-1.5 text-xs md:col-span-2">
+            <span className="font-medium text-ink">备注说明（可选）</span>
+            <input
+              type="text"
+              value={newDesc}
+              onChange={(e) => setNewDesc(e.target.value)}
+              placeholder="记录清晰度、地区或接口特点"
+              className="rounded-lg border border-hairline bg-canvas px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none"
+            />
+          </label>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 md:col-span-2">
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-ink-muted">
+              <input
+                type="checkbox"
+                checked={newProxy}
+                onChange={(e) => setNewProxy(e.target.checked)}
+                className="accent-accent"
+              />
+              <span>默认通过服务端安全代理请求（推荐，解决浏览器 CORS 跨域）</span>
+            </label>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowAddForm(false)}
+                className="cursor-pointer rounded-lg border border-hairline px-4 py-2 text-xs font-medium text-ink-muted hover:text-ink"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                className="cursor-pointer rounded-lg bg-accent px-5 py-2 text-xs font-semibold text-accent-ink"
+              >
+                保存数据源
+              </button>
+            </div>
+          </div>
+        </form>
+      )}
+
+      {/* Bulk import JSON box */}
+      {showImportBox && (
+        <div className="mt-5 rounded-2xl border border-hairline bg-surface p-5">
+          <p className="text-sm font-semibold text-ink">粘贴 JSON 源列表</p>
+          <p className="mt-1 text-xs text-ink-muted">
+            支持数组格式或 <code className="font-mono text-ink">{'{ "sources": [...] }'}</code> 格式，自动跳过重复地址。
+          </p>
+          <textarea
+            rows={6}
+            value={importText}
+            onChange={(e) => setImportText(e.target.value)}
+            placeholder={`[\n  {\n    "name": "示例影视源",\n    "type": "maccms",\n    "url": "https://example.com/api.php/provide/vod/",\n    "useProxy": true\n  }\n]`}
+            className="mt-3 w-full rounded-xl border border-hairline bg-canvas p-3 font-mono text-xs text-ink focus:border-accent focus:outline-none"
+          />
+          <div className="mt-3 flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setShowImportBox(false)}
+              className="cursor-pointer rounded-lg border border-hairline px-4 py-2 text-xs text-ink-muted hover:text-ink"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              onClick={handleImportSourcesJson}
+              className="cursor-pointer rounded-lg bg-accent px-4 py-2 text-xs font-semibold text-accent-ink"
+            >
+              确认导入
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Sources List */}
+      <div className="mt-6 overflow-x-auto rounded-2xl border border-hairline bg-surface">
+        <table className="w-full min-w-[760px] text-left text-xs">
+          <thead>
+            <tr className="border-b border-hairline text-ink-muted">
+              <th className="px-4 py-3 font-medium">启用</th>
+              <th className="px-4 py-3 font-medium">源名称与地址</th>
+              <th className="px-4 py-3 font-medium">类型</th>
+              <th className="px-4 py-3 font-medium">CORS 代理</th>
+              <th className="px-4 py-3 font-medium">最近测速</th>
+              <th className="px-4 py-3 text-right font-medium">操作</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-hairline">
+            {sources.map((src, idx) => {
+              const probe = src.lastProbe;
+              return (
+                <tr key={src.id} className="transition-colors hover:bg-surface-hover/40">
+                  <td className="px-4 py-4">
+                    <input
+                      type="checkbox"
+                      aria-label={`启用 ${src.name}`}
+                      checked={src.enabled}
+                      onChange={() =>
+                        onUpdateSources(
+                          sources.map((s) =>
+                            s.id === src.id ? { ...s, enabled: !s.enabled } : s
+                          )
+                        )
+                      }
+                      className="h-4 w-4 cursor-pointer accent-accent"
+                    />
+                  </td>
+                  <td className="max-w-md px-4 py-4">
+                    <p className="font-semibold text-ink">{src.name}</p>
+                    <p className="mt-0.5 truncate font-mono text-[11px] text-ink-muted">
+                      {src.url}
+                    </p>
+                    {src.description && (
+                      <p className="mt-1 text-[11px] text-ink-subtle">{src.description}</p>
+                    )}
+                  </td>
+                  <td className="whitespace-nowrap px-4 py-4 text-ink-muted">
+                    {TYPE_LABELS[src.type]}
+                  </td>
+                  <td className="whitespace-nowrap px-4 py-4">
+                    {src.type === 'builtin' ? (
+                      <span className="text-ink-subtle">本地</span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateSources(
+                            sources.map((s) =>
+                              s.id === src.id ? { ...s, useProxy: !s.useProxy } : s
+                            )
+                          )
+                        }
+                        className={`cursor-pointer font-medium transition-colors ${
+                          src.useProxy ? 'text-accent' : 'text-ink-muted hover:text-ink'
+                        }`}
+                      >
+                        {src.useProxy ? '已开启' : '直连'}
+                      </button>
+                    )}
+                  </td>
+                  <td className="whitespace-nowrap px-4 py-4 font-mono tabular-nums">
+                    {!probe ? (
+                      <span className="text-ink-subtle">未测试</span>
+                    ) : probe.ok ? (
+                      <span className="text-emerald-600 dark:text-emerald-400">
+                        正常 · {probe.latencyMs}ms
+                      </span>
+                    ) : (
+                      <span className="text-rose-600 dark:text-rose-400" title={probe.error}>
+                        失败 · {probe.error || `HTTP ${probe.status}`}
+                      </span>
+                    )}
+                  </td>
+                  <td className="whitespace-nowrap px-4 py-4 text-right">
+                    <div className="inline-flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={probingId === src.id}
+                        onClick={() => handleProbeOne(src)}
+                        className="cursor-pointer rounded border border-hairline bg-canvas px-2.5 py-1 text-[11px] font-medium text-ink hover:bg-surface-hover disabled:opacity-50"
+                      >
+                        {probingId === src.id ? '测速中' : '测速'}
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="上移优先级"
+                        disabled={idx === 0}
+                        onClick={() => moveSource(idx, -1)}
+                        className="cursor-pointer rounded p-1.5 text-ink-muted hover:bg-canvas hover:text-ink disabled:opacity-30"
+                      >
+                        <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="下移优先级"
+                        disabled={idx === sources.length - 1}
+                        onClick={() => moveSource(idx, 1)}
+                        className="cursor-pointer rounded p-1.5 text-ink-muted hover:bg-canvas hover:text-ink disabled:opacity-30"
+                      >
+                        <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                      {src.type !== 'builtin' && (
+                        <button
+                          type="button"
+                          aria-label={`删除 ${src.name}`}
+                          onClick={() =>
+                            onUpdateSources(sources.filter((s) => s.id !== src.id))
+                          }
+                          className="cursor-pointer rounded p-1.5 text-ink-muted hover:bg-canvas hover:text-rose-500"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+
+      {/* Preferences & Local Backup */}
+      <div className="mt-8 grid grid-cols-1 gap-6 lg:grid-cols-2">
+        {/* Player & Appearance Settings */}
+        <section className="rounded-2xl border border-hairline bg-surface p-6">
+          <h2 className="font-display text-lg font-semibold text-ink">播放与外观偏好</h2>
+          <div className="mt-5 space-y-4 text-sm">
+            <div className="flex items-center justify-between">
+              <span className="text-ink-muted">界面主题</span>
+              <div className="flex items-center gap-1 rounded-lg border border-hairline bg-canvas p-1">
+                <button
+                  type="button"
+                  onClick={() => onUpdateSettings({ ...settings, theme: 'dark' })}
+                  className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                    settings.theme === 'dark'
+                      ? 'bg-surface text-ink shadow-xs'
+                      : 'text-ink-muted hover:text-ink'
+                  }`}
+                >
+                  <Moon className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>深色影院</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onUpdateSettings({ ...settings, theme: 'light' })}
+                  className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                    settings.theme === 'light'
+                      ? 'bg-surface text-ink shadow-xs'
+                      : 'text-ink-muted hover:text-ink'
+                  }`}
+                >
+                  <Sun className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>浅色阅片</span>
+                </button>
+              </div>
+            </div>
+
+            <label className="flex cursor-pointer items-center justify-between">
+              <span className="text-ink-muted">剧集播放完毕自动切换下一集</span>
+              <input
+                type="checkbox"
+                checked={settings.autoNextEpisode}
+                onChange={(e) =>
+                  onUpdateSettings({ ...settings, autoNextEpisode: e.target.checked })
+                }
+                className="h-4 w-4 accent-accent"
+              />
+            </label>
+
+            <label className="flex cursor-pointer items-center justify-between">
+              <span className="text-ink-muted">远端 M3U8 流默认开启 CORS 代理</span>
+              <input
+                type="checkbox"
+                checked={settings.preferProxyForRemote}
+                onChange={(e) =>
+                  onUpdateSettings({ ...settings, preferProxyForRemote: e.target.checked })
+                }
+                className="h-4 w-4 accent-accent"
+              />
+            </label>
+
+            <label className="flex cursor-pointer items-center justify-between">
+              <span className="text-ink-muted">默认显示本地弹幕笔记</span>
+              <input
+                type="checkbox"
+                checked={settings.enableDanmaku}
+                onChange={(e) =>
+                  onUpdateSettings({ ...settings, enableDanmaku: e.target.checked })
+                }
+                className="h-4 w-4 accent-accent"
+              />
+            </label>
+
+            <div className="flex items-center justify-between">
+              <span className="text-ink-muted">默认播放倍速</span>
+              <select
+                value={settings.defaultPlaybackRate}
+                onChange={(e) =>
+                  onUpdateSettings({
+                    ...settings,
+                    defaultPlaybackRate: Number(e.target.value),
+                  })
+                }
+                className="cursor-pointer rounded-lg border border-hairline bg-canvas px-3 py-1.5 font-mono text-xs text-ink tabular-nums"
+              >
+                {[0.75, 1, 1.25, 1.5, 2].map((r) => (
+                  <option key={r} value={r}>
+                    {r}x
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+        </section>
+
+        {/* Backup & Maintenance */}
+        <section className="rounded-2xl border border-hairline bg-surface p-6">
+          <h2 className="font-display text-lg font-semibold text-ink">数据备份与维护</h2>
+          <p className="mt-2 text-xs leading-relaxed text-ink-muted">
+            所有追剧收藏、精确续播历史、片头片尾规则与自定义数据源均安全保存于本地浏览器。建议定期导出 JSON 备份文件以便多设备同步或推送到 GitHub 留存。
+          </p>
+
+          <div className="mt-6 flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={handleExportBackup}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-accent px-4 py-2 text-xs font-semibold text-accent-ink hover:opacity-90"
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>导出完整备份</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-hairline bg-canvas px-4 py-2 text-xs font-medium text-ink hover:bg-surface-hover"
+            >
+              <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>导入备份文件</span>
+            </button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="application/json"
+              className="hidden"
+              onChange={(e) => {
+                handleImportBackupFile(e.target.files?.[0]);
+                e.target.value = '';
+              }}
+            />
+
+            <button
+              type="button"
+              onClick={() => {
+                clearAllLocalData();
+                onResetAll();
+                flash('ok', '已重置所有本地数据为默认状态');
+              }}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-hairline px-4 py-2 text-xs font-medium text-rose-600 hover:bg-rose-500/10 dark:text-rose-400"
+            >
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>重置本地数据</span>
+            </button>
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+}

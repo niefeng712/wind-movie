@@ -1,0 +1,6 @@
+{
+  "name": "風的影视屋",
+  "description": "wind-movie 现代化跨平台网页影视聚合与播放器，支持多源 VOD/M3U8 扩展、安全 CORS 代理测速、HLS 故障自愈、精确续播与片头片尾跳过。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
