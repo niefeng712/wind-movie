@@ -78,7 +78,26 @@ function parsePlaylist(text: string, baseUrl: string) {
   return { header, segments, sequence };
 }
 
-function fileParts(url: string) {
+function unwrapProxiedUrl(url: string): string {
+  try {
+    const parsed = new URL(url);
+    if (
+      (parsed.pathname.endsWith('/media') || parsed.pathname.includes('/api/proxy/')) &&
+      parsed.searchParams.has('url')
+    ) {
+      const inner = parsed.searchParams.get('url');
+      if (inner && /^https?:\/\//i.test(inner)) {
+        return inner;
+      }
+    }
+  } catch {
+    // Keep original URL if unparseable
+  }
+  return url;
+}
+
+function fileParts(rawUrl: string) {
+  const url = unwrapProxiedUrl(rawUrl);
   const path = url.split(/[?#]/)[0];
   const cut = path.lastIndexOf('/') + 1;
   const stem = path.slice(cut).replace(/\.[a-z0-9]+$/i, '');
@@ -141,7 +160,7 @@ export function filterPlaylist(text: string, baseUrl: string): AdFilterResult {
   const drop = new Set<number>();
   // 1. Explicit markers: CUE-OUT ranges and well-known ad folders
   segments.forEach((s, i) => {
-    if (s.cue || AD_PATH.test(s.url)) drop.add(i);
+    if (s.cue || AD_PATH.test(unwrapProxiedUrl(s.url))) drop.add(i);
   });
 
   // 2. Heuristics on whole discontinuity blocks

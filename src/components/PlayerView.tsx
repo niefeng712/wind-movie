@@ -26,8 +26,10 @@ import { formatTime } from '../services/storage';
 import { createAdFilterLoader } from '../services/adFilter';
 import {
   findAlternativeSourcesForMedia,
+  getTauriLocalMediaProxyBase,
   isPackagedRuntime,
   isRealMacCmsSource,
+  isTauriRuntime,
   type AlternativeSourceMatch,
 } from '../services/vodAdapter';
 import type {
@@ -94,9 +96,26 @@ export function PlayerView({
   const [sortAsc, setSortAsc] = useState(true);
   const [theaterMode, setTheaterMode] = useState(false);
   const packagedApp = useMemo(() => isPackagedRuntime(), []);
+  const isDesktopApp = useMemo(() => isTauriRuntime(), []);
+  const [localMediaProxyBase, setLocalMediaProxyBase] = useState<string | null | undefined>(
+    () => (isTauriRuntime() ? undefined : null)
+  );
   const [useProxyStream, setUseProxyStream] = useState(
     Boolean(!packagedApp && item.isRemote && settings.preferProxyForRemote)
   );
+
+  useEffect(() => {
+    if (!isDesktopApp) return;
+    let cancelled = false;
+    getTauriLocalMediaProxyBase().then((base) => {
+      if (!cancelled) {
+        setLocalMediaProxyBase(base);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isDesktopApp]);
 
   // Playback states
   const [isPlaying, setIsPlaying] = useState(false);
@@ -185,11 +204,21 @@ export function PlayerView({
   const effectiveUrl = useMemo(() => {
     const raw = activeEpisode?.url || '';
     if (!raw) return '';
+    // Desktop (Tauri): route remote http(s) streams through local Rust loopback relay
+    // which connects DIRECT (.no_proxy()) first for China CDNs even when a proxy/VPN is on,
+    // and falls back to system proxy for overseas streams, with full CORS headers.
+    if (isDesktopApp && /^https?:\/\//i.test(raw)) {
+      if (localMediaProxyBase === undefined) return '';
+      if (localMediaProxyBase) {
+        return `${localMediaProxyBase}/media?url=${encodeURIComponent(raw)}`;
+      }
+      return raw;
+    }
     if (!packagedApp && useProxyStream && raw.toLowerCase().includes('.m3u8')) {
       return `/api/proxy/m3u8?url=${encodeURIComponent(raw)}`;
     }
     return raw;
-  }, [activeEpisode?.url, useProxyStream, packagedApp]);
+  }, [activeEpisode?.url, isDesktopApp, localMediaProxyBase, useProxyStream, packagedApp]);
 
   const persistProgress = useCallback(
     (timeOverride?: number, durOverride?: number) => {

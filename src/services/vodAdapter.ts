@@ -250,6 +250,47 @@ export async function tauriOpenExternalUrl(url: string): Promise<void> {
   throw new Error('无法调用系统浏览器打开链接');
 }
 
+let cachedLocalMediaProxyBase: string | null = null;
+let localMediaProxyBasePromise: Promise<string | null> | null = null;
+
+export async function getTauriLocalMediaProxyBase(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  if (cachedLocalMediaProxyBase) return cachedLocalMediaProxyBase;
+  if (localMediaProxyBasePromise) return localMediaProxyBasePromise;
+
+  const w = window as unknown as {
+    __TAURI__?: {
+      core?: {
+        invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+      };
+    };
+    __TAURI_INTERNALS__?: {
+      invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+    };
+  };
+
+  localMediaProxyBasePromise = (async () => {
+    try {
+      let base = '';
+      if (typeof w.__TAURI__?.core?.invoke === 'function') {
+        base = await w.__TAURI__.core.invoke<string>('get_local_media_proxy_base');
+      } else if (typeof w.__TAURI_INTERNALS__?.invoke === 'function') {
+        base = await w.__TAURI_INTERNALS__.invoke<string>('get_local_media_proxy_base');
+      }
+      if (base && base.startsWith('http://127.0.0.1:')) {
+        cachedLocalMediaProxyBase = base.replace(/\/+$/, '');
+        return cachedLocalMediaProxyBase;
+      }
+    } catch {
+      // Fallback to direct WebView playback if relay is unavailable
+    }
+    localMediaProxyBasePromise = null;
+    return null;
+  })();
+
+  return localMediaProxyBasePromise;
+}
+
 function parseMacCmsJsonText(rawText: string): MacCmsApiPayload {
   const cleaned = rawText.replace(/^\uFEFF/, '').trim();
   if (cleaned.startsWith('<')) {
