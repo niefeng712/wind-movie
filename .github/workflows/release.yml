@@ -38,10 +38,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${{ steps.get_tag.outputs.tag }}"
-          gh release view "$TAG" || gh release create "$TAG" \
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" \
+            --target "${{ github.sha }}" \
             --title "風的影视屋 ($TAG)" \
-            --notes "多平台自动构建发布：Windows (.exe / .zip)、macOS (.dmg / .zip)、Android (.apk)、iOS (.ipa)" \
-            --generate-notes
+            --notes "多平台自动构建发布：Windows (.exe / .zip)、macOS (.dmg / .zip)、Android (.apk)、iOS (.ipa)"
 
   build-windows:
     needs: prepare-release
@@ -52,30 +52,38 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
 
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Install dependencies and build web assets
         run: |
-          npm install
+          npm install --no-audit --no-fund
           npm run build
 
       - name: Install Tauri CLI
-        run: npm install --no-save @tauri-apps/cli@^2
+        run: npm install --no-save --no-audit --no-fund @tauri-apps/cli@^2
 
-      - name: Ensure desktop icons exist
+      - name: Generate desktop icons (1024x1024 RGBA)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path src-tauri/icons | Out-Null
           if (!(Test-Path src-tauri/icons/icon.ico)) {
             Add-Type -AssemblyName System.Drawing
-            $bmp = New-Object System.Drawing.Bitmap(256, 256)
+            $bmp = New-Object System.Drawing.Bitmap(1024, 1024)
             $g = [System.Drawing.Graphics]::FromImage($bmp)
-            $g.Clear([System.Drawing.Color]::FromArgb(8, 9, 12))
-            $brush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(245, 183, 66))
-            $g.FillEllipse($brush, 36, 36, 184, 184)
+            $g.SmoothingMode = 'AntiAlias'
+            $g.Clear([System.Drawing.Color]::FromArgb(255, 8, 9, 12))
+            $brush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 245, 183, 66))
+            $g.FillEllipse($brush, 128, 128, 768, 768)
+            $inner = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 8, 9, 12))
+            $g.FillPolygon($inner, @(
+              (New-Object System.Drawing.Point(420, 320)),
+              (New-Object System.Drawing.Point(420, 704)),
+              (New-Object System.Drawing.Point(710, 512))
+            ))
             $bmp.Save("src-tauri/icons/icon.png", [System.Drawing.Imaging.ImageFormat]::Png)
+            $g.Dispose()
+            $bmp.Dispose()
             npx tauri icon src-tauri/icons/icon.png
           }
 
@@ -90,11 +98,11 @@ jobs:
           $TAG = "${{ needs.prepare-release.outputs.tag }}"
           $nsis = Get-ChildItem src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe | Select-Object -First 1
           $exeOut = "wind-movie-$TAG-windows-x64-setup.exe"
-          Copy-Item $nsis.FullName $exeOut
+          Copy-Item $nsis.FullName $exeOut -Force
 
           $portableDir = "portable-win"
           New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
-          Copy-Item src-tauri/target/x86_64-pc-windows-msvc/release/wind-movie.exe "$portableDir/wind-movie.exe"
+          Copy-Item src-tauri/target/x86_64-pc-windows-msvc/release/wind-movie.exe "$portableDir/wind-movie.exe" -Force
           $zipOut = "wind-movie-$TAG-windows-x64-portable.zip"
           Compress-Archive -Path "$portableDir/*" -DestinationPath $zipOut -Force
 
@@ -109,26 +117,37 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
 
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Install dependencies and build web assets
         run: |
-          npm install
+          npm install --no-audit --no-fund
           npm run build
 
       - name: Install Tauri CLI
-        run: npm install --no-save @tauri-apps/cli@^2
+        run: npm install --no-save --no-audit --no-fund @tauri-apps/cli@^2
 
-      - name: Generate placeholder icon if missing
+      - name: Generate desktop icons (1024x1024 RGBA)
         run: |
           mkdir -p src-tauri/icons
           if [ ! -f src-tauri/icons/icon.icns ]; then
             python3 - <<'EOF'
           import struct, zlib
-          w = h = 256
-          raw = b''.join(b'\x00' + b'\x08\x09\x0c\xff' * w for _ in range(h))
+          w = h = 1024
+          bg = b'\x08\x09\x0c\xff'
+          fg = b'\xf5\xb7\x42\xff'
+          cx = cy = 512
+          r2 = 384 * 384
+          rows = []
+          for y in range(h):
+              row = bytearray(b'\x00')
+              dy2 = (y - cy) * (y - cy)
+              for x in range(w):
+                  dx = x - cx
+                  row.extend(fg if dx * dx + dy2 <= r2 else bg)
+              rows.append(bytes(row))
+          raw = b''.join(rows)
           def chunk(t, d):
               return struct.pack('!I', len(d)) + t + d + struct.pack('!I', zlib.crc32(t + d) & 0xffffffff)
           png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('!IIBBBBB', w, h, 8, 6, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b'')
@@ -165,7 +184,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
 
       - uses: actions/setup-java@v4
         with:
@@ -174,12 +192,12 @@ jobs:
 
       - name: Install dependencies and build web assets
         run: |
-          npm install
+          npm install --no-audit --no-fund
           npm run build
 
       - name: Add and sync Capacitor Android project
         run: |
-          npm install --no-save @capacitor/core@^6 @capacitor/cli@^6 @capacitor/android@^6
+          npm install --no-save --no-audit --no-fund @capacitor/core@^6 @capacitor/cli@^6 @capacitor/android@^6
           npx cap add android
           npx cap sync android
 
@@ -217,31 +235,42 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
 
       - name: Install dependencies and build web assets
         run: |
-          npm install
+          npm install --no-audit --no-fund
           npm run build
 
       - name: Add and sync Capacitor iOS project
         run: |
-          npm install --no-save @capacitor/core@^6 @capacitor/cli@^6 @capacitor/ios@^6
+          npm install --no-save --no-audit --no-fund @capacitor/core@^6 @capacitor/cli@^6 @capacitor/ios@^6
           npx cap add ios
           npx cap sync ios
 
       - name: Build unsigned iOS IPA
         run: |
           cd ios/App
-          xcodebuild \
-            -workspace App.xcworkspace \
-            -scheme App \
-            -configuration Release \
-            -sdk iphoneos \
-            -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            build
+          if [ -d "App.xcworkspace" ]; then
+            xcodebuild \
+              -workspace App.xcworkspace \
+              -scheme App \
+              -configuration Release \
+              -sdk iphoneos \
+              -derivedDataPath build \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              build
+          else
+            xcodebuild \
+              -project App.xcodeproj \
+              -scheme App \
+              -configuration Release \
+              -sdk iphoneos \
+              -derivedDataPath build \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              build
+          fi
           mkdir -p Payload
           cp -r build/Build/Products/Release-iphoneos/App.app Payload/App.app
           zip -r "../../wind-movie-${{ needs.prepare-release.outputs.tag }}-ios-unsigned.ipa" Payload
