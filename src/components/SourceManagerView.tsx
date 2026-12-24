@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
   Activity,
   ArrowDown,
@@ -19,6 +19,7 @@ import {
 } from '../services/storage';
 import {
   fetchAndParseSourceImportUrl,
+  isPackagedRuntime,
   parseSourceImportDetailed,
   probeVodSource,
 } from '../services/vodAdapter';
@@ -57,8 +58,10 @@ export function SourceManagerView({
   const [message, setMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [newGenreInput, setNewGenreInput] = useState('');
 
+  const packagedApp = useMemo(() => isPackagedRuntime(), []);
+
   // In-app update check state
-  const CURRENT_VERSION = '3.0.2';
+  const CURRENT_VERSION = '3.0.3';
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<{
     status: 'latest' | 'available' | 'error';
@@ -553,6 +556,8 @@ export function SourceManagerView({
                   <td className="whitespace-nowrap px-4 py-4">
                     {src.type === 'builtin' ? (
                       <span className="text-ink-subtle">本地</span>
+                    ) : packagedApp ? (
+                      <span className="text-emerald-600 dark:text-emerald-400">原生直连</span>
                     ) : (
                       <button
                         type="button"
@@ -754,14 +759,19 @@ export function SourceManagerView({
             </label>
 
             <label className="flex cursor-pointer items-center justify-between">
-              <span className="text-ink-muted">远端 M3U8 流默认开启内置跨域中转（无需 VPN）</span>
+              <span className="text-ink-muted">
+                {packagedApp
+                  ? '远端 M3U8 流默认开启中转（仅网页端生效，客户端已直连）'
+                  : '远端 M3U8 流默认开启内置跨域中转（无需 VPN）'}
+              </span>
               <input
                 type="checkbox"
-                checked={settings.preferProxyForRemote}
+                disabled={packagedApp}
+                checked={!packagedApp && settings.preferProxyForRemote}
                 onChange={(e) =>
                   onUpdateSettings({ ...settings, preferProxyForRemote: e.target.checked })
                 }
-                className="h-4 w-4 accent-accent"
+                className="h-4 w-4 accent-accent disabled:opacity-40"
               />
             </label>
 

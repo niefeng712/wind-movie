@@ -199,11 +199,13 @@ async function tauriNativeGetText(url: string): Promise<string> {
       invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
     };
   };
-  const invoke = w.__TAURI__?.core?.invoke || w.__TAURI_INTERNALS__?.invoke;
-  if (!invoke) {
-    throw new Error('桌面端原生请求通道未就绪');
+  if (typeof w.__TAURI__?.core?.invoke === 'function') {
+    return w.__TAURI__.core.invoke<string>('native_fetch_text', { url });
   }
-  return invoke<string>('native_fetch_text', { url });
+  if (typeof w.__TAURI_INTERNALS__?.invoke === 'function') {
+    return w.__TAURI_INTERNALS__.invoke<string>('native_fetch_text', { url });
+  }
+  throw new Error('桌面端原生请求通道未就绪');
 }
 
 function parseMacCmsJsonText(rawText: string): MacCmsApiPayload {

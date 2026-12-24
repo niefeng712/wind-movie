@@ -453,6 +453,38 @@ export default function App() {
 
               {/* Primary Curated / Imported Shelf */}
               <section>
+                {macCmsSources.length > 0 && discoverError && !usingRemoteDiscover && (
+                  <div
+                    role="alert"
+                    className="mb-6 flex flex-col justify-between gap-4 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3.5 text-xs sm:flex-row sm:items-center"
+                  >
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <p className="font-semibold text-rose-600 dark:text-rose-300">
+                        连接导入源失败，暂显示内置演示影片
+                      </p>
+                      <p className="break-all text-rose-600/90 dark:text-rose-200/80">
+                        {discoverError}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setDiscoverRefreshTick((t) => t + 1)}
+                        className="cursor-pointer rounded-lg bg-accent px-3.5 py-1.5 font-semibold text-accent-ink hover:opacity-90"
+                      >
+                        重试连接
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => navigate('sources')}
+                        className="cursor-pointer rounded-lg border border-hairline bg-surface px-3.5 py-1.5 font-medium text-ink hover:bg-surface-hover"
+                      >
+                        前往源管理测速
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 <div className="mb-6 flex items-end justify-between gap-4">
                   <div>
                     <h2 className="font-display text-2xl font-bold tracking-tight text-ink">
