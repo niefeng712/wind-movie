@@ -23,6 +23,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { formatTime } from '../services/storage';
+import { createAdFilterLoader } from '../services/adFilter';
 import {
   findAlternativeSourcesForMedia,
   isRealMacCmsSource,
@@ -82,6 +83,7 @@ export function PlayerView({
   const videoRef = useRef<HTMLVideoElement>(null);
   const hlsRef = useRef<Hls | null>(null);
   const retryCountRef = useRef(0);
+  const triedModeFallbackRef = useRef(false);
   const hideControlsTimerRef = useRef<number | null>(null);
 
   const [lineId, setLineId] = useState(initialLineId || item.lines[0]?.id || '');
@@ -230,8 +232,14 @@ export function PlayerView({
     setLineId(initialLineId || item.lines[0]?.id || '');
     setEpisodeId(initialEpisodeId || item.lines[0]?.episodes[0]?.id || '');
     setStreamError(null);
+    triedModeFallbackRef.current = false;
     setUseProxyStream(Boolean(item.isRemote && settings.preferProxyForRemote));
   }, [item.id, initialLineId, initialEpisodeId, item.lines, item.isRemote, settings.preferProxyForRemote]);
+
+  // Reset one-time auto-fallback guard when switching episode
+  useEffect(() => {
+    triedModeFallbackRef.current = false;
+  }, [activeEpisode?.id]);
 
   // Discover matching items across ALL enabled MacCMS sources (reuses 5-min cache)
   useEffect(() => {
@@ -329,8 +337,17 @@ export function PlayerView({
         lowLatencyMode: false,
         backBufferLength: 90,
         maxBufferLength: 30,
-        fragLoadingMaxRetry: 3,
-        manifestLoadingMaxRetry: 2,
+        manifestLoadingTimeOut: 10000,
+        manifestLoadingMaxRetry: 1,
+        fragLoadingTimeOut: 12000,
+        fragLoadingMaxRetry: 2,
+        ...(settings.blockAds !== false
+          ? {
+              pLoader: createAdFilterLoader((r) =>
+                showToast(`已过滤插播广告约 ${Math.round(r.removedSeconds)} 秒`)
+              ),
+            }
+          : {}),
       });
       hlsRef.current = hls;
 
@@ -350,24 +367,58 @@ export function PlayerView({
 
       hls.on(Hls.Events.ERROR, (_evt, data) => {
         if (!data.fatal) return;
+        const statusCode = data.response?.code || 0;
+        const isHardHttpFailure = statusCode === 403 || statusCode === 404 || statusCode === 410;
+        const canAutoFallback =
+          Boolean(item.isRemote) &&
+          activeEpisode?.url.toLowerCase().includes('.m3u8') &&
+          !triedModeFallbackRef.current;
+
         if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-          if (retryCountRef.current < 2) {
-            retryCountRef.current += 1;
-            showToast(`网络波动，正在自动重连 (${retryCountRef.current}/2)`);
-            hls.startLoad();
-          } else {
-            setStreamError(
-              useProxyStream
-                ? '当前线路无法加载（内置跨域中转请求失败），请切换备用线路或改回直连模式。'
-                : '视频流加载失败（可能是源站未开启跨域允许或线路失效）。无需挂 VPN，可点击下方「开启内置跨域中转」重试或切换线路。'
+          // Auto-switch once between proxy and direct playback when blocked or unreachable
+          if (canAutoFallback && (isHardHttpFailure || retryCountRef.current >= 1)) {
+            triedModeFallbackRef.current = true;
+            const nextProxy = !useProxyStream;
+            setUseProxyStream(nextProxy);
+            showToast(
+              nextProxy
+                ? '直连失败，已自动切换为内置跨域中转重试'
+                : `中转受限（${statusCode || '网络异常'}），已自动切换为直连播放`
             );
+            return;
+          }
+
+          if (!isHardHttpFailure && retryCountRef.current < 1) {
+            retryCountRef.current += 1;
+            showToast(`网络波动，正在自动重连 (${retryCountRef.current}/1)`);
+            hls.startLoad();
+            return;
+          }
+
+          const reasonText =
+            statusCode === 403
+              ? useProxyStream
+                ? '源站拒绝了中转服务器访问（403 地区限制），已尝试直连仍失败。请切换下方其他片源播放。'
+                : '源站拒绝直接访问（403 防盗链或地区限制），请切换其他片源或线路。'
+              : statusCode === 404
+              ? '当前片源地址返回 404（资源已失效或节点不可达），请切换其他片源或线路。'
+              : useProxyStream
+              ? '当前线路无法加载（跨域中转与直连均失败），请切换备用片源或线路。'
+              : '视频流加载失败（可能是源站限制跨域或线路已失效），请切换备用片源或尝试中转/直连。';
+
+          setStreamError(reasonText);
+          setIsBuffering(false);
+        } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+          if (retryCountRef.current < 1) {
+            retryCountRef.current += 1;
+            showToast('检测到解码异常，正在自动恢复播放');
+            hls.recoverMediaError();
+          } else {
+            setStreamError('视频解码失败，请切换其他片源或线路。');
             setIsBuffering(false);
           }
-        } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-          showToast('检测到解码异常，正在自动恢复播放');
-          hls.recoverMediaError();
         } else {
-          setStreamError('播放器发生严重错误，请切换其他线路重试。');
+          setStreamError('播放器发生错误，请切换其他片源或线路重试。');
           setIsBuffering(false);
         }
       });
@@ -392,6 +443,7 @@ export function PlayerView({
     activeEpisode?.id,
     activeEpisode?.url,
     activeLine?.format,
+    settings.blockAds,
   ]);
 
   // Periodically save watch history
@@ -740,6 +792,12 @@ export function PlayerView({
                   setDuration(video.duration);
                 }
               }}
+              onError={() => {
+                if (!hlsRef.current) {
+                  setStreamError('当前视频地址无法播放，请切换其他片源或线路。');
+                  setIsBuffering(false);
+                }
+              }}
               className={`h-full w-full ${objectFitClass}`}
             />
 
@@ -785,6 +843,7 @@ export function PlayerView({
                   <button
                     type="button"
                     onClick={() => {
+                      triedModeFallbackRef.current = true;
                       setUseProxyStream((v) => !v);
                       setReloadNonce((n) => n + 1);
                     }}
@@ -792,6 +851,22 @@ export function PlayerView({
                   >
                     {useProxyStream ? '切换为直连播放' : '开启内置跨域中转重试'}
                   </button>
+                  {altSources
+                    .filter((s) => s.sourceId !== item.sourceId && s.item.id !== item.id)
+                    .slice(0, 1)
+                    .map((backup) => (
+                      <button
+                        key={backup.sourceId}
+                        type="button"
+                        onClick={() => {
+                          onSwitchSourceItem(backup.item, Math.max(0, currentEpIndex), currentTime);
+                          showToast(`已切换至「${backup.sourceName}」`);
+                        }}
+                        className="cursor-pointer rounded-lg border border-[#f5b742]/60 bg-[#f5b742]/15 px-4 py-2 text-xs font-medium text-[#f5b742] hover:bg-[#f5b742]/25"
+                      >
+                        切换至「{backup.sourceName}」
+                      </button>
+                    ))}
                 </div>
               </div>
             )}

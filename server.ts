@@ -3,6 +3,8 @@ import net from 'node:net';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { Readable } from 'node:stream';
+import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 import express, { type Request, type Response } from 'express';
 import dotenv from 'dotenv';
 
@@ -82,7 +84,11 @@ async function validateExternalUrl(rawUrl: string): Promise<URL> {
   return parsed;
 }
 
-async function fetchWithTimeout(url: URL, accept?: string): Promise<globalThis.Response> {
+async function fetchWithTimeout(
+  url: URL,
+  accept?: string,
+  extraHeaders?: Record<string, string>
+): Promise<globalThis.Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
@@ -91,8 +97,10 @@ async function fetchWithTimeout(url: URL, accept?: string): Promise<globalThis.R
       redirect: 'follow',
       signal: controller.signal,
       headers: {
-        'User-Agent': 'wind-movie/3.0 (+https://github.com/niefeng712)',
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
         Accept: accept || 'application/json, text/plain, */*',
+        ...extraHeaders,
       },
     });
   } finally {
@@ -120,6 +128,13 @@ async function readTextCapped(res: globalThis.Response, capBytes = MAX_BODY_BYTE
   return new TextDecoder('utf-8').decode(Buffer.concat(chunks));
 }
 
+function toProxyMediaUrl(absUrl: string): string {
+  if (/\.m3u8(\?|#|$)/i.test(absUrl)) {
+    return `/api/proxy/m3u8?url=${encodeURIComponent(absUrl)}`;
+  }
+  return `/api/proxy/media?url=${encodeURIComponent(absUrl)}`;
+}
+
 function rewriteM3u8Content(content: string, baseUrl: string): string {
   const lines = content.split(/\r?\n/);
   return lines
@@ -131,14 +146,15 @@ function rewriteM3u8Content(content: string, baseUrl: string): string {
         return line.replace(/URI="([^"]+)"/g, (_match, uri: string) => {
           try {
             const abs = new URL(uri, baseUrl).toString();
-            return `URI="${abs}"`;
+            return `URI="${toProxyMediaUrl(abs)}"`;
           } catch {
             return `URI="${uri}"`;
           }
         });
       }
       try {
-        return new URL(trimmed, baseUrl).toString();
+        const abs = new URL(trimmed, baseUrl).toString();
+        return toProxyMediaUrl(abs);
       } catch {
         return line;
       }
@@ -282,10 +298,19 @@ async function createServer() {
       const target = await validateExternalUrl(rawUrl);
       const upstream = await fetchWithTimeout(
         target,
-        'application/vnd.apple.mpegurl, application/x-mpegurl, text/plain, */*'
+        'application/vnd.apple.mpegurl, application/x-mpegurl, text/plain, */*',
+        { Referer: `${target.origin}/` }
       );
       if (!upstream.ok) {
-        res.status(upstream.status).type('text/plain').send(`Upstream error: ${upstream.status}`);
+        const preview = await readTextCapped(upstream, 4096).catch(() => '');
+        const regionBlocked = /region has been denied|geo|forbidden/i.test(preview);
+        const message =
+          upstream.status === 403 && regionBlocked
+            ? '源站拦截了中转服务器地区（403），请切换为「直连播放」'
+            : upstream.status === 404
+            ? '源站返回 404（该片源地址已失效或仅限特定网络访问）'
+            : `Upstream error: ${upstream.status}`;
+        res.status(upstream.status).json({ error: message, status: upstream.status });
         return;
       }
       const text = await readTextCapped(upstream);
@@ -304,6 +329,71 @@ async function createServer() {
             ? '播放列表请求超时'
             : err.message
           : '播放列表代理失败';
+      res.status(502).json({ error: message });
+    }
+  });
+
+  // Streaming media proxy for HLS segments (.ts/.m4s), keys, and MP4 streams
+  app.get('/api/proxy/media', async (req: Request, res: Response) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url : '';
+    const abortController = new AbortController();
+    const timer = setTimeout(() => abortController.abort(), 25000);
+    req.on('close', () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+
+    try {
+      const target = await validateExternalUrl(rawUrl);
+      const headers: Record<string, string> = {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        Accept: '*/*',
+        Referer: `${target.origin}/`,
+      };
+      if (typeof req.headers.range === 'string' && req.headers.range.trim()) {
+        headers.Range = req.headers.range;
+      }
+
+      const upstream = await fetch(target.toString(), {
+        method: 'GET',
+        redirect: 'follow',
+        signal: abortController.signal,
+        headers,
+      });
+
+      clearTimeout(timer);
+      res.status(upstream.status);
+
+      const contentType = upstream.headers.get('content-type');
+      const contentLength = upstream.headers.get('content-length');
+      const contentRange = upstream.headers.get('content-range');
+      const acceptRanges = upstream.headers.get('accept-ranges');
+      if (contentType) res.setHeader('Content-Type', contentType);
+      if (contentLength) res.setHeader('Content-Length', contentLength);
+      if (contentRange) res.setHeader('Content-Range', contentRange);
+      if (acceptRanges) res.setHeader('Accept-Ranges', acceptRanges);
+      res.setHeader('Cache-Control', 'public, max-age=300');
+
+      if (!upstream.body) {
+        res.end();
+        return;
+      }
+
+      const nodeStream = Readable.fromWeb(upstream.body as unknown as NodeReadableStream);
+      nodeStream.on('error', () => {
+        if (!res.headersSent) res.status(502);
+        res.end();
+      });
+      nodeStream.pipe(res);
+    } catch (err) {
+      clearTimeout(timer);
+      if (res.headersSent || abortController.signal.aborted && res.writableEnded) return;
+      const message =
+        err instanceof Error
+          ? err.name === 'AbortError'
+            ? '媒体分片请求超时'
+            : err.message
+          : '媒体分片代理失败';
       res.status(502).json({ error: message });
     }
   });

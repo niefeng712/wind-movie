@@ -61,6 +61,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   defaultSkipIntro: 0,
   defaultSkipOutro: 0,
   preferProxyForRemote: false,
+  blockAds: true,
   enableDanmaku: true,
   rememberAspectRatio: 'contain',
 };

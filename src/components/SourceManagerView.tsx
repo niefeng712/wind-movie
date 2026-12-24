@@ -766,6 +766,16 @@ export function SourceManagerView({
             </label>
 
             <label className="flex cursor-pointer items-center justify-between">
+              <span className="text-ink-muted">过滤 HLS 插播广告（误删正片时可关闭）</span>
+              <input
+                type="checkbox"
+                checked={settings.blockAds !== false}
+                onChange={(e) => onUpdateSettings({ ...settings, blockAds: e.target.checked })}
+                className="h-4 w-4 accent-accent"
+              />
+            </label>
+
+            <label className="flex cursor-pointer items-center justify-between">
               <span className="text-ink-muted">默认显示本地弹幕笔记</span>
               <input
                 type="checkbox"

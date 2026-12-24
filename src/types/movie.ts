@@ -125,6 +125,7 @@ export interface AppSettings {
   defaultSkipIntro: number;
   defaultSkipOutro: number;
   preferProxyForRemote: boolean;
+  blockAds: boolean;
   enableDanmaku: boolean;
   rememberAspectRatio: 'contain' | 'cover' | '16:9' | '4:3';
 }

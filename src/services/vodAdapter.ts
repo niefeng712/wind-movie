@@ -53,6 +53,12 @@ function stripHtmlText(input?: string): string {
     .trim();
 }
 
+function isDirectMediaUrl(url: string): boolean {
+  const lower = url.toLowerCase();
+  if (/\/share\//.test(lower)) return false;
+  return /\.(m3u8|mp4|flv|mkv|webm)(\?|#|$)/i.test(lower);
+}
+
 function parsePlayLines(playFrom = '', playUrl = '', fallbackId: string): PlaySourceLine[] {
   const lineNames = playFrom
     .split('$$$')
@@ -63,7 +69,7 @@ function parsePlayLines(playFrom = '', playUrl = '', fallbackId: string): PlaySo
     .map((s) => s.trim())
     .filter(Boolean);
 
-  const lines: PlaySourceLine[] = [];
+  const lines: (PlaySourceLine & { isDirectMedia: boolean })[] = [];
 
   rawGroups.forEach((group, groupIdx) => {
     const episodes: Episode[] = [];
@@ -93,12 +99,19 @@ function parsePlayLines(playFrom = '', playUrl = '', fallbackId: string): PlaySo
         name: lineNames[groupIdx] || `线路 ${groupIdx + 1}`,
         format,
         episodes,
+        isDirectMedia: isDirectMediaUrl(episodes[0].url),
       });
     }
   });
 
+  // Drop web share-page lines (e.g. feifan /share/...) whenever real HLS/MP4 lines exist
+  const directLines = lines.filter((l) => l.isDirectMedia);
+  const chosen = directLines.length > 0 ? directLines : lines;
+
   // Prioritize HLS lines first for smooth web playback
-  return lines.sort((a, b) => (a.format === 'hls' ? -1 : 1) - (b.format === 'hls' ? -1 : 1));
+  return chosen
+    .sort((a, b) => (a.format === 'hls' ? -1 : 1) - (b.format === 'hls' ? -1 : 1))
+    .map(({ isDirectMedia: _ignore, ...line }) => line);
 }
 
 function mapMacCmsItem(raw: MacCmsRawItem, source: VodSource): MediaItem {
