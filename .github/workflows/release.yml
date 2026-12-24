@@ -202,6 +202,20 @@ jobs:
           npx cap add ios
           npx cap sync ios
 
+      - name: Allow HTTP VOD streams in iOS Info.plist (ATS)
+        run: |
+          python3 - <<'EOF'
+          import plistlib
+          p = 'ios/App/App/Info.plist'
+          with open(p, 'rb') as f:
+              data = plistlib.load(f)
+          ats = data.get('NSAppTransportSecurity', {})
+          ats['NSAllowsArbitraryLoads'] = True
+          data['NSAppTransportSecurity'] = ats
+          with open(p, 'wb') as f:
+              plistlib.dump(data, f)
+          EOF
+
       - name: Build unsigned iOS IPA
         run: |
           cd ios/App

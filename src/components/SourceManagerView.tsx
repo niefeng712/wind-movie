@@ -106,10 +106,11 @@ export function SourceManagerView({
       const latest = (data.tag_name || '').replace(/^v/i, '').trim();
       const assets = Array.isArray(data.assets) ? data.assets : [];
       const ua = navigator.userAgent.toLowerCase();
+      const isIPadOS = ua.includes('mac') && navigator.maxTouchPoints > 1;
       let preferred = assets[0]?.browser_download_url;
       if (ua.includes('android')) {
         preferred = assets.find((a) => a.name.endsWith('.apk'))?.browser_download_url || preferred;
-      } else if (ua.includes('iphone') || ua.includes('ipad')) {
+      } else if (ua.includes('iphone') || ua.includes('ipad') || isIPadOS) {
         preferred = assets.find((a) => a.name.endsWith('.ipa'))?.browser_download_url || preferred;
       } else if (ua.includes('mac')) {
         preferred = assets.find((a) => a.name.endsWith('.dmg'))?.browser_download_url || preferred;
