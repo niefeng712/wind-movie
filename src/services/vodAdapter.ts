@@ -228,6 +228,7 @@ export async function fetchRemoteCatalog(
     keyword?: string;
     year?: string;
     area?: string;
+    lang?: string;
   } = {},
   signal?: AbortSignal
 ): Promise<RemoteCatalogPage> {
@@ -263,6 +264,7 @@ export async function fetchRemoteCatalog(
   if (options.keyword) params.wd = options.keyword;
   if (options.year) params.year = options.year;
   if (options.area) params.area = options.area;
+  if (options.lang) params.lang = options.lang;
 
   let payload = await fetchJsonViaSource(
     source,
@@ -272,7 +274,7 @@ export async function fetchRemoteCatalog(
   let rawList = Array.isArray(payload.list) ? payload.list : [];
 
   // Some AppleCMS sites (e.g. certain resource stations) respond with ac=videolist
-  if (rawList.length === 0 && !options.year && !options.area) {
+  if (rawList.length === 0 && !options.year && !options.area && !options.lang) {
     try {
       const altParams = { ...params, ac: 'videolist' };
       const altPayload = await fetchJsonViaSource(
@@ -877,11 +879,16 @@ export async function scanCatalogWithFilters(
 
   const isExactYear = /^\d{4}$/.test(criteria.year);
   const hasRegionParam = criteria.region !== '全部' && criteria.region !== '其他';
+  const hasLangParam = criteria.language !== '全部' && criteria.language !== '其他';
   const regionQueryParam = criteria.region === '中国大陆' ? '大陆' : criteria.region;
 
-  // Step 1: On initial scan (startPage === 1), try server-side year or area filtering when supported
-  if ((isExactYear || hasRegionParam) && startPage === 1) {
-    const paramKey: 'year' | 'area' = isExactYear ? 'year' : 'area';
+  // Step 1: On initial scan (startPage === 1), try server-side year / area / lang filtering when supported
+  if ((isExactYear || hasRegionParam || hasLangParam) && startPage === 1) {
+    const paramKey: 'year' | 'area' | 'lang' = isExactYear
+      ? 'year'
+      : hasRegionParam
+        ? 'area'
+        : 'lang';
     const probePromises: Promise<RemoteCatalogPage>[] = [];
     const probeMetas: {
       plan: (typeof perSourcePlan)[number];
@@ -902,6 +909,7 @@ export async function scanCatalogWithFilters(
               typeId,
               year: isExactYear ? criteria.year : undefined,
               area: !isExactYear && hasRegionParam ? regionQueryParam : undefined,
+              lang: !isExactYear && !hasRegionParam && hasLangParam ? criteria.language : undefined,
             },
             signal
           )
@@ -929,7 +937,9 @@ export async function scanCatalogWithFilters(
         const paramMatchedCount = pageItems.filter((item) =>
           paramKey === 'year'
             ? matchYear(item, criteria.year)
-            : matchRegion(item, criteria.region)
+            : paramKey === 'area'
+              ? matchRegion(item, criteria.region)
+              : matchLanguage(item, criteria.language)
         ).length;
         const matchedItems = pageItems.filter((item) =>
           matchesCatalogFilters(item, criteria, {
@@ -1200,6 +1210,165 @@ export async function searchAllSources(
       error: result.reason instanceof Error ? result.reason.message : '搜索超时或失败',
     };
   });
+}
+
+export interface AlternativeSourceMatch {
+  sourceId: string;
+  sourceName: string;
+  item: MediaItem;
+  latencyMs: number;
+  isCurrent: boolean;
+}
+
+const TITLE_SUFFIX_RE =
+  /[\s·\-_:：]*[(\[（【]?\s*(?:hd|bd|4k|1080p|720p|tc|ts|cam|国语版?|粤语版?|英语版?|中字|中英双字|抢先版|完整版|未删减版?|修复版|导演剪辑版|剧场版|加长版|纯净版|高清)\s*[)\]）】]?$/gi;
+
+export function extractSearchTitle(rawTitle: string): string {
+  let clean = (rawTitle || '').trim();
+  // Repeatedly strip trailing quality/edition tags
+  for (let i = 0; i < 3; i += 1) {
+    const next = clean.replace(TITLE_SUFFIX_RE, '').trim();
+    if (next === clean) break;
+    clean = next;
+  }
+  return clean || rawTitle.trim();
+}
+
+export function normalizeMediaTitle(rawTitle: string): string {
+  return extractSearchTitle(rawTitle)
+    .toLowerCase()
+    .replace(/[\s·\-_:：,，.。!！?？'"《》()（）[\]【】/\\]/g, '');
+}
+
+const alternativeSourceCache = new Map<
+  string,
+  { timestamp: number; matches: AlternativeSourceMatch[] }
+>();
+const ALT_CACHE_TTL_MS = 5 * 60 * 1000;
+
+function pickBestTitleMatch(
+  candidates: MediaItem[],
+  targetItem: MediaItem,
+  targetNorm: string
+): MediaItem | null {
+  const playable = candidates.filter((c) => c.lines.length > 0);
+  const pool = playable.length > 0 ? playable : candidates;
+  if (pool.length === 0) return null;
+
+  const scored = pool
+    .map((candidate) => {
+      const candNorm = normalizeMediaTitle(candidate.title);
+      if (!candNorm) return { candidate, score: -1 };
+      let score = 0;
+      if (candNorm === targetNorm) {
+        score = 100;
+      } else if (
+        (candNorm.startsWith(targetNorm) || targetNorm.startsWith(candNorm)) &&
+        Math.abs(candNorm.length - targetNorm.length) <= 4
+      ) {
+        score = 70;
+      } else if (
+        candNorm.length >= 2 &&
+        targetNorm.length >= 2 &&
+        (candNorm.includes(targetNorm) || targetNorm.includes(candNorm)) &&
+        Math.abs(candNorm.length - targetNorm.length) <= 3
+      ) {
+        score = 55;
+      } else {
+        return { candidate, score: -1 };
+      }
+
+      if (targetItem.year > 0 && candidate.year > 0 && targetItem.year === candidate.year) {
+        score += 15;
+      }
+      if (candidate.lines.some((l) => l.format === 'hls')) {
+        score += 5;
+      }
+      const epCount = candidate.lines[0]?.episodes.length || 0;
+      const targetEpCount = targetItem.lines[0]?.episodes.length || 0;
+      if (targetEpCount > 1 && epCount >= targetEpCount) {
+        score += 8;
+      }
+      return { candidate, score };
+    })
+    .filter((x) => x.score >= 55)
+    .sort((a, b) => b.score - a.score);
+
+  return scored[0]?.candidate || null;
+}
+
+export async function findAlternativeSourcesForMedia(
+  currentItem: MediaItem,
+  sources: VodSource[],
+  options: { signal?: AbortSignal; forceRefresh?: boolean } = {}
+): Promise<AlternativeSourceMatch[]> {
+  const realSources = sources.filter(isRealMacCmsSource);
+  const baseMatches: AlternativeSourceMatch[] = [
+    {
+      sourceId: currentItem.sourceId,
+      sourceName: currentItem.sourceName,
+      item: currentItem,
+      latencyMs: 0,
+      isCurrent: true,
+    },
+  ];
+
+  if (!currentItem.isRemote || realSources.length === 0) {
+    return baseMatches;
+  }
+
+  const targetNorm = normalizeMediaTitle(currentItem.title);
+  const queryKeyword = extractSearchTitle(currentItem.title);
+  const cacheKey = `${targetNorm}::${realSources.map((s) => s.id).sort().join(',')}`;
+
+  if (!options.forceRefresh) {
+    const cached = alternativeSourceCache.get(cacheKey);
+    if (cached && Date.now() - cached.timestamp < ALT_CACHE_TTL_MS) {
+      return cached.matches.map((m) => ({
+        ...m,
+        isCurrent: m.item.id === currentItem.id || m.sourceId === currentItem.sourceId,
+      }));
+    }
+  }
+
+  const otherSources = realSources.filter((s) => s.id !== currentItem.sourceId);
+  if (otherSources.length === 0) {
+    return baseMatches;
+  }
+
+  const settled = await Promise.allSettled(
+    otherSources.map(async (src): Promise<AlternativeSourceMatch | null> => {
+      const start = performance.now();
+      const res = await fetchRemoteCatalog(
+        src,
+        { keyword: queryKeyword, page: 1 },
+        options.signal
+      );
+      const best = pickBestTitleMatch(res.items, currentItem, targetNorm);
+      if (!best) return null;
+      return {
+        sourceId: src.id,
+        sourceName: src.name,
+        item: best,
+        latencyMs: Math.round(performance.now() - start),
+        isCurrent: false,
+      };
+    })
+  );
+
+  const results = [...baseMatches];
+  settled.forEach((entry) => {
+    if (entry.status === 'fulfilled' && entry.value) {
+      results.push(entry.value);
+    }
+  });
+
+  alternativeSourceCache.set(cacheKey, {
+    timestamp: Date.now(),
+    matches: results,
+  });
+
+  return results;
 }
 
 export function validateSourceImportJson(raw: string): VodSource[] {

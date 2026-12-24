@@ -6,7 +6,9 @@ import {
   ArrowUpDown,
   Bookmark,
   BookmarkCheck,
+  Database,
   Keyboard,
+  Loader2,
   Maximize,
   MessageSquare,
   Minimize,
@@ -21,16 +23,23 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { formatTime } from '../services/storage';
+import {
+  findAlternativeSourcesForMedia,
+  isRealMacCmsSource,
+  type AlternativeSourceMatch,
+} from '../services/vodAdapter';
 import type {
   AppSettings,
   DanmakuNote,
   MediaItem,
   SkipConfig,
+  VodSource,
   WatchHistoryItem,
 } from '../types/movie';
 
 interface PlayerViewProps {
   item: MediaItem;
+  sources: VodSource[];
   initialLineId?: string;
   initialEpisodeId?: string;
   initialResumeTime?: number;
@@ -43,12 +52,18 @@ interface PlayerViewProps {
   onUpdateSkipConfig: (mediaId: string, config: SkipConfig) => void;
   onSaveHistory: (entry: WatchHistoryItem) => void;
   onAddDanmaku: (mediaId: string, episodeId: string, timeSec: number, text: string) => void;
+  onSwitchSourceItem: (
+    nextItem: MediaItem,
+    preferredEpisodeIndex: number,
+    resumeTimeSec: number
+  ) => void;
 }
 
 const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3];
 
 export function PlayerView({
   item,
+  sources,
   initialLineId,
   initialEpisodeId,
   initialResumeTime,
@@ -61,6 +76,7 @@ export function PlayerView({
   onUpdateSkipConfig,
   onSaveHistory,
   onAddDanmaku,
+  onSwitchSourceItem,
 }: PlayerViewProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -107,6 +123,16 @@ export function PlayerView({
   // Danmaku
   const [danmakuEnabled, setDanmakuEnabled] = useState(settings.enableDanmaku);
   const [danmakuInput, setDanmakuInput] = useState('');
+
+  // Cross-source switcher state
+  const [altSources, setAltSources] = useState<AlternativeSourceMatch[]>([]);
+  const [loadingAltSources, setLoadingAltSources] = useState(false);
+  const [altRefreshTick, setAltRefreshTick] = useState(0);
+
+  const realMacCmsSourceCount = useMemo(
+    () => sources.filter(isRealMacCmsSource).length,
+    [sources]
+  );
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -206,6 +232,54 @@ export function PlayerView({
     setStreamError(null);
     setUseProxyStream(Boolean(item.isRemote && settings.preferProxyForRemote));
   }, [item.id, initialLineId, initialEpisodeId, item.lines, item.isRemote, settings.preferProxyForRemote]);
+
+  // Discover matching items across ALL enabled MacCMS sources (reuses 5-min cache)
+  useEffect(() => {
+    if (!item.isRemote || realMacCmsSourceCount <= 1) {
+      setAltSources([
+        {
+          sourceId: item.sourceId,
+          sourceName: item.sourceName,
+          item,
+          latencyMs: 0,
+          isCurrent: true,
+        },
+      ]);
+      setLoadingAltSources(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    setLoadingAltSources(true);
+
+    findAlternativeSourcesForMedia(item, sources, {
+      signal: controller.signal,
+      forceRefresh: altRefreshTick > 0,
+    })
+      .then((matches) => {
+        if (!controller.signal.aborted) {
+          setAltSources(matches);
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setAltSources([
+            {
+              sourceId: item.sourceId,
+              sourceName: item.sourceName,
+              item,
+              latencyMs: 0,
+              isCurrent: true,
+            },
+          ]);
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoadingAltSources(false);
+      });
+
+    return () => controller.abort();
+  }, [item.id, item.title, item.sourceId, item.sourceName, item.isRemote, sources, realMacCmsSourceCount, altRefreshTick]);
 
   // Mount HLS.js / native video stream with auto-recovery
   useEffect(() => {
@@ -569,7 +643,7 @@ export function PlayerView({
               {item.title}
             </h1>
             <p className="truncate text-xs text-ink-muted tabular-nums">
-              {activeEpisode?.name || '正片'} · {activeLine?.name}
+              {activeEpisode?.name || '正片'} · {item.sourceName} · {activeLine?.name}
             </p>
           </div>
         </div>
@@ -1031,8 +1105,83 @@ export function PlayerView({
           </div>
         </div>
 
-        {/* Right Sidebar: Lines & Episodes */}
+        {/* Right Sidebar: Multi-Source Switcher, Lines & Episodes */}
         <aside className="flex flex-col rounded-2xl border border-hairline bg-surface p-4">
+          {item.isRemote && realMacCmsSourceCount > 1 && (
+            <div className="mb-4 border-b border-hairline pb-4">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <Database className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+                  <h2 className="text-sm font-semibold text-ink">片源切换</h2>
+                  <span className="font-mono text-[11px] text-ink-subtle tabular-nums">
+                    {loadingAltSources
+                      ? '检索中'
+                      : `${altSources.length}/${realMacCmsSourceCount}`}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={loadingAltSources}
+                  onClick={() => setAltRefreshTick((t) => t + 1)}
+                  title="重新检索各源同名影片"
+                  className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-ink-muted transition-colors hover:text-ink disabled:opacity-40"
+                >
+                  {loadingAltSources ? (
+                    <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                  )}
+                  <span>刷新</span>
+                </button>
+              </div>
+
+              <div className="mt-2.5 flex flex-col gap-1.5">
+                {altSources.map((srcMatch) => {
+                  const isCurrent =
+                    srcMatch.sourceId === item.sourceId || srcMatch.item.id === item.id;
+                  const epCount = srcMatch.item.lines[0]?.episodes.length || 0;
+                  return (
+                    <button
+                      key={srcMatch.sourceId}
+                      type="button"
+                      disabled={isCurrent}
+                      onClick={() => {
+                        if (isCurrent) return;
+                        const t = videoRef.current?.currentTime ?? currentTime;
+                        persistProgress(t, videoRef.current?.duration ?? duration);
+                        onSwitchSourceItem(srcMatch.item, Math.max(0, currentEpIndex), t);
+                        showToast(
+                          `已切换至「${srcMatch.sourceName}」${
+                            t > 5 ? `（续播 ${formatTime(t)}）` : ''
+                          }`
+                        );
+                      }}
+                      className={`flex items-center justify-between rounded-lg border px-3 py-2 text-left text-xs transition-colors ${
+                        isCurrent
+                          ? 'border-accent bg-accent/10 font-semibold text-accent cursor-default'
+                          : 'cursor-pointer border-hairline bg-canvas text-ink hover:border-accent/60 hover:bg-surface-hover'
+                      }`}
+                    >
+                      <span className="truncate">{srcMatch.sourceName}</span>
+                      <span className="ml-2 shrink-0 font-mono text-[11px] tabular-nums opacity-75">
+                        {isCurrent
+                          ? '当前'
+                          : epCount > 1
+                            ? `${epCount}集${srcMatch.latencyMs > 0 ? ` · ${srcMatch.latencyMs}ms` : ''}`
+                            : `${srcMatch.item.lines.length}线${srcMatch.latencyMs > 0 ? ` · ${srcMatch.latencyMs}ms` : ''}`}
+                      </span>
+                    </button>
+                  );
+                })}
+                {!loadingAltSources && altSources.length === 1 && (
+                  <p className="pt-0.5 text-[11px] text-ink-subtle">
+                    暂未在其他已启用源中找到同名影片
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
+
           <div className="flex items-center justify-between border-b border-hairline pb-3">
             <h2 className="text-sm font-semibold text-ink">播放线路与选集</h2>
             <button

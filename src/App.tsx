@@ -223,6 +223,31 @@ export default function App() {
     [historyMap, view]
   );
 
+  const handleSwitchSourceItem = useCallback(
+    (nextItem: MediaItem, preferredEpisodeIndex: number, resumeTimeSec: number) => {
+      // Prefer an HLS line that covers the current episode index, falling back to first playable line
+      const preferredLine =
+        nextItem.lines.find(
+          (l) => l.format === 'hls' && l.episodes.length > preferredEpisodeIndex
+        ) ||
+        nextItem.lines.find((l) => l.format === 'hls') ||
+        nextItem.lines[0];
+
+      const epIdx = preferredLine
+        ? Math.min(Math.max(0, preferredEpisodeIndex), preferredLine.episodes.length - 1)
+        : 0;
+      const targetEpisode = preferredLine?.episodes[epIdx];
+
+      setPlayback({
+        item: nextItem,
+        lineId: preferredLine?.id,
+        episodeId: targetEpisode?.id,
+        resumeTime: resumeTimeSec > 5 ? resumeTimeSec : 0,
+      });
+    },
+    []
+  );
+
   const handleSaveHistory = useCallback((entry: WatchHistoryItem) => {
     setHistory((prev) => {
       const filtered = prev.filter((item) => item.mediaId !== entry.mediaId);
@@ -647,6 +672,7 @@ export default function App() {
         {view === 'player' && playback && (
           <PlayerView
             item={playback.item}
+            sources={sources}
             initialLineId={playback.lineId}
             initialEpisodeId={playback.episodeId}
             initialResumeTime={playback.resumeTime}
@@ -664,6 +690,7 @@ export default function App() {
             onUpdateSkipConfig={handleUpdateSkipConfig}
             onSaveHistory={handleSaveHistory}
             onAddDanmaku={handleAddDanmaku}
+            onSwitchSourceItem={handleSwitchSourceItem}
           />
         )}
       </main>
