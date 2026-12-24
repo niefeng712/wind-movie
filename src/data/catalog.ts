@@ -86,10 +86,8 @@ export const DEFAULT_GENRES: string[] = [
 
 export const DECADE_OPTIONS: string[] = ['90年代', '80年代', '70年代', '60年代'];
 
-export function getDynamicYearOptions(): string[] {
-  const now = new Date();
-  // Starting in December, include the upcoming year automatically
-  const maxYear = now.getMonth() === 11 ? now.getFullYear() + 1 : now.getFullYear();
+export function getDynamicYearOptions(baseYear?: number): string[] {
+  const maxYear = baseYear ?? new Date().getFullYear();
   const years: string[] = ['全部'];
   for (let y = maxYear; y >= 2000; y -= 1) {
     years.push(String(y));

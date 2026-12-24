@@ -20,6 +20,7 @@ import {
   fetchRemoteCatalog,
   isRealMacCmsSource,
   matchesCatalogFilters,
+  normalizeMediaTitle,
   scanCatalogWithFilters,
   type SourceTotalBreakdown,
 } from '../services/vodAdapter';
@@ -56,6 +57,14 @@ const LANG_OPTIONS = ['全部', '国语', '粤语', '英语', '日语', '韩语'
 const PREFETCH_AHEAD_STANDARD = 5;
 const PREFETCH_AHEAD_DEEP = 4;
 const PREFETCH_DELAY_MS = 320;
+const MAX_AGG_FILL_ROUNDS = 4;
+
+function getMediaDedupeKey(item: MediaItem): string {
+  const normTitle = normalizeMediaTitle(item.title);
+  return normTitle
+    ? `${normTitle}::${item.year > 0 ? item.year : (item.region || '').trim()}`
+    : item.id;
+}
 
 interface CachedPageEntry {
   items: MediaItem[];
@@ -169,7 +178,29 @@ export function CatalogView({
     ];
   }, [sources, macCmsSources]);
 
-  const yearOptions = useMemo(() => getDynamicYearOptions(), []);
+  const [currentYear, setCurrentYear] = useState(() => new Date().getFullYear());
+  useEffect(() => {
+    const syncYear = () => {
+      const y = new Date().getFullYear();
+      setCurrentYear((prev) => (prev === y ? prev : y));
+    };
+    const now = new Date();
+    const nextJan1 = new Date(now.getFullYear() + 1, 0, 1, 0, 0, 1).getTime();
+    const msUntilRollover = nextJan1 - now.getTime();
+    const timer =
+      msUntilRollover > 0 && msUntilRollover <= 2_147_483_647
+        ? setTimeout(syncYear, msUntilRollover)
+        : undefined;
+    window.addEventListener('focus', syncYear);
+    document.addEventListener('visibilitychange', syncYear);
+    return () => {
+      if (timer) clearTimeout(timer);
+      window.removeEventListener('focus', syncYear);
+      document.removeEventListener('visibilitychange', syncYear);
+    };
+  }, []);
+
+  const yearOptions = useMemo(() => getDynamicYearOptions(currentYear), [currentYear]);
   const genreOptions = useMemo(() => ['全部', ...genres], [genres]);
 
   const [selectedSourceId, setSelectedSourceId] = useState<string>(BUILTIN_SOURCE_ID);
@@ -207,6 +238,15 @@ export function CatalogView({
   const deepSeenIdsRef = useRef<Set<string>>(new Set());
   const deepNextScanPageRef = useRef(1);
   const deepExhaustedRef = useRef(false);
+
+  // Overflow buffer for aggregated pages so cross-source deduping never leaves short pages (e.g. 66/79 instead of 80)
+  const aggBufferRef = useRef<MediaItem[]>([]);
+  const aggSeenKeysRef = useRef<Set<string>>(new Set());
+  const aggNextBatchPageRef = useRef(1);
+  const aggExhaustedRef = useRef(false);
+  const aggHighestEmittedPageRef = useRef(0);
+  const aggLastMatchedChannelRef = useRef(false);
+  const aggLastMatchedGenreRef = useRef(false);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -278,6 +318,14 @@ export function CatalogView({
     ]
   );
 
+  const useBufferedAggregate =
+    isHomeAggregate || (!remoteTypeId && genre !== '全部');
+  const aggTargetPageSize = isHomeAggregate
+    ? macCmsSources.length >= 2
+      ? 80
+      : 40
+    : 40;
+
   const fetchStandardPage = async (targetPage: number, signal: AbortSignal) => {
     if (isHomeAggregate) {
       return fetchAggregatedMacCmsCatalog(macCmsSources, targetPage, signal, {
@@ -314,6 +362,107 @@ export function CatalogView({
     };
   };
 
+  /**
+   * Pulls enough upstream aggregate batches to emit an exact full page (e.g. 80 unique items)
+   * after cross-source deduplication, storing overflow items for the next page.
+   */
+  const fetchBufferedAggregatePage = async (targetPage: number, signal: AbortSignal) => {
+    const isSequentialNext = targetPage === aggHighestEmittedPageRef.current + 1;
+
+    // Non-sequential jump (e.g. user jumps directly to page 50): start a fresh buffer at that page
+    if (!isSequentialNext) {
+      aggBufferRef.current = [];
+      aggSeenKeysRef.current.clear();
+      aggNextBatchPageRef.current = targetPage;
+      aggExhaustedRef.current = false;
+    }
+
+    const workingBuffer = [...aggBufferRef.current];
+    const workingSeen = new Set(aggSeenKeysRef.current);
+    let nextBatchPage = aggNextBatchPageRef.current;
+    let exhausted = aggExhaustedRef.current;
+
+    let latestCategories: { id: string; name: string }[] = [];
+    let latestTotal = 0;
+    let latestSourceTotals: SourceTotalBreakdown[] = [];
+    let latestPageCount = 1;
+    let matchedChannel = aggLastMatchedChannelRef.current;
+    let matchedGenre = aggLastMatchedGenreRef.current;
+    let fetchedAny = false;
+
+    let rounds = 0;
+    while (
+      workingBuffer.length < aggTargetPageSize &&
+      !exhausted &&
+      rounds < MAX_AGG_FILL_ROUNDS
+    ) {
+      if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+      const res = await fetchStandardPage(nextBatchPage, signal);
+      if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+
+      fetchedAny = true;
+      rounds += 1;
+      nextBatchPage += 1;
+
+      if (res.categories.length > 0) latestCategories = res.categories;
+      if (res.total > 0) latestTotal = Math.max(latestTotal, res.total);
+      if (res.sourceTotals.length > 0) latestSourceTotals = res.sourceTotals;
+      if (res.pageCount > 0) latestPageCount = Math.max(latestPageCount, res.pageCount);
+      matchedChannel = res.matchedChannelByTypeId;
+      matchedGenre = res.matchedGenreByTypeId;
+
+      const filteredBatch =
+        isHomeAggregate && (channel !== '全部' || genre !== '全部')
+          ? res.items.filter((item) =>
+              matchesCatalogFilters(
+                item,
+                { channel, genre, region: '全部', year: '全部', language: '全部' },
+                {
+                  channel: res.matchedChannelByTypeId,
+                  genre: res.matchedGenreByTypeId,
+                }
+              )
+            )
+          : res.items;
+
+      filteredBatch.forEach((item) => {
+        const key = getMediaDedupeKey(item);
+        if (!workingSeen.has(key)) {
+          workingSeen.add(key);
+          workingBuffer.push(item);
+        }
+      });
+
+      if (res.items.length === 0 || nextBatchPage > res.pageCount) {
+        exhausted = true;
+      }
+    }
+
+    const pageItems = workingBuffer.slice(0, aggTargetPageSize);
+    const overflow = workingBuffer.slice(aggTargetPageSize);
+
+    // Commit buffer only after completing without abort
+    aggBufferRef.current = overflow;
+    aggSeenKeysRef.current = workingSeen;
+    aggNextBatchPageRef.current = nextBatchPage;
+    aggExhaustedRef.current = exhausted;
+    aggHighestEmittedPageRef.current = targetPage;
+    aggLastMatchedChannelRef.current = matchedChannel;
+    aggLastMatchedGenreRef.current = matchedGenre;
+
+    return {
+      items: pageItems,
+      categories: latestCategories,
+      page: targetPage,
+      pageCount: latestPageCount,
+      total: latestTotal,
+      sourceTotals: latestSourceTotals,
+      matchedChannelByTypeId: matchedChannel,
+      matchedGenreByTypeId: matchedGenre,
+      fetchedAny,
+    };
+  };
+
   // Foreground fetch effect for active page (instant from cache if preloaded)
   useEffect(() => {
     foregroundAbortRef.current?.abort();
@@ -326,6 +475,13 @@ export function CatalogView({
       deepSeenIdsRef.current.clear();
       deepNextScanPageRef.current = 1;
       deepExhaustedRef.current = false;
+      aggBufferRef.current = [];
+      aggSeenKeysRef.current.clear();
+      aggNextBatchPageRef.current = 1;
+      aggExhaustedRef.current = false;
+      aggHighestEmittedPageRef.current = 0;
+      aggLastMatchedChannelRef.current = false;
+      aggLastMatchedGenreRef.current = false;
       setCachedPages([]);
       setScannedPages(0);
       setScanExhausted(false);
@@ -431,10 +587,21 @@ export function CatalogView({
     setScanExhausted(false);
     setServerFiltered(false);
 
-    fetchStandardPage(page, controller.signal)
+    const standardTask = useBufferedAggregate
+      ? fetchBufferedAggregatePage(page, controller.signal)
+      : fetchStandardPage(page, controller.signal).then((res) => ({
+          ...res,
+          fetchedAny: true,
+        }));
+
+    standardTask
       .then((res) => {
         if (controller.signal.aborted) return;
-        const finalItems = isHomeAggregate ? dedupeMediaItems(res.items) : res.items;
+        const finalItems = useBufferedAggregate
+          ? res.items
+          : isHomeAggregate
+          ? dedupeMediaItems(res.items)
+          : res.items;
         const entry: CachedPageEntry = {
           items: finalItems,
           matchedChannelByTypeId: res.matchedChannelByTypeId,
@@ -447,9 +614,13 @@ export function CatalogView({
         if (res.categories.length > 0) setRemoteCategories(res.categories);
         setMatchedChannelByTypeId(res.matchedChannelByTypeId);
         setMatchedGenreByTypeId(res.matchedGenreByTypeId);
-        setRemoteTotal(res.total || finalItems.length);
-        setSourceTotals(res.sourceTotals);
-        setPageCount(res.pageCount);
+        if (res.total > 0) {
+          setRemoteTotal((prev) => (page === 1 ? res.total : Math.max(prev, res.total)));
+        } else if (page === 1) {
+          setRemoteTotal(finalItems.length);
+        }
+        if (res.sourceTotals.length > 0) setSourceTotals(res.sourceTotals);
+        if (res.pageCount > 1 || page === 1) setPageCount(res.pageCount);
       })
       .catch((err) => {
         if (controller.signal.aborted) return;
@@ -548,10 +719,20 @@ export function CatalogView({
           if (!ok || controller.signal.aborted) break;
 
           try {
-            const res = await fetchStandardPage(target, controller.signal);
+            const res = useBufferedAggregate
+              ? await fetchBufferedAggregatePage(target, controller.signal)
+              : await fetchStandardPage(target, controller.signal);
             if (controller.signal.aborted) break;
 
-            const finalItems = isHomeAggregate ? dedupeMediaItems(res.items) : res.items;
+            const finalItems = useBufferedAggregate
+              ? res.items
+              : isHomeAggregate
+              ? dedupeMediaItems(res.items)
+              : res.items;
+            if (finalItems.length === 0 && useBufferedAggregate && aggExhaustedRef.current) {
+              break;
+            }
+
             pageCacheRef.current.set(target, {
               items: finalItems,
               matchedChannelByTypeId: res.matchedChannelByTypeId,
