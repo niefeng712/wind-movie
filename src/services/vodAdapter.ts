@@ -261,6 +261,8 @@ export async function fetchRemoteCatalog(
   };
   if (options.typeId) params.t = options.typeId;
   if (options.keyword) params.wd = options.keyword;
+  if (options.year) params.year = options.year;
+  if (options.area) params.area = options.area;
 
   let payload = await fetchJsonViaSource(
     source,
@@ -270,7 +272,7 @@ export async function fetchRemoteCatalog(
   let rawList = Array.isArray(payload.list) ? payload.list : [];
 
   // Some AppleCMS sites (e.g. certain resource stations) respond with ac=videolist
-  if (rawList.length === 0) {
+  if (rawList.length === 0 && !options.year && !options.area) {
     try {
       const altParams = { ...params, ac: 'videolist' };
       const altPayload = await fetchJsonViaSource(
@@ -287,14 +289,27 @@ export async function fetchRemoteCatalog(
     }
   }
 
+  const categories = Array.isArray(payload.class)
+    ? payload.class
+        .map((c) => ({ id: String(c.type_id), name: String(c.type_name || '').trim() }))
+        .filter((c) => c.id && c.name)
+    : [];
+
+  if (categories.length > 0) {
+    sourceCategoryCache.set(source.id, categories);
+  }
+
+  const total = Number(payload.total) || rawList.length;
+  if (!options.typeId && !options.keyword && !options.year && !options.area && total > 0) {
+    sourceUnfilteredTotalCache.set(source.id, Math.max(sourceUnfilteredTotalCache.get(source.id) || 0, total));
+  }
+
   return {
     items: rawList.map((item) => mapMacCmsItem(item, source)),
-    categories: Array.isArray(payload.class)
-      ? payload.class.map((c) => ({ id: String(c.type_id), name: c.type_name }))
-      : [],
+    categories,
     page: Number(payload.page) || 1,
     pageCount: Number(payload.pagecount) || 1,
-    total: Number(payload.total) || rawList.length,
+    total,
   };
 }
 
@@ -309,6 +324,12 @@ export function isRealMacCmsSource(source: VodSource): boolean {
 }
 
 const sourceCategoryCache = new Map<string, { id: string; name: string }[]>();
+const sourceUnfilteredTotalCache = new Map<string, number>();
+const sourceFilterSupportCache = new Map<string, 'supported' | 'unsupported'>();
+
+function getFilterSupportKey(sourceId: string, param: 'year' | 'area' | 'lang'): string {
+  return `${sourceId}::${param}`;
+}
 
 export async function fetchSourceCategories(
   source: VodSource,
@@ -324,19 +345,33 @@ export async function fetchSourceCategories(
       signal
     );
     const cats = Array.isArray(payload.class)
-      ? payload.class.map((c) => ({ id: String(c.type_id), name: String(c.type_name || '').trim() })).filter((c) => c.id && c.name)
+      ? payload.class
+          .map((c) => ({ id: String(c.type_id), name: String(c.type_name || '').trim() }))
+          .filter((c) => c.id && c.name)
       : [];
     if (cats.length > 0) {
       sourceCategoryCache.set(source.id, cats);
+      return cats;
     }
-    return cats;
   } catch {
-    return [];
+    if (signal?.aborted) return [];
   }
+
+  // Fallback: some stations only return class list on ac=detail&pg=1
+  try {
+    const detail = await fetchRemoteCatalog(source, { page: 1 }, signal);
+    if (detail.categories.length > 0) {
+      sourceCategoryCache.set(source.id, detail.categories);
+      return detail.categories;
+    }
+  } catch {
+    // ignore fallback failure
+  }
+  return [];
 }
 
 const CHANNEL_KEYWORDS: Record<string, RegExp> = {
-  电影: /电影|动作片|喜剧片|爱情片|科幻片|恐怖片|剧情片|战争片|灾难片|奇幻片|悬疑片|惊悚片|犯罪片|动画片|记录片|邵氏/,
+  电影: /电影|动作片|喜剧片|爱情片|科幻片|恐怖片|剧情片|战争片|灾难片|奇幻片|悬疑片|惊悚片|犯罪片|动画片|记录片|纪录片|邵氏|歌舞片|传记片|冒险片|古装片|武侠片|伦理片/,
   剧集: /连续剧|电视剧|国产剧|香港剧|港剧|台湾剧|台剧|韩国剧|韩剧|欧美剧|美剧|日本剧|日剧|泰国剧|泰剧|海外剧|剧集/,
   动漫: /动漫|动画片|番剧|国漫|日漫|欧美动漫|港台动漫|国产动漫|日韩动漫/,
   综艺: /综艺|真人秀|脱口秀|大陆综艺|港台综艺|日韩综艺|欧美综艺/,
@@ -345,54 +380,289 @@ const CHANNEL_KEYWORDS: Record<string, RegExp> = {
 };
 
 const GENRE_ALIASES: Record<string, RegExp> = {
+  动作: /动作|武侠|功夫|枪战|警匪/,
+  喜剧: /喜剧|搞笑|幽默/,
+  爱情: /爱情|言情|浪漫|甜宠/,
+  科幻: /科幻|赛博|末世|星际/,
+  奇幻: /奇幻|魔幻|玄幻|仙侠/,
+  悬疑: /悬疑|推理|烧脑|侦探/,
+  惊悚: /惊悚|悬疑|恐怖/,
+  恐怖: /恐怖|鬼片|惊悚|灵异/,
+  剧情: /剧情/,
   动画: /动画|动漫|番剧|卡通/,
   动漫: /动漫|动画|番剧/,
-  纪录: /纪录|记录|纪实/,
+  战争: /战争|抗战|谍战|军事/,
+  冒险: /冒险|探险/,
+  家庭: /家庭|亲情|婚姻|伦理/,
   古装: /古装|历史|武侠|仙侠|宫廷/,
+  犯罪: /犯罪|黑帮|警匪|刑侦/,
+  纪录: /纪录|记录|纪实/,
 };
 
-export function findMatchingTypeIds(
+export interface CatalogFilterCriteria {
+  channel: string;
+  genre: string;
+  region: string;
+  year: string;
+  language: string;
+}
+
+export function matchChannel(item: MediaItem, channel: string): boolean {
+  if (!channel || channel === '全部') return true;
+  const cat = (item.category || '').toLowerCase();
+  const text = `${cat} ${item.tags.join(' ')}`.toLowerCase();
+  if (channel === '电影') {
+    if (/连续剧|电视剧|国产剧|香港剧|港剧|台湾剧|台剧|韩国剧|韩剧|欧美剧|美剧|日本剧|日剧|泰国剧|泰剧|海外剧|综艺|短剧|动漫|番剧/.test(cat)) {
+      return false;
+    }
+    return /电影|动作片|喜剧片|爱情片|科幻片|恐怖片|剧情片|战争片|灾难片|奇幻片|悬疑片|惊悚片|犯罪片|动画片|记录片|纪录片|邵氏|歌舞片|传记片|冒险片|古装片|武侠片|伦理片|微电影|片/.test(
+      text
+    );
+  }
+  if (channel === '剧集') {
+    if (/短剧|微剧/.test(cat) && !/连续剧|电视剧|剧集/.test(cat)) return false;
+    return /连续剧|电视剧|剧集|国产剧|香港剧|港剧|台湾剧|台剧|韩国剧|韩剧|欧美剧|美剧|日本剧|日剧|泰国剧|泰剧|海外剧/.test(
+      text
+    );
+  }
+  if (channel === '动漫') return /动漫|动画|番剧|国漫|日漫|卡通/.test(text);
+  if (channel === '综艺') return /综艺|真人秀|脱口秀/.test(text);
+  if (channel === '纪录片') return /纪录|记录|自然|人文|纪实/.test(text);
+  if (channel === '短剧') return /短剧|微剧|爽文|重生|穿越|脑洞|现代言情|古装仙侠|都市日常/.test(text);
+  return text.includes(channel.toLowerCase());
+}
+
+export function matchGenre(item: MediaItem, genre: string): boolean {
+  if (!genre || genre === '全部') return true;
+  const g = genre.trim();
+  const hay = `${item.category} ${item.tags.join(' ')} ${item.title}`.toLowerCase();
+  if (hay.includes(g.toLowerCase())) return true;
+  const alias = GENRE_ALIASES[g];
+  if (alias && alias.test(hay)) return true;
+  return false;
+}
+
+export function matchRegion(item: MediaItem, region: string): boolean {
+  if (!region || region === '全部') return true;
+  const r = (item.region || '').trim();
+  if (!r || r === '未知地区') return false;
+  if (region === '其他') {
+    const known = /中国|大陆|内地|国产|香港|台湾|港台|美国|欧美|日本|韩国|日韩|英国|法国|荷兰|china|usa|uk|japan|korea|france|netherlands/i;
+    return !known.test(r);
+  }
+  if (region === '中国大陆') {
+    return /大陆|内地|国产|china/i.test(r) || (/中国/.test(r) && !/^(中国)?(香港|台湾)$/i.test(r));
+  }
+  if (region === '中国香港') return /香港|港台|hk|hong\s*kong/i.test(r);
+  if (region === '中国台湾') return /台湾|港台|tw|taiwan/i.test(r);
+  if (region === '美国') return /美国|欧美|usa|\bus\b/i.test(r);
+  if (region === '英国') return /英国|欧美|\buk\b|britain|england/i.test(r);
+  if (region === '法国') return /法国|欧美|france/i.test(r);
+  if (region === '荷兰') return /荷兰|欧美|netherlands/i.test(r);
+  if (region === '日本') return /日本|日韩|japan/i.test(r);
+  if (region === '韩国') return /韩国|日韩|korea/i.test(r);
+  return r.toLowerCase().includes(region.toLowerCase());
+}
+
+export function matchYear(item: MediaItem, year: string): boolean {
+  if (!year || year === '全部') return true;
+  if (!item.year || item.year <= 0) return false;
+  if (year === '90年代') return item.year >= 1990 && item.year <= 1999;
+  if (year === '80年代') return item.year >= 1980 && item.year <= 1989;
+  if (year === '70年代') return item.year >= 1970 && item.year <= 1979;
+  if (year === '60年代') return item.year >= 1960 && item.year <= 1969;
+  return String(item.year) === year;
+}
+
+export function matchLanguage(item: MediaItem, lang: string): boolean {
+  if (!lang || lang === '全部') return true;
+  const l = (item.language || '').trim();
+  if (!l || l === '未知语言') return false;
+  if (lang === '其他') {
+    const known = /国语|普通话|汉语|中文|华语|mandarin|粤语|广东话|白话|cantonese|英语|英文|english|日语|日文|japanese|韩语|韩文|korean|无对白|无声|静音|默片/i;
+    return !known.test(l);
+  }
+  if (lang === '国语') return /国语|普通话|汉语|中文|华语|mandarin/i.test(l);
+  if (lang === '粤语') return /粤语|广东话|白话|cantonese/i.test(l);
+  if (lang === '英语') return /英语|英文|english/i.test(l);
+  if (lang === '日语') return /日语|日文|japanese/i.test(l);
+  if (lang === '韩语') return /韩语|韩文|korean/i.test(l);
+  if (lang === '无对白') return /无对白|无声|静音|默片/i.test(l);
+  return l.toLowerCase().includes(lang.toLowerCase());
+}
+
+export function matchesCatalogFilters(
+  item: MediaItem,
+  criteria: Partial<CatalogFilterCriteria>,
+  skip?: { channel?: boolean; genre?: boolean }
+): boolean {
+  if (!skip?.channel && criteria.channel && !matchChannel(item, criteria.channel)) return false;
+  if (!skip?.genre && criteria.genre && !matchGenre(item, criteria.genre)) return false;
+  if (criteria.region && !matchRegion(item, criteria.region)) return false;
+  if (criteria.year && !matchYear(item, criteria.year)) return false;
+  if (criteria.language && !matchLanguage(item, criteria.language)) return false;
+  return true;
+}
+
+export function findMatchingTypeIdsDetailed(
   categories: { id: string; name: string }[],
   channel = '全部',
   genre = '全部'
-): string[] {
-  if (!categories.length) return [];
+): { typeIds: string[]; matchedChannel: boolean; matchedGenre: boolean } {
+  if (!categories.length) {
+    return { typeIds: [], matchedChannel: false, matchedGenre: false };
+  }
 
   const genreRe =
     genre !== '全部'
       ? GENRE_ALIASES[genre] || new RegExp(genre.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i')
       : null;
 
-  const channelRe = channel !== '全部' ? CHANNEL_KEYWORDS[channel] || new RegExp(channel, 'i') : null;
+  const channelRe =
+    channel !== '全部'
+      ? CHANNEL_KEYWORDS[channel] || new RegExp(channel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i')
+      : null;
 
   // 1. Combined match (channel + genre)
   if (genreRe && channelRe) {
     const both = categories.filter((c) => channelRe.test(c.name) && genreRe.test(c.name));
-    if (both.length > 0) return both.slice(0, 6).map((c) => c.id);
+    if (both.length > 0) {
+      return {
+        typeIds: both.slice(0, 8).map((c) => c.id),
+        matchedChannel: true,
+        matchedGenre: true,
+      };
+    }
   }
 
-  // 2. Genre match across categories (e.g. 动作 -> 动作片)
-  if (genreRe) {
-    const byGenre = categories.filter((c) => genreRe.test(c.name));
-    if (byGenre.length > 0) return byGenre.slice(0, 6).map((c) => c.id);
-  }
-
-  // 3. Channel match: prefer real leaf sub-categories (e.g. 动作片/喜剧片/国产剧/欧美剧)
-  // because many AppleCMS resource stations leave parent containers (e.g. 电影片/连续剧) sparse or empty
+  // 2. Channel match first if both specified (keeps movie vs drama separation intact!)
   if (channelRe) {
     const byChannel = categories.filter((c) => channelRe.test(c.name));
     if (byChannel.length > 0) {
       const leafCats = byChannel.filter(
         (c) => !/^(电影|电影片|连续剧|电视剧|剧集|动漫|综艺)$/.test(c.name)
       );
-      if (leafCats.length > 0) {
-        return leafCats.slice(0, 6).map((c) => c.id);
+      const chosen = leafCats.length > 0 ? leafCats : byChannel;
+      const genreMatches = genreRe ? chosen.filter((c) => genreRe.test(c.name)) : [];
+      if (genreRe && genreMatches.length > 0) {
+        return {
+          typeIds: genreMatches.slice(0, 8).map((c) => c.id),
+          matchedChannel: true,
+          matchedGenre: true,
+        };
       }
-      return byChannel.slice(0, 6).map((c) => c.id);
+      return {
+        typeIds: chosen.slice(0, 8).map((c) => c.id),
+        matchedChannel: true,
+        matchedGenre: false,
+      };
     }
   }
 
-  return [];
+  // 3. Genre match across categories (e.g. 动作 -> 动作片)
+  if (genreRe) {
+    const byGenre = categories.filter((c) => genreRe.test(c.name));
+    if (byGenre.length > 0) {
+      return {
+        typeIds: byGenre.slice(0, 8).map((c) => c.id),
+        matchedChannel: !channelRe,
+        matchedGenre: true,
+      };
+    }
+  }
+
+  return { typeIds: [], matchedChannel: false, matchedGenre: false };
+}
+
+export function findMatchingTypeIds(
+  categories: { id: string; name: string }[],
+  channel = '全部',
+  genre = '全部'
+): string[] {
+  return findMatchingTypeIdsDetailed(categories, channel, genre).typeIds;
+}
+
+export interface SourceTotalBreakdown {
+  id: string;
+  name: string;
+  total: number;
+}
+
+export interface AggregatedCatalogResult {
+  items: MediaItem[];
+  categories: { id: string; name: string }[];
+  page: number;
+  pageCount: number;
+  total: number;
+  sourceTotals: SourceTotalBreakdown[];
+  matchedByTypeId: boolean;
+  matchedChannelByTypeId: boolean;
+  matchedGenreByTypeId: boolean;
+}
+
+export interface ScanCatalogResult extends AggregatedCatalogResult {
+  nextPage: number;
+  scannedPages: number;
+  exhausted: boolean;
+  serverFiltered: boolean;
+}
+
+interface TaggedRequestMeta {
+  sourceId: string;
+  sourceName: string;
+  typeId?: string;
+}
+
+function summarizePerSourceTotals(
+  settled: PromiseSettledResult<RemoteCatalogPage>[],
+  metas: TaggedRequestMeta[]
+): {
+  totalSum: number;
+  sourceTotals: SourceTotalBreakdown[];
+  maxPageCount: number;
+} {
+  // Group totals per sourceId, distinguishing multi-typeId sums vs multi-page max
+  const grouped = new Map<
+    string,
+    { name: string; byTypeId: Map<string, number>; feedMax: number }
+  >();
+  let maxPageCount = 1;
+
+  settled.forEach((res, idx) => {
+    if (res.status !== 'fulfilled') return;
+    const meta = metas[idx];
+    maxPageCount = Math.max(maxPageCount, res.value.pageCount);
+    const current = grouped.get(meta.sourceId) || {
+      name: meta.sourceName,
+      byTypeId: new Map<string, number>(),
+      feedMax: 0,
+    };
+    if (meta.typeId) {
+      const prev = current.byTypeId.get(meta.typeId) || 0;
+      current.byTypeId.set(meta.typeId, Math.max(prev, res.value.total));
+    } else {
+      current.feedMax = Math.max(current.feedMax, res.value.total);
+    }
+    grouped.set(meta.sourceId, current);
+  });
+
+  const sourceTotals: SourceTotalBreakdown[] = [];
+  let totalSum = 0;
+
+  grouped.forEach((entry, id) => {
+    let sourceTotal = entry.feedMax;
+    if (entry.byTypeId.size > 0) {
+      let typeSum = 0;
+      entry.byTypeId.forEach((v) => {
+        typeSum += v;
+      });
+      sourceTotal = Math.max(sourceTotal, typeSum);
+    }
+    sourceTotals.push({ id, name: entry.name, total: sourceTotal });
+    totalSum += sourceTotal;
+  });
+
+  return { totalSum, sourceTotals, maxPageCount };
 }
 
 export async function fetchAggregatedMacCmsCatalog(
@@ -400,14 +670,7 @@ export async function fetchAggregatedMacCmsCatalog(
   page = 1,
   signal?: AbortSignal,
   filterOptions?: { channel?: string; genre?: string }
-): Promise<{
-  items: MediaItem[];
-  categories: { id: string; name: string }[];
-  page: number;
-  pageCount: number;
-  total: number;
-  matchedByTypeId: boolean;
-}> {
+): Promise<AggregatedCatalogResult> {
   if (macCmsSources.length === 0) {
     return {
       items: [],
@@ -415,7 +678,10 @@ export async function fetchAggregatedMacCmsCatalog(
       page: 1,
       pageCount: 1,
       total: 0,
+      sourceTotals: [],
       matchedByTypeId: false,
+      matchedChannelByTypeId: false,
+      matchedGenreByTypeId: false,
     };
   }
 
@@ -424,30 +690,48 @@ export async function fetchAggregatedMacCmsCatalog(
   const needsCategoryLookup = channel !== '全部' || genre !== '全部';
 
   const requests: Promise<RemoteCatalogPage>[] = [];
+  const metas: TaggedRequestMeta[] = [];
   let matchedByTypeId = false;
+  let allMatchedChannel = channel !== '全部';
+  let allMatchedGenre = genre !== '全部';
 
   if (needsCategoryLookup) {
     const catLists = await Promise.all(
       macCmsSources.map((src) => fetchSourceCategories(src, signal))
     );
     macCmsSources.forEach((src, idx) => {
-      const matchedIds = findMatchingTypeIds(catLists[idx], channel, genre);
-      if (matchedIds.length > 0) {
+      const detail = findMatchingTypeIdsDetailed(catLists[idx], channel, genre);
+      if (detail.typeIds.length > 0) {
         matchedByTypeId = true;
-        matchedIds.forEach((typeId) => {
+        if (channel !== '全部' && !detail.matchedChannel) allMatchedChannel = false;
+        if (genre !== '全部' && !detail.matchedGenre) allMatchedGenre = false;
+        detail.typeIds.forEach((typeId) => {
           requests.push(fetchRemoteCatalog(src, { page, typeId }, signal));
+          metas.push({ sourceId: src.id, sourceName: src.name, typeId });
         });
       } else {
+        allMatchedChannel = false;
+        allMatchedGenre = false;
         // Fallback: pull 2 pages in parallel so client-side filter has a bigger pool
-        requests.push(fetchRemoteCatalog(src, { page: (page - 1) * 2 + 1 }, signal));
-        requests.push(fetchRemoteCatalog(src, { page: (page - 1) * 2 + 2 }, signal));
+        const p1 = (page - 1) * 2 + 1;
+        const p2 = p1 + 1;
+        requests.push(fetchRemoteCatalog(src, { page: p1 }, signal));
+        metas.push({ sourceId: src.id, sourceName: src.name });
+        requests.push(fetchRemoteCatalog(src, { page: p2 }, signal));
+        metas.push({ sourceId: src.id, sourceName: src.name });
       }
     });
   } else {
-    // Home feed: pull 2 pages per source in parallel (~40 items per source)
+    allMatchedChannel = false;
+    allMatchedGenre = false;
+    // Home feed: pull 2 consecutive pages per source in parallel (~40 items per source)
     macCmsSources.forEach((src) => {
-      requests.push(fetchRemoteCatalog(src, { page: (page - 1) * 2 + 1 }, signal));
-      requests.push(fetchRemoteCatalog(src, { page: (page - 1) * 2 + 2 }, signal));
+      const p1 = (page - 1) * 2 + 1;
+      const p2 = p1 + 1;
+      requests.push(fetchRemoteCatalog(src, { page: p1 }, signal));
+      metas.push({ sourceId: src.id, sourceName: src.name });
+      requests.push(fetchRemoteCatalog(src, { page: p2 }, signal));
+      metas.push({ sourceId: src.id, sourceName: src.name });
     });
   }
 
@@ -456,11 +740,9 @@ export async function fetchAggregatedMacCmsCatalog(
   const seenIds = new Set<string>();
   const items: MediaItem[] = [];
   const categoryMap = new Map<string, string>();
-  const perRequestTotals = new Map<number, number>();
-  let maxPageCount = 1;
   let firstError: string | null = null;
 
-  settled.forEach((res, idx) => {
+  settled.forEach((res) => {
     if (res.status === 'fulfilled') {
       res.value.items.forEach((item) => {
         if (!seenIds.has(item.id)) {
@@ -468,8 +750,6 @@ export async function fetchAggregatedMacCmsCatalog(
           items.push(item);
         }
       });
-      maxPageCount = Math.max(maxPageCount, res.value.pageCount);
-      perRequestTotals.set(idx, res.value.total);
       res.value.categories.forEach((c) => {
         if (!categoryMap.has(c.name)) categoryMap.set(c.name, c.id);
       });
@@ -482,15 +762,7 @@ export async function fetchAggregatedMacCmsCatalog(
     throw new Error(firstError);
   }
 
-  // Sum totals across distinct category queries, or use max when pulling consecutive pages of the same feed
-  let totalSum = 0;
-  if (matchedByTypeId) {
-    perRequestTotals.forEach((t) => {
-      totalSum += t;
-    });
-  } else {
-    totalSum = Math.max(0, ...Array.from(perRequestTotals.values()));
-  }
+  const { totalSum, sourceTotals, maxPageCount } = summarizePerSourceTotals(settled, metas);
 
   return {
     items,
@@ -498,7 +770,378 @@ export async function fetchAggregatedMacCmsCatalog(
     page,
     pageCount: matchedByTypeId ? maxPageCount : Math.max(1, Math.ceil(maxPageCount / 2)),
     total: totalSum || items.length,
+    sourceTotals,
     matchedByTypeId,
+    matchedChannelByTypeId: matchedByTypeId && allMatchedChannel,
+    matchedGenreByTypeId: matchedByTypeId && allMatchedGenre,
+  };
+}
+
+/**
+ * Deep-scans MacCMS catalog when secondary filters (year / region / language / unmapped genre/channel)
+ * are active. First tries server-side year/area params on sources that support them; otherwise scans
+ * consecutive pages in parallel batches until enough matches are collected or maxRounds is reached.
+ */
+export async function scanCatalogWithFilters(
+  macCmsSources: VodSource[],
+  criteria: CatalogFilterCriteria,
+  options: {
+    startPage?: number;
+    explicitTypeId?: string;
+    targetCount?: number;
+    maxRounds?: number;
+    pagesPerSourcePerRound?: number;
+    existingIds?: Set<string>;
+    signal?: AbortSignal;
+    onProgress?: (info: { scannedPages: number; matchedCount: number; items: MediaItem[] }) => void;
+  } = {}
+): Promise<ScanCatalogResult> {
+  const startPage = Math.max(1, options.startPage || 1);
+  const targetCount = options.targetCount ?? 20;
+  const maxRounds = options.maxRounds ?? 4;
+  const pagesPerRound = options.pagesPerSourcePerRound ?? (macCmsSources.length > 1 ? 3 : 5);
+  const signal = options.signal;
+
+  if (macCmsSources.length === 0) {
+    return {
+      items: [],
+      categories: [],
+      page: startPage,
+      nextPage: startPage,
+      pageCount: 1,
+      total: 0,
+      sourceTotals: [],
+      scannedPages: 0,
+      exhausted: true,
+      serverFiltered: false,
+      matchedByTypeId: false,
+      matchedChannelByTypeId: false,
+      matchedGenreByTypeId: false,
+    };
+  }
+
+  // Resolve real type_ids for every source first
+  const perSourcePlan: {
+    source: VodSource;
+    typeIds: string[];
+    matchedChannel: boolean;
+    matchedGenre: boolean;
+  }[] = [];
+
+  if (options.explicitTypeId && macCmsSources.length === 1) {
+    perSourcePlan.push({
+      source: macCmsSources[0],
+      typeIds: [options.explicitTypeId],
+      matchedChannel: true,
+      matchedGenre: criteria.genre === '全部',
+    });
+  } else {
+    const needsCat = criteria.channel !== '全部' || criteria.genre !== '全部';
+    const catLists = needsCat
+      ? await Promise.all(macCmsSources.map((src) => fetchSourceCategories(src, signal)))
+      : macCmsSources.map(() => []);
+
+    macCmsSources.forEach((src, idx) => {
+      if (!needsCat) {
+        perSourcePlan.push({
+          source: src,
+          typeIds: [],
+          matchedChannel: false,
+          matchedGenre: false,
+        });
+      } else {
+        const detail = findMatchingTypeIdsDetailed(
+          catLists[idx],
+          criteria.channel,
+          criteria.genre
+        );
+        perSourcePlan.push({
+          source: src,
+          typeIds: detail.typeIds,
+          matchedChannel: detail.matchedChannel,
+          matchedGenre: detail.matchedGenre,
+        });
+      }
+    });
+  }
+
+  const matchedIds = new Set<string>(options.existingIds || []);
+  const collected: MediaItem[] = [];
+  const categoryMap = new Map<string, string>();
+  const sourceTotalsMap = new Map<string, SourceTotalBreakdown>();
+  let serverFilteredAny = false;
+  let totalScannedPages = 0;
+  let maxPageCount = 1;
+  let cursorPage = startPage;
+  let firstError: string | null = null;
+
+  const isExactYear = /^\d{4}$/.test(criteria.year);
+  const hasRegionParam = criteria.region !== '全部' && criteria.region !== '其他';
+  const regionQueryParam = criteria.region === '中国大陆' ? '大陆' : criteria.region;
+
+  // Step 1: On initial scan (startPage === 1), try server-side year or area filtering when supported
+  if ((isExactYear || hasRegionParam) && startPage === 1) {
+    const paramKey: 'year' | 'area' = isExactYear ? 'year' : 'area';
+    const probePromises: Promise<RemoteCatalogPage>[] = [];
+    const probeMetas: {
+      plan: (typeof perSourcePlan)[number];
+      typeId?: string;
+    }[] = [];
+
+    perSourcePlan.forEach((plan) => {
+      const cacheKey = getFilterSupportKey(plan.source.id, paramKey);
+      if (sourceFilterSupportCache.get(cacheKey) === 'unsupported') return;
+
+      const targets = plan.typeIds.length > 0 ? plan.typeIds.slice(0, 6) : [undefined];
+      targets.forEach((typeId) => {
+        probePromises.push(
+          fetchRemoteCatalog(
+            plan.source,
+            {
+              page: 1,
+              typeId,
+              year: isExactYear ? criteria.year : undefined,
+              area: !isExactYear && hasRegionParam ? regionQueryParam : undefined,
+            },
+            signal
+          )
+        );
+        probeMetas.push({ plan, typeId });
+      });
+    });
+
+    if (probePromises.length > 0) {
+      const settled = await Promise.allSettled(probePromises);
+      const supportedSourceIds = new Set<string>();
+      const testedSourceIds = new Set<string>();
+
+      settled.forEach((res, idx) => {
+        const meta = probeMetas[idx];
+        testedSourceIds.add(meta.plan.source.id);
+        if (res.status !== 'fulfilled') {
+          if (!firstError) {
+            firstError = res.reason instanceof Error ? res.reason.message : '请求失败';
+          }
+          return;
+        }
+        const unfilteredTotal = sourceUnfilteredTotalCache.get(meta.plan.source.id) || 0;
+        const pageItems = res.value.items;
+        const paramMatchedCount = pageItems.filter((item) =>
+          paramKey === 'year'
+            ? matchYear(item, criteria.year)
+            : matchRegion(item, criteria.region)
+        ).length;
+        const matchedItems = pageItems.filter((item) =>
+          matchesCatalogFilters(item, criteria, {
+            channel: Boolean(meta.typeId && meta.plan.matchedChannel),
+            genre: Boolean(meta.typeId && meta.plan.matchedGenre),
+          })
+        );
+        const paramRatio = pageItems.length > 0 ? paramMatchedCount / pageItems.length : 0;
+        const totalShrink =
+          unfilteredTotal > 0 && res.value.total > 0 && res.value.total < unfilteredTotal * 0.85;
+
+        const cacheKey = getFilterSupportKey(meta.plan.source.id, paramKey);
+        if (pageItems.length > 0 && (paramRatio >= 0.7 || (totalShrink && paramMatchedCount > 0))) {
+          sourceFilterSupportCache.set(cacheKey, 'supported');
+          supportedSourceIds.add(meta.plan.source.id);
+          serverFilteredAny = true;
+          maxPageCount = Math.max(maxPageCount, res.value.pageCount);
+          res.value.categories.forEach((c) => {
+            if (!categoryMap.has(c.name)) categoryMap.set(c.name, c.id);
+          });
+          matchedItems.forEach((item) => {
+            if (!matchedIds.has(item.id)) {
+              matchedIds.add(item.id);
+              collected.push(item);
+            }
+          });
+        } else {
+          sourceFilterSupportCache.set(cacheKey, 'unsupported');
+        }
+      });
+
+      const allSourcesSupported =
+        testedSourceIds.size > 0 &&
+        perSourcePlan.every((p) => supportedSourceIds.has(p.source.id));
+
+      if (allSourcesSupported && (collected.length >= targetCount || maxPageCount <= 1)) {
+        perSourcePlan.forEach((p) => {
+          const cached = sourceUnfilteredTotalCache.get(p.source.id) || 0;
+          sourceTotalsMap.set(p.source.id, {
+            id: p.source.id,
+            name: p.source.name,
+            total: cached,
+          });
+        });
+        const totalSum = Array.from(sourceTotalsMap.values()).reduce((s, x) => s + x.total, 0);
+        return {
+          items: collected,
+          categories: Array.from(categoryMap.entries()).map(([name, id]) => ({ id, name })),
+          page: startPage,
+          nextPage: 2,
+          pageCount: maxPageCount,
+          total: totalSum || collected.length,
+          sourceTotals: Array.from(sourceTotalsMap.values()),
+          scannedPages: 1,
+          exhausted: maxPageCount <= 1,
+          serverFiltered: true,
+          matchedByTypeId: perSourcePlan.some((p) => p.typeIds.length > 0),
+          matchedChannelByTypeId: perSourcePlan.every((p) => criteria.channel === '全部' || p.matchedChannel),
+          matchedGenreByTypeId: perSourcePlan.every((p) => criteria.genre === '全部' || p.matchedGenre),
+        };
+      }
+    }
+  }
+
+  // Step 2: Parallel multi-page deep scan across sources/categories
+  let exhausted = false;
+  const knownPageCounts = new Map<string, number>();
+
+  for (let round = 0; round < maxRounds; round += 1) {
+    if (signal?.aborted) break;
+
+    const batchPromises: Promise<RemoteCatalogPage>[] = [];
+    const batchMetas: (TaggedRequestMeta & { plan: (typeof perSourcePlan)[number] })[] = [];
+
+    perSourcePlan.forEach((plan) => {
+      const targets = plan.typeIds.length > 0 ? plan.typeIds : [undefined];
+      const pagesThisRound =
+        plan.typeIds.length > 0
+          ? Math.max(1, Math.min(2, Math.ceil(pagesPerRound / Math.min(targets.length, 3))))
+          : pagesPerRound;
+
+      for (let offset = 0; offset < pagesThisRound; offset += 1) {
+        const pg = cursorPage + offset;
+        targets.forEach((typeId) => {
+          const capKey = `${plan.source.id}::${typeId || 'all'}`;
+          const knownMax = knownPageCounts.get(capKey);
+          if (knownMax !== undefined && pg > knownMax) return;
+          batchPromises.push(
+            fetchRemoteCatalog(plan.source, { page: pg, typeId }, signal)
+          );
+          batchMetas.push({
+            sourceId: plan.source.id,
+            sourceName: plan.source.name,
+            typeId,
+            plan,
+          });
+        });
+      }
+    });
+
+    if (batchPromises.length === 0) {
+      exhausted = true;
+      break;
+    }
+
+    // Track the highest page advanced in this round
+    const maxPagesInRound = perSourcePlan.reduce((acc, plan) => {
+      const count =
+        plan.typeIds.length > 0
+          ? Math.max(1, Math.min(2, Math.ceil(pagesPerRound / Math.min(plan.typeIds.length, 3))))
+          : pagesPerRound;
+      return Math.max(acc, count);
+    }, 1);
+
+    const settled = await Promise.allSettled(batchPromises);
+    totalScannedPages += maxPagesInRound;
+    cursorPage += maxPagesInRound;
+
+    const roundTotals = summarizePerSourceTotals(settled, batchMetas);
+    maxPageCount = Math.max(maxPageCount, roundTotals.maxPageCount);
+    roundTotals.sourceTotals.forEach((st) => {
+      const prev = sourceTotalsMap.get(st.id);
+      if (!prev || st.total > prev.total) {
+        sourceTotalsMap.set(st.id, st);
+      }
+    });
+
+    settled.forEach((res, idx) => {
+      const meta = batchMetas[idx];
+      if (res.status !== 'fulfilled') {
+        if (!firstError) {
+          firstError = res.reason instanceof Error ? res.reason.message : '远端源加载失败';
+        }
+        return;
+      }
+      const capKey = `${meta.sourceId}::${meta.typeId || 'all'}`;
+      knownPageCounts.set(capKey, res.value.pageCount);
+      res.value.categories.forEach((c) => {
+        if (!categoryMap.has(c.name)) categoryMap.set(c.name, c.id);
+      });
+
+      const skipChannel = Boolean(meta.typeId && meta.plan.matchedChannel);
+      const skipGenre = Boolean(meta.typeId && meta.plan.matchedGenre);
+
+      res.value.items.forEach((item) => {
+        if (matchedIds.has(item.id)) return;
+        if (
+          matchesCatalogFilters(item, criteria, {
+            channel: skipChannel,
+            genre: skipGenre,
+          })
+        ) {
+          matchedIds.add(item.id);
+          collected.push(item);
+        }
+      });
+    });
+
+    options.onProgress?.({
+      scannedPages: totalScannedPages,
+      matchedCount: collected.length,
+      items: [...collected],
+    });
+
+    if (cursorPage > maxPageCount) {
+      exhausted = true;
+      break;
+    }
+    if (collected.length >= targetCount) {
+      break;
+    }
+  }
+
+  if (collected.length === 0 && totalScannedPages === 0 && firstError) {
+    throw new Error(firstError);
+  }
+
+  // Ensure sources that weren't in the last round still report cached totals
+  perSourcePlan.forEach((p) => {
+    if (!sourceTotalsMap.has(p.source.id)) {
+      const cached = sourceUnfilteredTotalCache.get(p.source.id) || 0;
+      if (cached > 0) {
+        sourceTotalsMap.set(p.source.id, {
+          id: p.source.id,
+          name: p.source.name,
+          total: cached,
+        });
+      }
+    }
+  });
+
+  const sourceTotals = Array.from(sourceTotalsMap.values());
+  const totalSum = sourceTotals.reduce((acc, s) => acc + s.total, 0);
+
+  return {
+    items: collected,
+    categories: Array.from(categoryMap.entries()).map(([name, id]) => ({ id, name })),
+    page: startPage,
+    nextPage: cursorPage,
+    pageCount: maxPageCount,
+    total: totalSum || collected.length,
+    sourceTotals,
+    scannedPages: totalScannedPages,
+    exhausted,
+    serverFiltered: serverFilteredAny,
+    matchedByTypeId: perSourcePlan.some((p) => p.typeIds.length > 0),
+    matchedChannelByTypeId: perSourcePlan.every(
+      (p) => criteria.channel === '全部' || p.matchedChannel
+    ),
+    matchedGenreByTypeId: perSourcePlan.every(
+      (p) => criteria.genre === '全部' || p.matchedGenre
+    ),
   };
 }
 
