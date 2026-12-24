@@ -1,13 +1,14 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "wind-movie",
-  "version": "3.0.1",
+  "version": "3.0.2",
   "identifier": "com.niefeng712.windmovie",
   "build": {
     "beforeBuildCommand": "npm run build",
     "frontendDist": "../dist"
   },
   "app": {
+    "withGlobalTauri": true,
     "windows": [
       {
         "title": "風的影视屋 · wind-movie",

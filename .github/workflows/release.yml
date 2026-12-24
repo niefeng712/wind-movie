@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag name (e.g. v3.0.1)'
+        description: 'Release tag name (e.g. v3.0.2)'
         required: true
-        default: 'v3.0.1'
+        default: 'v3.0.2'
 
 permissions:
   contents: write
@@ -176,6 +176,47 @@ jobs:
 
           gh release upload "$TAG" "$DMG_OUT" "$ZIP_OUT" --clobber
 
+      - name: Add and sync Capacitor iOS project
+        run: |
+          npm install --no-save --legacy-peer-deps --no-audit --no-fund @capacitor/core@^6 @capacitor/cli@^6 @capacitor/ios@^6
+          npx cap add ios
+          npx cap sync ios
+
+      - name: Build unsigned iOS IPA
+        run: |
+          cd ios/App
+          if [ -d "App.xcworkspace" ]; then
+            xcodebuild \
+              -workspace App.xcworkspace \
+              -scheme App \
+              -configuration Release \
+              -sdk iphoneos \
+              -derivedDataPath build \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              build
+          else
+            xcodebuild \
+              -project App.xcodeproj \
+              -scheme App \
+              -configuration Release \
+              -sdk iphoneos \
+              -derivedDataPath build \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              build
+          fi
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/App.app Payload/App.app
+          zip -r "../../wind-movie-${{ needs.prepare-release.outputs.tag }}-ios-unsigned.ipa" Payload
+
+      - name: Upload iOS IPA to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ needs.prepare-release.outputs.tag }}"
+          gh release upload "$TAG" "wind-movie-${TAG}-ios-unsigned.ipa" --clobber
+
   build-android:
     needs: prepare-release
     runs-on: ubuntu-latest
@@ -227,66 +268,8 @@ jobs:
           cp android/app/build/outputs/apk/debug/app-debug.apk "$APK_OUT"
           gh release upload "$TAG" "$APK_OUT" --clobber
 
-  build-ios:
-    needs: [prepare-release, build-macos]
-    if: always() && needs.prepare-release.result == 'success'
-    runs-on: macos-15
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Install dependencies and build web assets
-        run: |
-          npm install --legacy-peer-deps --no-audit --no-fund
-          npm run build
-
-      - name: Add and sync Capacitor iOS project
-        run: |
-          npm install --no-save --legacy-peer-deps --no-audit --no-fund @capacitor/core@^6 @capacitor/cli@^6 @capacitor/ios@^6
-          npx cap add ios
-          npx cap sync ios
-
-      - name: Build unsigned iOS IPA
-        run: |
-          cd ios/App
-          if [ -d "App.xcworkspace" ]; then
-            xcodebuild \
-              -workspace App.xcworkspace \
-              -scheme App \
-              -configuration Release \
-              -sdk iphoneos \
-              -derivedDataPath build \
-              CODE_SIGNING_ALLOWED=NO \
-              CODE_SIGNING_REQUIRED=NO \
-              build
-          else
-            xcodebuild \
-              -project App.xcodeproj \
-              -scheme App \
-              -configuration Release \
-              -sdk iphoneos \
-              -derivedDataPath build \
-              CODE_SIGNING_ALLOWED=NO \
-              CODE_SIGNING_REQUIRED=NO \
-              build
-          fi
-          mkdir -p Payload
-          cp -r build/Build/Products/Release-iphoneos/App.app Payload/App.app
-          zip -r "../../wind-movie-${{ needs.prepare-release.outputs.tag }}-ios-unsigned.ipa" Payload
-
-      - name: Upload iOS IPA to GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          TAG="${{ needs.prepare-release.outputs.tag }}"
-          gh release upload "$TAG" "wind-movie-${TAG}-ios-unsigned.ipa" --clobber
-
   publish-update-manifest:
-    needs: [prepare-release, build-windows, build-macos, build-android, build-ios]
+    needs: [prepare-release, build-windows, build-macos, build-android]
     if: always() && needs.prepare-release.result == 'success'
     runs-on: ubuntu-latest
     steps:

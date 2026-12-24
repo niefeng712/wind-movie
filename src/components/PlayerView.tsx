@@ -26,6 +26,7 @@ import { formatTime } from '../services/storage';
 import { createAdFilterLoader } from '../services/adFilter';
 import {
   findAlternativeSourcesForMedia,
+  isPackagedRuntime,
   isRealMacCmsSource,
   type AlternativeSourceMatch,
 } from '../services/vodAdapter';
@@ -92,8 +93,9 @@ export function PlayerView({
   );
   const [sortAsc, setSortAsc] = useState(true);
   const [theaterMode, setTheaterMode] = useState(false);
+  const packagedApp = useMemo(() => isPackagedRuntime(), []);
   const [useProxyStream, setUseProxyStream] = useState(
-    Boolean(item.isRemote && settings.preferProxyForRemote)
+    Boolean(!packagedApp && item.isRemote && settings.preferProxyForRemote)
   );
 
   // Playback states
@@ -183,11 +185,11 @@ export function PlayerView({
   const effectiveUrl = useMemo(() => {
     const raw = activeEpisode?.url || '';
     if (!raw) return '';
-    if (useProxyStream && raw.toLowerCase().includes('.m3u8')) {
+    if (!packagedApp && useProxyStream && raw.toLowerCase().includes('.m3u8')) {
       return `/api/proxy/m3u8?url=${encodeURIComponent(raw)}`;
     }
     return raw;
-  }, [activeEpisode?.url, useProxyStream]);
+  }, [activeEpisode?.url, useProxyStream, packagedApp]);
 
   const persistProgress = useCallback(
     (timeOverride?: number, durOverride?: number) => {
@@ -233,8 +235,8 @@ export function PlayerView({
     setEpisodeId(initialEpisodeId || item.lines[0]?.episodes[0]?.id || '');
     setStreamError(null);
     triedModeFallbackRef.current = false;
-    setUseProxyStream(Boolean(item.isRemote && settings.preferProxyForRemote));
-  }, [item.id, initialLineId, initialEpisodeId, item.lines, item.isRemote, settings.preferProxyForRemote]);
+    setUseProxyStream(Boolean(!packagedApp && item.isRemote && settings.preferProxyForRemote));
+  }, [item.id, initialLineId, initialEpisodeId, item.lines, item.isRemote, settings.preferProxyForRemote, packagedApp]);
 
   // Reset one-time auto-fallback guard when switching episode
   useEffect(() => {
@@ -370,6 +372,7 @@ export function PlayerView({
         const statusCode = data.response?.code || 0;
         const isHardHttpFailure = statusCode === 403 || statusCode === 404 || statusCode === 410;
         const canAutoFallback =
+          !packagedApp &&
           Boolean(item.isRemote) &&
           activeEpisode?.url.toLowerCase().includes('.m3u8') &&
           !triedModeFallbackRef.current;
@@ -840,17 +843,19 @@ export function PlayerView({
                     <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>重试播放</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      triedModeFallbackRef.current = true;
-                      setUseProxyStream((v) => !v);
-                      setReloadNonce((n) => n + 1);
-                    }}
-                    className="cursor-pointer rounded-lg border border-white/25 px-4 py-2 text-xs font-medium text-white hover:bg-white/10"
-                  >
-                    {useProxyStream ? '切换为直连播放' : '开启内置跨域中转重试'}
-                  </button>
+                  {!packagedApp && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        triedModeFallbackRef.current = true;
+                        setUseProxyStream((v) => !v);
+                        setReloadNonce((n) => n + 1);
+                      }}
+                      className="cursor-pointer rounded-lg border border-white/25 px-4 py-2 text-xs font-medium text-white hover:bg-white/10"
+                    >
+                      {useProxyStream ? '切换为直连播放' : '开启内置跨域中转重试'}
+                    </button>
+                  )}
                   {altSources
                     .filter((s) => s.sourceId !== item.sourceId && s.item.id !== item.id)
                     .slice(0, 1)
@@ -1092,21 +1097,27 @@ export function PlayerView({
             </form>
 
             <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setUseProxyStream((v) => !v);
-                  setReloadNonce((n) => n + 1);
-                  showToast(useProxyStream ? '已切换直连播放' : '已开启内置跨域中转（无需 VPN）');
-                }}
-                className={`cursor-pointer whitespace-nowrap rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
-                  useProxyStream
-                    ? 'border-accent bg-accent/10 text-accent'
-                    : 'border-hairline bg-canvas text-ink-muted hover:text-ink'
-                }`}
-              >
-                {useProxyStream ? '跨域中转中' : '直连播放'}
-              </button>
+              {!packagedApp ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUseProxyStream((v) => !v);
+                    setReloadNonce((n) => n + 1);
+                    showToast(useProxyStream ? '已切换直连播放' : '已开启内置跨域中转（无需 VPN）');
+                  }}
+                  className={`cursor-pointer whitespace-nowrap rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                    useProxyStream
+                      ? 'border-accent bg-accent/10 text-accent'
+                      : 'border-hairline bg-canvas text-ink-muted hover:text-ink'
+                  }`}
+                >
+                  {useProxyStream ? '跨域中转中' : '直连播放'}
+                </button>
+              ) : (
+                <span className="whitespace-nowrap rounded-lg border border-hairline bg-canvas px-3 py-1.5 text-xs font-medium text-ink-muted">
+                  客户端直连
+                </span>
+              )}
 
               <button
                 type="button"

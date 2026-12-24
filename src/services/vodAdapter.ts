@@ -163,11 +163,76 @@ function buildVodApiUrl(baseUrl: string, params: Record<string, string | number>
   return url.toString();
 }
 
+export function isTauriRuntime(): boolean {
+  if (typeof window === 'undefined') return false;
+  const w = window as unknown as Record<string, unknown>;
+  return Boolean(
+    w.__TAURI_INTERNALS__ ||
+      w.__TAURI__ ||
+      window.location.protocol === 'tauri:' ||
+      window.location.hostname === 'tauri.localhost'
+  );
+}
+
+export function isCapacitorRuntime(): boolean {
+  if (typeof window === 'undefined') return false;
+  const w = window as unknown as {
+    Capacitor?: { isNativePlatform?: () => boolean };
+  };
+  return Boolean(
+    w.Capacitor?.isNativePlatform?.() || window.location.protocol === 'capacitor:'
+  );
+}
+
+export function isPackagedRuntime(): boolean {
+  return isTauriRuntime() || isCapacitorRuntime();
+}
+
+async function tauriNativeGetText(url: string): Promise<string> {
+  const w = window as unknown as {
+    __TAURI__?: {
+      core?: {
+        invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+      };
+    };
+    __TAURI_INTERNALS__?: {
+      invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+    };
+  };
+  const invoke = w.__TAURI__?.core?.invoke || w.__TAURI_INTERNALS__?.invoke;
+  if (!invoke) {
+    throw new Error('桌面端原生请求通道未就绪');
+  }
+  return invoke<string>('native_fetch_text', { url });
+}
+
+function parseMacCmsJsonText(rawText: string): MacCmsApiPayload {
+  const cleaned = rawText.replace(/^\uFEFF/, '').trim();
+  if (cleaned.startsWith('<')) {
+    throw new Error('接口返回的不是 JSON 数据（请检查源地址是否正确）');
+  }
+  return JSON.parse(cleaned) as MacCmsApiPayload;
+}
+
 async function fetchJsonViaSource(
   source: VodSource,
   targetUrl: string,
   signal?: AbortSignal
 ): Promise<MacCmsApiPayload> {
+  // Desktop (Tauri): use Rust reqwest directly (zero CORS, no local Express needed)
+  if (isTauriRuntime()) {
+    const text = await tauriNativeGetText(targetUrl);
+    return parseMacCmsJsonText(text);
+  }
+
+  // Mobile (Capacitor): CapacitorHttp routes fetch natively through OkHttp/URLSession
+  if (isCapacitorRuntime()) {
+    const res = await fetch(targetUrl, { signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const text = await res.text();
+    return parseMacCmsJsonText(text);
+  }
+
   const proxyUrl = `/api/proxy/vod?url=${encodeURIComponent(targetUrl)}`;
 
   if (source.useProxy) {
@@ -179,20 +244,24 @@ async function fetchJsonViaSource(
     return (await res.json()) as MacCmsApiPayload;
   }
 
-  // Try direct fetch first; automatically fall back to built-in CORS relay if blocked
+  // Web: try direct fetch first; automatically fall back to built-in CORS relay if blocked
   try {
     const directRes = await fetch(targetUrl, { signal });
     if (!directRes.ok) {
       throw new Error(`HTTP ${directRes.status}`);
     }
-    const text = (await directRes.text()).replace(/^\uFEFF/, '').trim();
-    return JSON.parse(text) as MacCmsApiPayload;
+    const text = await directRes.text();
+    return parseMacCmsJsonText(text);
   } catch (err) {
     if (signal?.aborted) throw err;
     const proxyRes = await fetch(proxyUrl, { signal });
     if (!proxyRes.ok) {
       const errBody = (await proxyRes.json().catch(() => null)) as { error?: string } | null;
       throw new Error(errBody?.error || `HTTP ${proxyRes.status}`);
+    }
+    const contentType = proxyRes.headers.get('content-type') || '';
+    if (contentType.includes('text/html')) {
+      throw new Error('当前环境无内置中转服务，请使用直连或部署服务端后重试');
     }
     return (await proxyRes.json()) as MacCmsApiPayload;
   }
@@ -216,6 +285,44 @@ export async function probeVodSource(source: VodSource): Promise<ProbeResult> {
       source.type === 'maccms'
         ? buildVodApiUrl(source.url, { ac: 'detail', pg: 1 })
         : source.url;
+
+    // Packaged desktop/mobile apps probe directly without hitting non-existent /api/probe
+    if (isPackagedRuntime()) {
+      const text = isTauriRuntime()
+        ? await tauriNativeGetText(testUrl)
+        : await (async () => {
+            const r = await fetch(testUrl);
+            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+            return r.text();
+          })();
+      const latencyMs = Math.round(performance.now() - start);
+      const trimmed = text.replace(/^\uFEFF/, '').trim();
+      let detectedFormat: ProbeResult['detectedFormat'] = 'unknown';
+      let itemCount: number | undefined;
+      if (trimmed.startsWith('#EXTM3U')) {
+        detectedFormat = 'm3u8';
+        itemCount = (trimmed.match(/^#EXTINF:/gm) || []).length;
+      } else if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+        if (Array.isArray(parsed.list)) {
+          detectedFormat = 'maccms-json';
+          itemCount = parsed.list.length;
+        } else {
+          detectedFormat = 'json';
+        }
+      } else {
+        detectedFormat = 'text';
+      }
+      return {
+        ok: true,
+        status: 200,
+        latencyMs,
+        detectedFormat,
+        itemCount,
+        checkedAt,
+      };
+    }
+
     const res = await fetch(`/api/probe?url=${encodeURIComponent(testUrl)}`);
     const data = (await res.json()) as Omit<ProbeResult, 'checkedAt'>;
     return {
@@ -1670,6 +1777,20 @@ export async function fetchAndParseSourceImportUrl(
   if (!/^https?:\/\//i.test(trimmed)) {
     throw new Error('订阅地址必须以 http:// 或 https:// 开头');
   }
+
+  if (isTauriRuntime()) {
+    const text = await tauriNativeGetText(trimmed);
+    return parseSourceImportDetailed(text);
+  }
+
+  if (isCapacitorRuntime()) {
+    const res = await fetch(trimmed);
+    if (!res.ok) {
+      throw new Error(`读取订阅地址失败（HTTP ${res.status}）`);
+    }
+    return parseSourceImportDetailed(await res.text());
+  }
+
   const proxyUrl = `/api/proxy/config?url=${encodeURIComponent(trimmed)}`;
   const res = await fetch(proxyUrl);
   if (!res.ok) {
