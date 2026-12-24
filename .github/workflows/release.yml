@@ -41,7 +41,7 @@ jobs:
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" \
             --target "${{ github.sha }}" \
             --title "風的影视屋 ($TAG)" \
-            --notes "多平台自动构建发布：Windows (.exe / .zip)、macOS (.dmg / .zip)、Android (.apk)、iOS (.ipa)"
+            --notes "多平台自动构建发布：Windows (.exe / .zip)、macOS (.dmg / .zip)、Android (.apk)、iOS (.ipa) 及统一更新清单 latest.json"
 
   build-windows:
     needs: prepare-release
@@ -57,11 +57,11 @@ jobs:
 
       - name: Install dependencies and build web assets
         run: |
-          npm install --no-audit --no-fund
+          npm install --legacy-peer-deps --no-audit --no-fund
           npm run build
 
       - name: Install Tauri CLI
-        run: npm install --no-save --no-audit --no-fund @tauri-apps/cli@^2
+        run: npm install --no-save --legacy-peer-deps --no-audit --no-fund @tauri-apps/cli@^2
 
       - name: Generate desktop icons (1024x1024 RGBA)
         shell: pwsh
@@ -122,11 +122,11 @@ jobs:
 
       - name: Install dependencies and build web assets
         run: |
-          npm install --no-audit --no-fund
+          npm install --legacy-peer-deps --no-audit --no-fund
           npm run build
 
       - name: Install Tauri CLI
-        run: npm install --no-save --no-audit --no-fund @tauri-apps/cli@^2
+        run: npm install --no-save --legacy-peer-deps --no-audit --no-fund @tauri-apps/cli@^2
 
       - name: Generate desktop icons (1024x1024 RGBA)
         run: |
@@ -192,12 +192,12 @@ jobs:
 
       - name: Install dependencies and build web assets
         run: |
-          npm install --no-audit --no-fund
+          npm install --legacy-peer-deps --no-audit --no-fund
           npm run build
 
       - name: Add and sync Capacitor Android project
         run: |
-          npm install --no-save --no-audit --no-fund @capacitor/core@^6 @capacitor/cli@^6 @capacitor/android@^6
+          npm install --no-save --legacy-peer-deps --no-audit --no-fund @capacitor/core@^6 @capacitor/cli@^6 @capacitor/android@^6
           npx cap add android
           npx cap sync android
 
@@ -238,12 +238,12 @@ jobs:
 
       - name: Install dependencies and build web assets
         run: |
-          npm install --no-audit --no-fund
+          npm install --legacy-peer-deps --no-audit --no-fund
           npm run build
 
       - name: Add and sync Capacitor iOS project
         run: |
-          npm install --no-save --no-audit --no-fund @capacitor/core@^6 @capacitor/cli@^6 @capacitor/ios@^6
+          npm install --no-save --legacy-peer-deps --no-audit --no-fund @capacitor/core@^6 @capacitor/cli@^6 @capacitor/ios@^6
           npx cap add ios
           npx cap sync ios
 
@@ -281,3 +281,50 @@ jobs:
         run: |
           TAG="${{ needs.prepare-release.outputs.tag }}"
           gh release upload "$TAG" "wind-movie-${TAG}-ios-unsigned.ipa" --clobber
+
+  publish-update-manifest:
+    needs: [prepare-release, build-windows, build-macos, build-android, build-ios]
+    if: always() && needs.prepare-release.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate and upload unified latest.json update manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'EOF'
+          import json, os, subprocess
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+          raw = subprocess.check_output(["gh", "release", "view", tag, "--json", "assets,body,publishedAt"], text=True)
+          info = json.loads(raw)
+          assets = {}
+          for a in info.get("assets", []):
+              name = a["name"]
+              url = a.get("url") or f"https://github.com/{repo}/releases/download/{tag}/{name}"
+              if name.endswith("-setup.exe"):
+                  assets["windows_exe"] = url
+              elif name.endswith("-portable.zip"):
+                  assets["windows_zip"] = url
+              elif name.endswith(".dmg"):
+                  assets["macos_dmg"] = url
+              elif name.endswith("-macos-app.zip"):
+                  assets["macos_zip"] = url
+              elif name.endswith(".apk"):
+                  assets["android_apk"] = url
+              elif name.endswith(".ipa"):
+                  assets["ios_ipa"] = url
+          manifest = {
+              "version": tag.lstrip("v"),
+              "tag": tag,
+              "pub_date": info.get("publishedAt", ""),
+              "notes": info.get("body", ""),
+              "repository": f"https://github.com/{repo}",
+              "assets": assets,
+          }
+          with open("latest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
+          print(json.dumps(manifest, ensure_ascii=False, indent=2))
+          EOF
+          gh release upload "$TAG" latest.json --clobber

@@ -53,6 +53,64 @@ export function SourceManagerView({
   const [message, setMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [newGenreInput, setNewGenreInput] = useState('');
 
+  // In-app update check state
+  const CURRENT_VERSION = '3.0.0';
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<{
+    status: 'latest' | 'available' | 'error';
+    latestVersion?: string;
+    notes?: string;
+    downloadUrl?: string;
+    releasePage?: string;
+    error?: string;
+  } | null>(null);
+
+  const handleCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    setUpdateInfo(null);
+    try {
+      const res = await fetch('https://api.github.com/repos/niefeng712/wind-movie/releases/latest');
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const data = (await res.json()) as {
+        tag_name?: string;
+        body?: string;
+        html_url?: string;
+        assets?: { name: string; browser_download_url: string }[];
+      };
+      const latest = (data.tag_name || '').replace(/^v/i, '').trim();
+      const assets = Array.isArray(data.assets) ? data.assets : [];
+      const ua = navigator.userAgent.toLowerCase();
+      let preferred = assets[0]?.browser_download_url;
+      if (ua.includes('android')) {
+        preferred = assets.find((a) => a.name.endsWith('.apk'))?.browser_download_url || preferred;
+      } else if (ua.includes('iphone') || ua.includes('ipad')) {
+        preferred = assets.find((a) => a.name.endsWith('.ipa'))?.browser_download_url || preferred;
+      } else if (ua.includes('mac')) {
+        preferred = assets.find((a) => a.name.endsWith('.dmg'))?.browser_download_url || preferred;
+      } else if (ua.includes('win')) {
+        preferred = assets.find((a) => a.name.endsWith('-setup.exe'))?.browser_download_url || preferred;
+      }
+
+      const isNewer = latest && latest !== CURRENT_VERSION;
+      setUpdateInfo({
+        status: isNewer ? 'available' : 'latest',
+        latestVersion: latest || CURRENT_VERSION,
+        notes: data.body || '',
+        downloadUrl: preferred,
+        releasePage: data.html_url || 'https://github.com/niefeng712/wind-movie/releases',
+      });
+    } catch (err) {
+      setUpdateInfo({
+        status: 'error',
+        error: err instanceof Error ? err.message : '检查更新失败，请稍后再试',
+      });
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
   // Add source form
   const [showAddForm, setShowAddForm] = useState(false);
   const [newName, setNewName] = useState('');
@@ -728,6 +786,77 @@ export function SourceManagerView({
           </div>
         </section>
       </div>
+      {/* Version & In-App Update Card */}
+      <section className="mt-6 rounded-2xl border border-hairline bg-surface p-6">
+        <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+          <div>
+            <h2 className="font-display text-lg font-semibold text-ink">版本与客户端更新</h2>
+            <p className="mt-1 text-xs text-ink-muted tabular-nums">
+              当前版本：v{CURRENT_VERSION} · 自动对接 GitHub Releases（niefeng712/wind-movie）与统一更新清单 latest.json
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={checkingUpdate}
+            onClick={handleCheckUpdate}
+            className="cursor-pointer self-start rounded-lg bg-accent px-4 py-2 text-xs font-semibold text-accent-ink hover:opacity-90 disabled:opacity-50 sm:self-auto"
+          >
+            {checkingUpdate ? '正在检查...' : '检查更新'}
+          </button>
+        </div>
+
+        {updateInfo && (
+          <div className="mt-4 rounded-xl border border-hairline bg-canvas p-4 text-xs">
+            {updateInfo.status === 'latest' && (
+              <p className="font-medium text-emerald-600 dark:text-emerald-400 tabular-nums">
+                当前已是最新版本（v{updateInfo.latestVersion}）。
+              </p>
+            )}
+            {updateInfo.status === 'error' && (
+              <p className="text-rose-600 dark:text-rose-400">
+                检查更新失败：{updateInfo.error}
+              </p>
+            )}
+            {updateInfo.status === 'available' && (
+              <div className="space-y-3">
+                <p className="font-semibold text-accent tabular-nums">
+                  发现新版本 v{updateInfo.latestVersion}
+                </p>
+                {updateInfo.notes && (
+                  <p className="whitespace-pre-line text-ink-muted">{updateInfo.notes}</p>
+                )}
+                <div className="flex flex-wrap items-center gap-3">
+                  {updateInfo.downloadUrl && (
+                    <a
+                      href={updateInfo.downloadUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-4 py-2 font-semibold text-accent-ink hover:opacity-90"
+                    >
+                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>获取当前平台更新包</span>
+                    </a>
+                  )}
+                  {updateInfo.releasePage && (
+                    <a
+                      href={updateInfo.releasePage}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="rounded-lg border border-hairline px-3.5 py-2 text-ink hover:bg-surface-hover"
+                    >
+                      查看全部平台发布
+                    </a>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        <p className="mt-3 text-[11px] leading-relaxed text-ink-subtle">
+          说明：每次向 GitHub 发布新版本时，流水线会自动生成各端安装包和 latest.json；客户端内会直接提示更新并匹配当前系统安装包。由于系统安全策略限制，iOS 自签包需通过 AltStore / Sideloadly 覆盖更新，桌面端与安卓端覆盖安装均保留全部本地追剧、历史与源配置。
+        </p>
+      </section>
     </div>
   );
 }

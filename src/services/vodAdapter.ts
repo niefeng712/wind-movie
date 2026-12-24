@@ -365,38 +365,30 @@ export function findMatchingTypeIds(
 
   const channelRe = channel !== '全部' ? CHANNEL_KEYWORDS[channel] || new RegExp(channel, 'i') : null;
 
-  // 1. Exact/combined match (channel + genre)
+  // 1. Combined match (channel + genre)
   if (genreRe && channelRe) {
     const both = categories.filter((c) => channelRe.test(c.name) && genreRe.test(c.name));
-    if (both.length > 0) return both.slice(0, 3).map((c) => c.id);
+    if (both.length > 0) return both.slice(0, 6).map((c) => c.id);
   }
 
   // 2. Genre match across categories (e.g. 动作 -> 动作片)
   if (genreRe) {
     const byGenre = categories.filter((c) => genreRe.test(c.name));
-    if (byGenre.length > 0) return byGenre.slice(0, 3).map((c) => c.id);
+    if (byGenre.length > 0) return byGenre.slice(0, 6).map((c) => c.id);
   }
 
-  // 3. Channel match (e.g. 电影 -> 电影片/动作片/喜剧片...)
+  // 3. Channel match: prefer real leaf sub-categories (e.g. 动作片/喜剧片/国产剧/欧美剧)
+  // because many AppleCMS resource stations leave parent containers (e.g. 电影片/连续剧) sparse or empty
   if (channelRe) {
     const byChannel = categories.filter((c) => channelRe.test(c.name));
     if (byChannel.length > 0) {
-      // Prefer explicit parent category name first if present
-      const exactParent = byChannel.find((c) =>
-        channel === '电影'
-          ? /^(电影|电影片)$/.test(c.name)
-          : channel === '剧集'
-            ? /^(连续剧|电视剧|剧集)$/.test(c.name)
-            : channel === '动漫'
-              ? /^(动漫|动画片)$/.test(c.name)
-              : channel === '综艺'
-                ? /^综艺$/.test(c.name)
-                : channel === '短剧'
-                  ? /^短剧$/.test(c.name)
-                  : c.name === channel
+      const leafCats = byChannel.filter(
+        (c) => !/^(电影|电影片|连续剧|电视剧|剧集|动漫|综艺)$/.test(c.name)
       );
-      if (exactParent) return [exactParent.id];
-      return byChannel.slice(0, 3).map((c) => c.id);
+      if (leafCats.length > 0) {
+        return leafCats.slice(0, 6).map((c) => c.id);
+      }
+      return byChannel.slice(0, 6).map((c) => c.id);
     }
   }
 
@@ -446,12 +438,16 @@ export async function fetchAggregatedMacCmsCatalog(
           requests.push(fetchRemoteCatalog(src, { page, typeId }, signal));
         });
       } else {
-        requests.push(fetchRemoteCatalog(src, { page }, signal));
+        // Fallback: pull 2 pages in parallel so client-side filter has a bigger pool
+        requests.push(fetchRemoteCatalog(src, { page: (page - 1) * 2 + 1 }, signal));
+        requests.push(fetchRemoteCatalog(src, { page: (page - 1) * 2 + 2 }, signal));
       }
     });
   } else {
+    // Home feed: pull 2 pages per source in parallel (~40 items per source)
     macCmsSources.forEach((src) => {
-      requests.push(fetchRemoteCatalog(src, { page }, signal));
+      requests.push(fetchRemoteCatalog(src, { page: (page - 1) * 2 + 1 }, signal));
+      requests.push(fetchRemoteCatalog(src, { page: (page - 1) * 2 + 2 }, signal));
     });
   }
 
@@ -460,11 +456,11 @@ export async function fetchAggregatedMacCmsCatalog(
   const seenIds = new Set<string>();
   const items: MediaItem[] = [];
   const categoryMap = new Map<string, string>();
+  const perRequestTotals = new Map<number, number>();
   let maxPageCount = 1;
-  let totalSum = 0;
   let firstError: string | null = null;
 
-  settled.forEach((res) => {
+  settled.forEach((res, idx) => {
     if (res.status === 'fulfilled') {
       res.value.items.forEach((item) => {
         if (!seenIds.has(item.id)) {
@@ -473,7 +469,7 @@ export async function fetchAggregatedMacCmsCatalog(
         }
       });
       maxPageCount = Math.max(maxPageCount, res.value.pageCount);
-      totalSum += res.value.total;
+      perRequestTotals.set(idx, res.value.total);
       res.value.categories.forEach((c) => {
         if (!categoryMap.has(c.name)) categoryMap.set(c.name, c.id);
       });
@@ -486,11 +482,21 @@ export async function fetchAggregatedMacCmsCatalog(
     throw new Error(firstError);
   }
 
+  // Sum totals across distinct category queries, or use max when pulling consecutive pages of the same feed
+  let totalSum = 0;
+  if (matchedByTypeId) {
+    perRequestTotals.forEach((t) => {
+      totalSum += t;
+    });
+  } else {
+    totalSum = Math.max(0, ...Array.from(perRequestTotals.values()));
+  }
+
   return {
     items,
     categories: Array.from(categoryMap.entries()).map(([name, id]) => ({ id, name })),
     page,
-    pageCount: maxPageCount,
+    pageCount: matchedByTypeId ? maxPageCount : Math.max(1, Math.ceil(maxPageCount / 2)),
     total: totalSum || items.length,
     matchedByTypeId,
   };

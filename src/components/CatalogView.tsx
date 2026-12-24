@@ -200,7 +200,10 @@ export function CatalogView({
   const [remoteItems, setRemoteItems] = useState<MediaItem[]>([]);
   const [remoteCategories, setRemoteCategories] = useState<{ id: string; name: string }[]>([]);
   const [matchedByTypeId, setMatchedByTypeId] = useState(false);
+  const [remoteTotal, setRemoteTotal] = useState(0);
   const [pageCount, setPageCount] = useState(1);
+  const [jumpPageInput, setJumpPageInput] = useState('');
+  const [appendMode, setAppendMode] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
@@ -277,16 +280,25 @@ export function CatalogView({
 
     run()
       .then((res) => {
-        setRemoteItems(res.items);
+        setRemoteItems((prev) => {
+          if (appendMode && page > 1) {
+            const seen = new Set(prev.map((x) => x.id));
+            return [...prev, ...res.items.filter((x) => !seen.has(x.id))];
+          }
+          return res.items;
+        });
         if (res.categories.length > 0) setRemoteCategories(res.categories);
         setMatchedByTypeId(res.matchedByTypeId);
+        setRemoteTotal(res.total || res.items.length);
         setPageCount(res.pageCount);
+        setAppendMode(false);
       })
       .catch((err) => {
         if (controller.signal.aborted) return;
         setError(err instanceof Error ? err.message : '读取苹果CMS源失败');
-        setRemoteItems([]);
+        if (!appendMode) setRemoteItems([]);
         setMatchedByTypeId(false);
+        setAppendMode(false);
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false);
@@ -391,7 +403,11 @@ export function CatalogView({
             片库
           </h1>
           <p className="mt-1 text-xs text-ink-muted tabular-nums">
-            {displayedItems.length} 部匹配影片 · {subtitleLabel}
+            {shouldUseRemote && remoteTotal > displayedItems.length
+              ? `资源库共 ${remoteTotal.toLocaleString()} 部 · 当前已加载 ${displayedItems.length} 部`
+              : `${displayedItems.length} 部匹配影片`}
+            {' · '}
+            {subtitleLabel}
             {!shouldUseRemote && onGoSources && (
               <>
                 <span className="mx-1.5 text-ink-subtle" aria-hidden="true">·</span>
@@ -522,7 +538,7 @@ export function CatalogView({
         </section>
       )}
 
-      {loading && (
+      {loading && (!appendMode || displayedItems.length === 0) && (
         <div className="mt-8 grid grid-cols-2 gap-5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
           {Array.from({ length: 10 }).map((_, idx) => (
             <div key={idx} className="animate-pulse">
@@ -579,7 +595,7 @@ export function CatalogView({
         </div>
       )}
 
-      {!loading && !error && displayedItems.length > 0 && (
+      {(!loading || appendMode) && !error && displayedItems.length > 0 && (
         <div className="mt-8 grid grid-cols-2 gap-x-5 gap-y-8 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
           {displayedItems.map((item) => (
             <PosterCard
@@ -593,29 +609,82 @@ export function CatalogView({
         </div>
       )}
 
-      {shouldUseRemote && !loading && !error && pageCount > 1 && (
-        <div className="mt-10 flex items-center justify-center gap-4">
-          <button
-            type="button"
-            disabled={page <= 1}
-            onClick={() => setPage((p) => Math.max(1, p - 1))}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-hairline bg-surface px-4 py-2 text-xs font-medium text-ink disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            <ChevronLeft className="h-4 w-4" aria-hidden="true" />
-            <span>上一页</span>
-          </button>
-          <span className="font-mono text-xs text-ink-muted tabular-nums">
-            {page} / {pageCount}
-          </span>
-          <button
-            type="button"
-            disabled={page >= pageCount}
-            onClick={() => setPage((p) => Math.min(pageCount, p + 1))}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-hairline bg-surface px-4 py-2 text-xs font-medium text-ink disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            <span>下一页</span>
-            <ChevronRight className="h-4 w-4" aria-hidden="true" />
-          </button>
+      {shouldUseRemote && !error && pageCount > 1 && (
+        <div className="mt-10 flex flex-col items-center gap-4">
+          {page < pageCount && (
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => {
+                setAppendMode(true);
+                setPage((p) => Math.min(pageCount, p + 1));
+              }}
+              className="cursor-pointer rounded-lg bg-accent px-8 py-2.5 text-xs font-semibold text-accent-ink transition-opacity hover:opacity-90 disabled:opacity-50"
+            >
+              {loading ? '正在加载更多影片...' : `继续加载更多（第 ${page + 1} / ${pageCount} 页）`}
+            </button>
+          )}
+
+          <div className="flex flex-wrap items-center justify-center gap-3">
+            <button
+              type="button"
+              disabled={page <= 1 || loading}
+              onClick={() => {
+                setAppendMode(false);
+                setPage((p) => Math.max(1, p - 1));
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-hairline bg-surface px-4 py-2 text-xs font-medium text-ink disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+              <span>上一页</span>
+            </button>
+            <span className="font-mono text-xs text-ink-muted tabular-nums">
+              {page} / {pageCount}
+            </span>
+            <button
+              type="button"
+              disabled={page >= pageCount || loading}
+              onClick={() => {
+                setAppendMode(false);
+                setPage((p) => Math.min(pageCount, p + 1));
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-hairline bg-surface px-4 py-2 text-xs font-medium text-ink disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <span>下一页</span>
+              <ChevronRight className="h-4 w-4" aria-hidden="true" />
+            </button>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const target = Math.max(1, Math.min(pageCount, Number(jumpPageInput) || 1));
+                setAppendMode(false);
+                setPage(target);
+                setJumpPageInput('');
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              className="flex items-center gap-1.5 text-xs text-ink-muted"
+            >
+              <span>跳至</span>
+              <input
+                type="number"
+                min={1}
+                max={pageCount}
+                value={jumpPageInput}
+                onChange={(e) => setJumpPageInput(e.target.value)}
+                placeholder={String(page)}
+                className="w-16 rounded-md border border-hairline bg-surface px-2 py-1.5 text-center font-mono text-xs text-ink tabular-nums focus:border-accent focus:outline-none"
+              />
+              <button
+                type="submit"
+                className="cursor-pointer rounded-md border border-hairline bg-surface px-2.5 py-1.5 text-xs font-medium text-ink hover:bg-surface-hover"
+              >
+                前往
+              </button>
+            </form>
+          </div>
         </div>
       )}
     </div>
