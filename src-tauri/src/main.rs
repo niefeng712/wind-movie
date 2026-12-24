@@ -113,9 +113,153 @@ async fn native_fetch_text(url: String) -> Result<String, String> {
     }
 }
 
+fn validate_github_release_url(raw: &str) -> Result<reqwest::Url, String> {
+    let parsed = reqwest::Url::parse(raw.trim()).map_err(|_| "无效的更新链接".to_string())?;
+    if parsed.scheme() != "https" {
+        return Err("更新链接必须使用 https:// 协议".to_string());
+    }
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    if host != "github.com" || !parsed.path().starts_with("/niefeng712/wind-movie/releases/") {
+        return Err("仅允许打开或下载 wind-movie 官方 GitHub Release 资源".to_string());
+    }
+    Ok(parsed)
+}
+
+fn sanitize_installer_name(url: &reqwest::Url) -> Result<String, String> {
+    let raw = url
+        .path_segments()
+        .and_then(|mut s| s.next_back())
+        .unwrap_or("");
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    if cleaned.is_empty() || (!cleaned.ends_with(".exe") && !cleaned.ends_with(".dmg")) {
+        return Err("仅支持直接下载 .exe 或 .dmg 安装包".to_string());
+    }
+    Ok(cleaned)
+}
+
+fn build_download_client(disable_proxy: bool) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(180))
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .user_agent(BROWSER_UA);
+
+    if disable_proxy {
+        builder = builder.no_proxy();
+    }
+
+    builder
+        .build()
+        .map_err(|e| format!("初始化下载客户端失败: {}", format_error_chain(&e)))
+}
+
+async fn download_bytes(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, (bool, String)> {
+    let resp = client
+        .get(url)
+        .header("Accept", "application/octet-stream, */*")
+        .send()
+        .await
+        .map_err(|e| (true, format_error_chain(&e)))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let retryable = matches!(status.as_u16(), 502 | 504);
+        return Err((retryable, format!("HTTP {status}")));
+    }
+
+    let data = resp
+        .bytes()
+        .await
+        .map_err(|e| (false, format!("读取安装包失败: {}", format_error_chain(&e))))?;
+    Ok(data.to_vec())
+}
+
+#[tauri::command]
+async fn download_and_open_installer(url: String) -> Result<String, String> {
+    let parsed = validate_github_release_url(&url)?;
+    let filename = sanitize_installer_name(&parsed)?;
+    let target = parsed.as_str();
+
+    let primary = build_download_client(false)?;
+    let bytes = match download_bytes(&primary, target).await {
+        Ok(data) => data,
+        Err((can_retry_direct, first_err)) => {
+            if !can_retry_direct {
+                return Err(first_err);
+            }
+            let fallback = build_download_client(true)?;
+            download_bytes(&fallback, target)
+                .await
+                .map_err(|(_, direct_err)| {
+                    format!("代理下载失败({first_err})；直连下载也失败({direct_err})")
+                })?
+        }
+    };
+
+    let dest = std::env::temp_dir().join(&filename);
+    std::fs::write(&dest, &bytes).map_err(|e| format!("写入安装包失败: {e}"))?;
+
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new(&dest)
+            .spawn()
+            .map_err(|e| format!("启动安装程序失败: {e}"))?;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&dest)
+            .spawn()
+            .map_err(|e| format!("打开安装包失败: {e}"))?;
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        return Err("当前桌面平台暂不支持自动启动安装程序".to_string());
+    }
+
+    Ok(dest.display().to_string())
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let parsed = validate_github_release_url(&url)?;
+
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", parsed.as_str()])
+            .spawn()
+            .map_err(|e| format!("打开浏览器失败: {e}"))?;
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(parsed.as_str())
+            .spawn()
+            .map_err(|e| format!("打开浏览器失败: {e}"))?;
+        return Ok(());
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        Err("当前系统暂不支持直接打开外部链接".to_string())
+    }
+}
+
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![native_fetch_text])
+        .invoke_handler(tauri::generate_handler![
+            native_fetch_text,
+            download_and_open_installer,
+            open_external_url
+        ])
         .run(tauri::generate_context!())
         .expect("error while running wind-movie desktop app");
 }

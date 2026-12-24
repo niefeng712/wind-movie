@@ -20,8 +20,11 @@ import {
 import {
   fetchAndParseSourceImportUrl,
   isPackagedRuntime,
+  isTauriRuntime,
   parseSourceImportDetailed,
   probeVodSource,
+  tauriDownloadAndInstall,
+  tauriOpenExternalUrl,
 } from '../services/vodAdapter';
 import type { AppSettings, VodSource, VodSourceType } from '../types/movie';
 
@@ -60,9 +63,12 @@ export function SourceManagerView({
 
   const packagedApp = useMemo(() => isPackagedRuntime(), []);
 
+  const isDesktopApp = useMemo(() => isTauriRuntime(), []);
+
   // In-app update check state
   const CURRENT_VERSION = '3.0.3';
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<{
     status: 'latest' | 'available' | 'error';
     latestVersion?: string;
@@ -71,6 +77,17 @@ export function SourceManagerView({
     releasePage?: string;
     error?: string;
   } | null>(null);
+
+  const isVersionNewer = (latest: string, current: string) => {
+    const a = latest.split('.').map((n) => parseInt(n, 10) || 0);
+    const b = current.split('.').map((n) => parseInt(n, 10) || 0);
+    const len = Math.max(a.length, b.length);
+    for (let i = 0; i < len; i += 1) {
+      if ((a[i] || 0) > (b[i] || 0)) return true;
+      if ((a[i] || 0) < (b[i] || 0)) return false;
+    }
+    return false;
+  };
 
   const handleCheckUpdate = async () => {
     setCheckingUpdate(true);
@@ -100,7 +117,7 @@ export function SourceManagerView({
         preferred = assets.find((a) => a.name.endsWith('-setup.exe'))?.browser_download_url || preferred;
       }
 
-      const isNewer = latest && latest !== CURRENT_VERSION;
+      const isNewer = Boolean(latest && isVersionNewer(latest, CURRENT_VERSION));
       setUpdateInfo({
         status: isNewer ? 'available' : 'latest',
         latestVersion: latest || CURRENT_VERSION,
@@ -116,6 +133,35 @@ export function SourceManagerView({
     } finally {
       setCheckingUpdate(false);
     }
+  };
+
+  const handleInstallUpdate = async (downloadUrl: string) => {
+    if (!isDesktopApp) {
+      window.location.href = downloadUrl;
+      return;
+    }
+    setInstallingUpdate(true);
+    try {
+      const savedPath = await tauriDownloadAndInstall(downloadUrl);
+      flash('ok', `安装包已下载并启动：${savedPath}（覆盖安装保留全部本地数据）`);
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : '下载安装包失败，请点击查看全部平台发布');
+    } finally {
+      setInstallingUpdate(false);
+    }
+  };
+
+  const handleOpenReleasePage = async (url: string) => {
+    if (isDesktopApp) {
+      try {
+        await tauriOpenExternalUrl(url);
+        return;
+      } catch (err) {
+        flash('err', err instanceof Error ? err.message : '打开浏览器失败');
+        return;
+      }
+    }
+    window.open(url, '_blank', 'noopener,noreferrer');
   };
 
   // Add source form
@@ -911,25 +957,30 @@ export function SourceManagerView({
                 )}
                 <div className="flex flex-wrap items-center gap-3">
                   {updateInfo.downloadUrl && (
-                    <a
-                      href={updateInfo.downloadUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-4 py-2 font-semibold text-accent-ink hover:opacity-90"
+                    <button
+                      type="button"
+                      disabled={installingUpdate}
+                      onClick={() => handleInstallUpdate(updateInfo.downloadUrl!)}
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-accent px-4 py-2 font-semibold text-accent-ink hover:opacity-90 disabled:opacity-50"
                     >
                       <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>获取当前平台更新包</span>
-                    </a>
+                      <span>
+                        {installingUpdate
+                          ? '正在下载并启动安装...'
+                          : isDesktopApp
+                            ? '一键下载并安装更新'
+                            : '获取当前平台更新包'}
+                      </span>
+                    </button>
                   )}
                   {updateInfo.releasePage && (
-                    <a
-                      href={updateInfo.releasePage}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="rounded-lg border border-hairline px-3.5 py-2 text-ink hover:bg-surface-hover"
+                    <button
+                      type="button"
+                      onClick={() => handleOpenReleasePage(updateInfo.releasePage!)}
+                      className="cursor-pointer rounded-lg border border-hairline px-3.5 py-2 text-ink hover:bg-surface-hover"
                     >
                       查看全部平台发布
-                    </a>
+                    </button>
                   )}
                 </div>
               </div>

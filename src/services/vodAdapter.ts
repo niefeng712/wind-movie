@@ -208,6 +208,48 @@ async function tauriNativeGetText(url: string): Promise<string> {
   throw new Error('桌面端原生请求通道未就绪');
 }
 
+export async function tauriDownloadAndInstall(url: string): Promise<string> {
+  const w = window as unknown as {
+    __TAURI__?: {
+      core?: {
+        invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+      };
+    };
+    __TAURI_INTERNALS__?: {
+      invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+    };
+  };
+  if (typeof w.__TAURI__?.core?.invoke === 'function') {
+    return w.__TAURI__.core.invoke<string>('download_and_open_installer', { url });
+  }
+  if (typeof w.__TAURI_INTERNALS__?.invoke === 'function') {
+    return w.__TAURI_INTERNALS__.invoke<string>('download_and_open_installer', { url });
+  }
+  throw new Error('当前版本不支持一键安装，请打开下载页覆盖安装');
+}
+
+export async function tauriOpenExternalUrl(url: string): Promise<void> {
+  const w = window as unknown as {
+    __TAURI__?: {
+      core?: {
+        invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+      };
+    };
+    __TAURI_INTERNALS__?: {
+      invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+    };
+  };
+  if (typeof w.__TAURI__?.core?.invoke === 'function') {
+    await w.__TAURI__.core.invoke<void>('open_external_url', { url });
+    return;
+  }
+  if (typeof w.__TAURI_INTERNALS__?.invoke === 'function') {
+    await w.__TAURI_INTERNALS__.invoke<void>('open_external_url', { url });
+    return;
+  }
+  throw new Error('无法调用系统浏览器打开链接');
+}
+
 function parseMacCmsJsonText(rawText: string): MacCmsApiPayload {
   const cleaned = rawText.replace(/^\uFEFF/, '').trim();
   if (cleaned.startsWith('<')) {

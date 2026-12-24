@@ -40,6 +40,8 @@ import {
   dedupeMediaItems,
   fetchAggregatedMacCmsCatalog,
   isRealMacCmsSource,
+  isTauriRuntime,
+  tauriDownloadAndInstall,
 } from './services/vodAdapter';
 import type {
   AppSettings,
@@ -96,6 +98,55 @@ export default function App() {
   useEffect(() => saveSearchHistory(searchHistory), [searchHistory]);
   useEffect(() => saveSkipConfigs(skipConfigs), [skipConfigs]);
   useEffect(() => saveDanmaku(danmakuNotes), [danmakuNotes]);
+
+  // Auto-check for desktop updates once on startup
+  const [autoUpdate, setAutoUpdate] = useState<{
+    version: string;
+    downloadUrl: string;
+  } | null>(null);
+  const [autoUpdating, setAutoUpdating] = useState(false);
+  const [autoUpdateErr, setAutoUpdateErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const currentVersion = '3.0.3';
+    const isNewer = (latest: string, current: string) => {
+      const a = latest.split('.').map((n) => parseInt(n, 10) || 0);
+      const b = current.split('.').map((n) => parseInt(n, 10) || 0);
+      for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
+        if ((a[i] || 0) > (b[i] || 0)) return true;
+        if ((a[i] || 0) < (b[i] || 0)) return false;
+      }
+      return false;
+    };
+    const controller = new AbortController();
+    fetch('https://api.github.com/repos/niefeng712/wind-movie/releases/latest', {
+      signal: controller.signal,
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then(
+        (
+          data: {
+            tag_name?: string;
+            assets?: { name: string; browser_download_url: string }[];
+          } | null
+        ) => {
+          if (!data || controller.signal.aborted) return;
+          const latest = (data.tag_name || '').replace(/^v/i, '').trim();
+          if (!latest || !isNewer(latest, currentVersion)) return;
+          const assets = Array.isArray(data.assets) ? data.assets : [];
+          const ua = navigator.userAgent.toLowerCase();
+          const url = ua.includes('mac')
+            ? assets.find((a) => a.name.endsWith('.dmg'))?.browser_download_url
+            : assets.find((a) => a.name.endsWith('-setup.exe'))?.browser_download_url;
+          if (url) setAutoUpdate({ version: latest, downloadUrl: url });
+        }
+      )
+      .catch(() => {
+        // Silent ignore on startup check failure
+      });
+    return () => controller.abort();
+  }, []);
 
   // Global keyboard shortcuts for search
   useEffect(() => {
@@ -367,6 +418,45 @@ export default function App() {
         onNavigate={navigate}
         onOpenSearch={() => setSearchOpen(true)}
       />
+
+      {autoUpdate && (
+        <div className="border-b border-accent/30 bg-accent/10 px-5 py-2 text-xs">
+          <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-2">
+            <span className="font-medium text-ink tabular-nums">
+              发现新版本 v{autoUpdate.version}
+              {autoUpdateErr ? ` · ${autoUpdateErr}` : ' · 覆盖安装保留全部本地数据'}
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={autoUpdating}
+                onClick={async () => {
+                  setAutoUpdating(true);
+                  setAutoUpdateErr(null);
+                  try {
+                    await tauriDownloadAndInstall(autoUpdate.downloadUrl);
+                    setAutoUpdate(null);
+                  } catch (err) {
+                    setAutoUpdateErr(err instanceof Error ? err.message : '更新失败');
+                  } finally {
+                    setAutoUpdating(false);
+                  }
+                }}
+                className="cursor-pointer rounded-md bg-accent px-3 py-1 font-semibold text-accent-ink hover:opacity-90 disabled:opacity-50"
+              >
+                {autoUpdating ? '正在下载安装...' : '一键更新'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setAutoUpdate(null)}
+                className="cursor-pointer px-2 py-1 text-ink-muted hover:text-ink"
+              >
+                忽略
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <main className="flex-1">
         {view === 'discover' && (
