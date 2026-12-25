@@ -11,7 +11,6 @@ import { PosterCard } from './components/PosterCard';
 import { SearchModal } from './components/SearchModal';
 import { SourceManagerView } from './components/SourceManagerView';
 import {
-  CURATED_CATALOG,
   DEFAULT_GENRES,
   DEFAULT_SETTINGS,
   DEFAULT_SOURCES,
@@ -37,7 +36,6 @@ import {
   type BackupPayload,
 } from './services/storage';
 import {
-  dedupeMediaItems,
   clearCatalogPageCache,
   fetchAggregatedMacCmsCatalog,
   isRealMacCmsSource,
@@ -127,45 +125,40 @@ export default function App() {
     () => sources.filter(isRealMacCmsSource),
     [sources]
   );
-  const [discoverRemoteItems, setDiscoverRemoteItems] = useState<MediaItem[]>([]);
-  const [discoverLoading, setDiscoverLoading] = useState(false);
-  const [discoverError, setDiscoverError] = useState<string | null>(null);
+  const [discover, setDiscover] = useState<{
+    sources: VodSource[];
+    items: MediaItem[];
+    error?: string;
+  } | null>(null);
   const [discoverRefreshTick, setDiscoverRefreshTick] = useState(0);
 
   useEffect(() => {
-    if (macCmsSources.length === 0) {
-      setDiscoverRemoteItems([]);
-      setDiscoverError(null);
-      setDiscoverLoading(false);
-      return;
-    }
+    if (macCmsSources.length === 0) return;
     const controller = new AbortController();
-    setDiscoverLoading(true);
-    setDiscoverError(null);
-    fetchAggregatedMacCmsCatalog(macCmsSources, 1, controller.signal)
-      .then((res) => {
-        if (!controller.signal.aborted) setDiscoverRemoteItems(dedupeMediaItems(res.items));
-      })
+    const showItems = (items: MediaItem[]) => {
+      if (!controller.signal.aborted) setDiscover({ sources: macCmsSources, items });
+    };
+    fetchAggregatedMacCmsCatalog(macCmsSources, 1, controller.signal, { onFirstItems: showItems })
+      .then((res) => showItems(res.items))
       .catch((err) => {
         if (controller.signal.aborted) return;
-        setDiscoverError(err instanceof Error ? err.message : '读取导入源失败');
-        setDiscoverRemoteItems([]);
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setDiscoverLoading(false);
+        setDiscover({
+          sources: macCmsSources,
+          items: [],
+          error: err instanceof Error && err.message ? err.message : '读取导入源失败',
+        });
       });
     return () => controller.abort();
   }, [macCmsSources, discoverRefreshTick]);
 
-  const usingRemoteDiscover = macCmsSources.length > 0 && discoverRemoteItems.length > 0;
-  const discoverPool = usingRemoteDiscover ? discoverRemoteItems : CURATED_CATALOG;
-
-  const featuredItems = useMemo(() => {
-    if (usingRemoteDiscover) {
-      return discoverRemoteItems.slice(0, 4);
-    }
-    return CURATED_CATALOG.filter((i) => i.featured);
-  }, [usingRemoteDiscover, discoverRemoteItems]);
+  // Ignore the previous source selection immediately, even before effect cleanup.
+  const currentDiscover = discover?.sources === macCmsSources ? discover : null;
+  const discoverPool = currentDiscover?.items ?? [];
+  const discoverSourceNames = Array.from(new Set(discoverPool.map((item) => item.sourceName))).join('、');
+  const featuredItems = discoverPool.slice(0, 4);
+  const discoverHistory = history.filter((entry) =>
+    entry.mediaSnapshot && macCmsSources.some((source) => source.id === entry.sourceId)
+  ).slice(0, 4);
 
   useEffect(() => {
     if (heroIndex >= featuredItems.length) {
@@ -356,11 +349,6 @@ export default function App() {
     setDanmakuNotes([]);
   }, []);
 
-  const enabledSourceCount = useMemo(
-    () => sources.filter((s) => s.enabled).length,
-    [sources]
-  );
-
   return (
     <div className="flex min-h-screen flex-col bg-canvas text-ink">
       <Navbar
@@ -383,8 +371,45 @@ export default function App() {
             />
 
             <div className="mx-auto max-w-[1440px] space-y-14 px-5 py-12 sm:px-8">
+              {discoverPool.length === 0 && (
+                <section className="flex min-h-64 flex-col items-center justify-center gap-4 px-5 text-center">
+                  <h2 role={currentDiscover?.error ? 'alert' : 'status'} className="font-display text-2xl font-bold text-ink">
+                    {macCmsSources.length === 0
+                      ? '暂无启用的苹果 CMS 源'
+                      : !currentDiscover
+                        ? '正在连接导入源…'
+                        : currentDiscover.error ? '连接导入源失败' : '导入源暂无影片'}
+                  </h2>
+                  {currentDiscover?.error && (
+                    <p className="max-w-full break-all text-sm text-ink-muted">{currentDiscover.error}</p>
+                  )}
+                  <div className="flex items-center gap-3">
+                    {currentDiscover && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          clearCatalogPageCache();
+                          setDiscover(null);
+                          setDiscoverRefreshTick((t) => t + 1);
+                        }}
+                        className="cursor-pointer rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-accent-ink hover:opacity-90"
+                      >
+                        重试连接
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => navigate('sources')}
+                      className="cursor-pointer rounded-lg border border-hairline bg-surface px-4 py-2 text-sm font-medium text-ink hover:bg-surface-hover"
+                    >
+                      {macCmsSources.length === 0 ? '导入或启用数据源' : '前往源管理'}
+                    </button>
+                  </div>
+                </section>
+              )}
+
               {/* Continue Watching */}
-              {history.length > 0 && (
+              {discoverHistory.length > 0 && (
                 <section>
                   <div className="mb-5 flex items-end justify-between">
                     <h2 className="font-display text-2xl font-bold tracking-tight text-ink">
@@ -401,10 +426,8 @@ export default function App() {
                   </div>
 
                   <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                    {history.slice(0, 4).map((h) => {
-                      const media =
-                        h.mediaSnapshot ||
-                        CURATED_CATALOG.find((c) => c.id === h.mediaId);
+                    {discoverHistory.map((h) => {
+                      const media = h.mediaSnapshot;
                       if (!media) return null;
                       const pct =
                         h.duration > 0
@@ -452,113 +475,63 @@ export default function App() {
                 </section>
               )}
 
-              {/* Primary Curated / Imported Shelf */}
-              <section>
-                {macCmsSources.length > 0 && discoverError && !usingRemoteDiscover && (
-                  <div
-                    role="alert"
-                    className="mb-6 flex flex-col justify-between gap-4 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3.5 text-xs sm:flex-row sm:items-center"
-                  >
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <p className="font-semibold text-rose-600 dark:text-rose-300">
-                        连接导入源失败，暂显示内置演示影片
-                      </p>
-                      <p className="break-all text-rose-600/90 dark:text-rose-200/80">
-                        {discoverError}
+              {/* Imported shelf */}
+              {discoverPool.length > 0 && (
+                <section>
+                  <div className="mb-6 flex items-end justify-between gap-4">
+                    <div>
+                      <h2 className="font-display text-2xl font-bold tracking-tight text-ink">
+                        最新上架
+                      </h2>
+                      <p className="mt-1 text-xs text-ink-muted tabular-nums">
+                        数据来源：{discoverSourceNames} · 已加载 {discoverPool.length} 部影片
                       </p>
                     </div>
-                    <div className="flex shrink-0 items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => { clearCatalogPageCache(); setDiscoverRefreshTick((t) => t + 1); }}
-                        className="cursor-pointer rounded-lg bg-accent px-3.5 py-1.5 font-semibold text-accent-ink hover:opacity-90"
-                      >
-                        重试连接
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => navigate('sources')}
-                        className="cursor-pointer rounded-lg border border-hairline bg-surface px-3.5 py-1.5 font-medium text-ink hover:bg-surface-hover"
-                      >
-                        前往源管理测速
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                <div className="mb-6 flex items-end justify-between gap-4">
-                  <div>
-                    <h2 className="font-display text-2xl font-bold tracking-tight text-ink">
-                      {usingRemoteDiscover ? '最新上架' : '本周精选'}
-                    </h2>
-                    <p className="mt-1 text-xs text-ink-muted tabular-nums">
-                      {usingRemoteDiscover
-                        ? `数据来源：${macCmsSources.map((s) => s.name).join('、')} · 已加载 ${discoverRemoteItems.length} 部影片`
-                        : discoverLoading
-                          ? `正在从 ${macCmsSources.map((s) => s.name).join('、')} 加载最新影片...`
-                          : discoverError
-                            ? `读取导入源失败（${discoverError}），暂显示内置演示影片`
-                            : '内置多线路高清 HLS 影片，导入苹果CMS源后将自动切换为你的源数据'}
-                    </p>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-3">
-                    {discoverError && (
-                      <button
-                        type="button"
-                        onClick={() => { clearCatalogPageCache(); setDiscoverRefreshTick((t) => t + 1); }}
-                        className="cursor-pointer text-xs font-medium text-accent hover:underline"
-                      >
-                        重试
-                      </button>
-                    )}
                     <button
                       type="button"
                       onClick={() => navigate('catalog')}
-                      className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-ink-muted transition-colors hover:text-accent"
+                      className="inline-flex shrink-0 cursor-pointer items-center gap-1 text-xs font-medium text-ink-muted transition-colors hover:text-accent"
                     >
                       <span>进入片库</span>
                       <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
                     </button>
                   </div>
-                </div>
-
-                <div className="grid grid-cols-2 gap-x-5 gap-y-8 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-                  {discoverPool.slice(0, usingRemoteDiscover ? 10 : 5).map((item) => {
-                    const h = historyMap.get(item.id);
-                    const pct =
-                      h && h.duration > 0 ? (h.currentTime / h.duration) * 100 : undefined;
-                    return (
-                      <PosterCard
-                        key={item.id}
-                        item={item}
-                        progressPercent={pct}
-                        onPlay={(m) => handlePlay(m)}
-                        onOpenDetail={(m) => setDetailItem(m)}
-                      />
-                    );
-                  })}
-                </div>
-              </section>
+                  <div className="grid grid-cols-2 gap-x-5 gap-y-8 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+                    {discoverPool.slice(0, 10).map((item) => {
+                      const h = historyMap.get(item.id);
+                      const pct =
+                        h && h.duration > 0 ? (h.currentTime / h.duration) * 100 : undefined;
+                      return (
+                        <PosterCard
+                          key={item.id}
+                          item={item}
+                          progressPercent={pct}
+                          onPlay={(m) => handlePlay(m)}
+                          onOpenDetail={(m) => setDetailItem(m)}
+                        />
+                      );
+                    })}
+                  </div>
+                </section>
+              )}
 
               {/* Secondary Shelf */}
-              {discoverPool.length > (usingRemoteDiscover ? 10 : 5) && (
+              {discoverPool.length > 10 && (
                 <section>
                   <div className="mb-6 flex items-end justify-between">
                     <div>
                       <h2 className="font-display text-2xl font-bold tracking-tight text-ink">
-                        {usingRemoteDiscover ? '更多推荐' : '剧集与典藏短片'}
+                        更多推荐
                       </h2>
                       <p className="mt-1 text-xs text-ink-muted">
-                        {usingRemoteDiscover
-                          ? `来自 ${macCmsSources.map((s) => s.name).join('、')} 的更多影片`
-                          : '可体验选集正倒序切换、自动连播、片头片尾跳过与本地弹幕笔记'}
+                        来自 {discoverSourceNames} 的更多影片
                       </p>
                     </div>
                   </div>
 
                   <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
                     {discoverPool
-                      .slice(usingRemoteDiscover ? 10 : 5, usingRemoteDiscover ? 19 : undefined)
+                      .slice(10, 19)
                       .map((item) => {
                         const h = historyMap.get(item.id);
                         return (
@@ -617,7 +590,7 @@ export default function App() {
                     自定义 VOD 与扩展源管理
                   </h2>
                   <p className="mt-2 text-sm leading-relaxed text-ink-muted">
-                    基于原小猫影视核心思路重构升级：支持 Windows / macOS / Android / iOS 四端自动打包发布，默认直连播放无需 VPN，网页端遇到跨域限制时可一键切换内置跨域中转，并支持实时延迟测速、并发容错搜索与配置备份。当前已启用 {enabledSourceCount} 个数据源。
+                    发现页已启用 {macCmsSources.length} 个苹果 CMS 源。可在源管理中导入、启用或测试数据源。
                   </p>
                 </div>
                 <div className="shrink-0">

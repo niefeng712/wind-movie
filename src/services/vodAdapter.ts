@@ -898,7 +898,7 @@ export async function fetchAggregatedMacCmsCatalog(
   macCmsSources: VodSource[],
   page = 1,
   signal?: AbortSignal,
-  filterOptions?: { channel?: string; genre?: string }
+  filterOptions?: { channel?: string; genre?: string; onFirstItems?: (items: MediaItem[]) => void }
 ): Promise<AggregatedCatalogResult> {
   if (macCmsSources.length === 0) {
     return {
@@ -954,10 +954,19 @@ export async function fetchAggregatedMacCmsCatalog(
     allMatchedChannel = false;
     allMatchedGenre = false;
     // Home feed: pull 2 consecutive pages per source in parallel (~40 items per source)
+    let onFirstItems = filterOptions?.onFirstItems;
     macCmsSources.forEach((src) => {
       const p1 = (page - 1) * 2 + 1;
       const p2 = p1 + 1;
-      requests.push(fetchRemoteCatalog(src, { page: p1 }, signal));
+      const firstPage = fetchRemoteCatalog(src, { page: p1 }, signal);
+      // Preview the first non-empty front page without waiting for slower sources or page 2.
+      requests.push(onFirstItems ? firstPage.then((result) => {
+        if (onFirstItems && result.items.length && !signal?.aborted) {
+          onFirstItems(dedupeMediaItems(result.items));
+          onFirstItems = undefined;
+        }
+        return result;
+      }) : firstPage);
       metas.push({ sourceId: src.id, sourceName: src.name });
       requests.push(fetchRemoteCatalog(src, { page: p2 }, signal));
       metas.push({ sourceId: src.id, sourceName: src.name });
