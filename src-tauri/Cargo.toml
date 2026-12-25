@@ -1,6 +1,6 @@
 [package]
 name = "wind-movie"
-version = "3.0.7"
+version = "3.0.8"
 description = "風的影视屋 · 跨平台影视聚合播放器"
 authors = ["niefeng712"]
 edition = "2021"
@@ -12,4 +12,4 @@ tauri-build = { version = "2", features = [] }
 serde_json = "1"
 tauri-plugin-updater = "2"
 tauri = { version = "2", features = [] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "system-proxy", "http2", "gzip", "charset"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "native-tls", "system-proxy", "socks", "http2", "gzip", "deflate", "brotli", "charset"] }

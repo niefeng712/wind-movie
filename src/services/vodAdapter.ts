@@ -279,6 +279,20 @@ function parseMacCmsJsonText(rawText: string): MacCmsApiPayload {
   return JSON.parse(cleaned) as MacCmsApiPayload;
 }
 
+function redactDiagnostic(raw: string): string {
+  return raw
+    .replace(/https?:\/\/[^\s"'<>]+/gi, (match) => {
+      try {
+        return new URL(match).hostname;
+      } catch {
+        return '[地址]';
+      }
+    })
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 180);
+}
+
 async function readClientText(url: string, signal?: AbortSignal): Promise<string> {
   if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
   const controller = new AbortController();
@@ -296,20 +310,55 @@ async function readClientText(url: string, signal?: AbortSignal): Promise<string
     }, 30000);
   });
   try {
-    const request = isTauriRuntime() ? tauriNativeGetText(url) :
-      fetch(url, { signal: controller.signal }).then(response => {
+    let text: string;
+    if (isTauriRuntime()) {
+      try {
+        text = await Promise.race([tauriNativeGetText(url), stopped]);
+      } catch (nativeErr) {
+        if (nativeErr instanceof DOMException && nativeErr.name === 'AbortError') {
+          throw nativeErr;
+        }
+        // Fallback: try Chromium WebView2 fetch directly (uses OS WinHTTP/PAC/TLS stack
+        // and succeeds when APIs allow CORS or Cloudflare blocks Rust TLS fingerprints).
+        try {
+          const fallbackReq = fetch(url, { signal: controller.signal }).then(async (res) => {
+            if (!res.ok) return '';
+            return res.text();
+          });
+          const fallbackText = await Promise.race([fallbackReq, stopped]);
+          if (fallbackText.trim() && !/^\s*</.test(fallbackText)) {
+            return fallbackText;
+          }
+        } catch (fallbackErr) {
+          if (fallbackErr instanceof DOMException && fallbackErr.name === 'AbortError') {
+            throw fallbackErr;
+          }
+          // Ignore WebView CORS/network failure and surface the detailed native error below.
+        }
+        throw nativeErr;
+      }
+    } else {
+      const request = fetch(url, { signal: controller.signal }).then((response) => {
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         return response.text();
       });
-    const text = await Promise.race([request, stopped]);
+      text = await Promise.race([request, stopped]);
+    }
     if (!text.trim() || /^\s*</.test(text)) throw new Error('源未返回有效数据，请检查接口地址及格式');
     return text;
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') throw error;
-    const message = error instanceof Error ? error.message : String(error);
-    const status = message.match(/\bHTTP (\d{3})\b/);
+    const rawMessage = error instanceof Error ? error.message : String(error);
+    const cleaned = redactDiagnostic(rawMessage);
+    if (cleaned.startsWith('源未返回') || cleaned === '源请求超时') throw error;
+    if (cleaned.includes('代理:') || cleaned.includes('直连:') || cleaned.includes('系统TLS')) {
+      throw new Error(`源连接失败（${cleaned}）`);
+    }
+    const status = cleaned.match(/\bHTTP (\d{3})\b/);
     if (status) throw new Error(`源请求失败：${status[0]}`);
-    if (message.startsWith('源未返回') || message === '源请求超时') throw error;
+    if (cleaned && !/^(TypeError|Failed to fetch|Load failed)/i.test(cleaned)) {
+      throw new Error(`源连接失败（${cleaned}）`);
+    }
     throw new Error('源连接失败，请检查网络或接口地址');
   } finally {
     clearTimeout(timer);

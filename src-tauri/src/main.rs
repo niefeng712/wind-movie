@@ -22,9 +22,15 @@ fn format_error_chain(err: &(dyn Error + 'static)) -> String {
     parts.join(" -> ")
 }
 
-fn build_client(disable_proxy: bool, timeout_secs: u64) -> Result<reqwest::Client, String> {
+fn build_client_with_options(
+    disable_proxy: bool,
+    timeout_secs: u64,
+    connect_secs: u64,
+    native_tls: bool,
+    http1_only: bool,
+) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(8))
+        .connect_timeout(Duration::from_secs(connect_secs))
         .timeout(Duration::from_secs(timeout_secs))
         .redirect(reqwest::redirect::Policy::limited(6))
         .user_agent(BROWSER_UA);
@@ -32,26 +38,47 @@ fn build_client(disable_proxy: bool, timeout_secs: u64) -> Result<reqwest::Clien
     if disable_proxy {
         builder = builder.no_proxy();
     }
+    if native_tls {
+        builder = builder.use_native_tls();
+    } else {
+        builder = builder.use_rustls_tls();
+    }
+    if http1_only {
+        builder = builder.http1_only();
+    }
 
     builder
         .build()
         .map_err(|e| format!("初始化请求客户端失败: {}", format_error_chain(&e)))
 }
 
-fn proxy_client() -> Result<&'static reqwest::Client, String> {
-    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| build_client(false, 15))
-        .as_ref()
-        .map_err(|e| e.clone())
+fn build_client(disable_proxy: bool, timeout_secs: u64) -> Result<reqwest::Client, String> {
+    build_client_with_options(disable_proxy, timeout_secs, 8, false, false)
 }
 
-fn direct_client() -> Result<&'static reqwest::Client, String> {
+fn proxy_client(refresh: bool) -> Result<reqwest::Client, String> {
+    // Re-read Windows/macOS system proxy settings periodically (and immediately on retry)
+    // so toggling a proxy ON/OFF while the app is open takes effect without restarting.
+    static CLIENT: std::sync::Mutex<Option<(std::time::Instant, reqwest::Client)>> =
+        std::sync::Mutex::new(None);
+    let mut slot = CLIENT.lock().map_err(|_| "请求客户端不可用".to_string())?;
+    if !refresh {
+        if let Some((created_at, client)) = slot.as_ref() {
+            if created_at.elapsed() < Duration::from_secs(3) {
+                return Ok(client.clone());
+            }
+        }
+    }
+    let client = build_client_with_options(false, 9, 5, false, false)?;
+    *slot = Some((std::time::Instant::now(), client.clone()));
+    Ok(client)
+}
+
+fn direct_client() -> Result<reqwest::Client, String> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     CLIENT
-        .get_or_init(|| build_client(true, 15))
-        .as_ref()
-        .map_err(|e| e.clone())
+        .get_or_init(|| build_client_with_options(true, 9, 5, false, false))
+        .clone()
 }
 
 fn media_proxy_client(refresh: bool) -> Result<reqwest::Client, String> {
@@ -86,30 +113,85 @@ fn origin_referer(target: &str) -> Option<String> {
     })
 }
 
-async fn send_get(client: &reqwest::Client, target: &str) -> Result<String, (bool, String)> {
+fn format_reqwest_error(err: &reqwest::Error) -> String {
+    let clean = err.to_string();
+    // Strip URL query strings if present in error text
+    let summary = if err.is_timeout() {
+        "超时".to_string()
+    } else if err.is_connect() {
+        let lower = clean.to_ascii_lowercase();
+        if lower.contains("dns") || lower.contains("failed to lookup") || lower.contains("no such host") {
+            "DNS解析失败".to_string()
+        } else if lower.contains("certificate") || lower.contains("tls") || lower.contains("ssl") || lower.contains("handshake") {
+            "TLS握手/证书失败".to_string()
+        } else if lower.contains("refused") {
+            "连接被拒绝".to_string()
+        } else if lower.contains("reset") {
+            "连接被重置".to_string()
+        } else {
+            "网络连接失败".to_string()
+        }
+    } else {
+        let lower = clean.to_ascii_lowercase();
+        if lower.contains("certificate") || lower.contains("tls") || lower.contains("ssl") || lower.contains("handshake") {
+            "TLS握手/证书失败".to_string()
+        } else if lower.contains("decode") || lower.contains("decompress") {
+            "响应解压失败".to_string()
+        } else if lower.contains("redirect") {
+            "重定向过多".to_string()
+        } else {
+            let short = clean.split(" for url ").next().unwrap_or(&clean).trim();
+            short.chars().take(60).collect()
+        }
+    };
+    summary
+}
+
+fn is_retryable_status(code: u16) -> bool {
+    matches!(code, 403 | 404 | 408 | 429 | 500 | 502 | 503 | 504 | 520..=526)
+}
+
+async fn send_get(
+    client: &reqwest::Client,
+    target: &str,
+    send_referer: bool,
+) -> Result<String, (bool, String)> {
     let mut req = client
         .get(target)
         .header("Accept", "application/json, text/plain, */*")
         .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
 
-    if let Some(referer) = origin_referer(target) {
-        req = req.header("Referer", referer);
+    if send_referer {
+        if let Some(referer) = origin_referer(target) {
+            req = req.header("Referer", referer);
+        }
     }
 
     let resp = req
         .send()
         .await
-        .map_err(|e| (true, format_error_chain(&e)))?;
+        .map_err(|e| (true, format_reqwest_error(&e)))?;
 
     let status = resp.status();
     if !status.is_success() {
-        let retryable_proxy_status = matches!(status.as_u16(), 502 | 504);
-        return Err((retryable_proxy_status, format!("HTTP {status}")));
+        return Err((
+            is_retryable_status(status.as_u16()),
+            format!("HTTP {}", status.as_u16()),
+        ));
     }
 
-    resp.text()
+    let text = resp
+        .text()
         .await
-        .map_err(|e| (false, format!("读取响应内容失败: {}", format_error_chain(&e))))
+        .map_err(|e| (true, format!("读取响应失败({})", format_reqwest_error(&e))))?;
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    if trimmed.is_empty() {
+        return Err((true, "返回空内容".to_string()));
+    }
+    if trimmed.starts_with('<') {
+        return Err((true, "返回了网页HTML(可能被拦截或接口有误)".to_string()));
+    }
+    Ok(text)
 }
 
 #[tauri::command]
@@ -119,27 +201,88 @@ async fn native_fetch_text(url: String) -> Result<String, String> {
         return Err("仅支持 http 或 https 协议".to_string());
     }
 
-    // API endpoints (e.g. Cloudflare-fronted MacCMS sites): try system proxy first, then direct
-    let primary = proxy_client()?;
-    match send_get(primary, trimmed).await {
-        Ok(text) => Ok(text),
-        Err((can_retry_direct, first_err)) => {
-            if !can_retry_direct {
-                return Err(first_err);
+    let deadline = std::time::Instant::now() + Duration::from_secs(24);
+    let mut attempts: Vec<String> = Vec::with_capacity(4);
+    let mut last_http: Option<String> = None;
+
+    // 1. Fresh system proxy + rustls + HTTP/2
+    if let Ok(client) = proxy_client(false) {
+        match send_get(&client, trimmed, true).await {
+            Ok(text) => return Ok(text),
+            Err((retryable, err)) => {
+                if err.starts_with("HTTP ") {
+                    last_http = Some(err.clone());
+                }
+                attempts.push(format!("代理:{err}"));
+                if !retryable {
+                    return Err(attempts.join("；"));
+                }
             }
-            let fallback = direct_client()?;
-            match send_get(fallback, trimmed).await {
-                Ok(text) => Ok(text),
-                Err((_, direct_err)) => {
-                    if first_err == direct_err {
-                        Err(format!("请求失败: {first_err}"))
-                    } else {
-                        Err(format!("代理请求失败({first_err})；直连重试也失败({direct_err})"))
+        }
+    }
+
+    // 2. Direct (.no_proxy()) + rustls + HTTP/2
+    if std::time::Instant::now() < deadline {
+        if let Ok(client) = direct_client() {
+            match send_get(&client, trimmed, true).await {
+                Ok(text) => return Ok(text),
+                Err((retryable, err)) => {
+                    if err.starts_with("HTTP ") {
+                        last_http = Some(err.clone());
+                    }
+                    attempts.push(format!("直连:{err}"));
+                    if !retryable {
+                        return Err(attempts.join("；"));
                     }
                 }
             }
         }
     }
+
+    // 3. Fresh system proxy + OS native TLS (Windows Schannel / macOS SecureTransport) + HTTP/1.1 + no Referer
+    let remain = deadline.saturating_duration_since(std::time::Instant::now());
+    if remain > Duration::from_secs(2) {
+        let secs = remain.as_secs().clamp(3, 7);
+        if let Ok(client) = build_client_with_options(false, secs, secs.min(4), true, true) {
+            match send_get(&client, trimmed, false).await {
+                Ok(text) => return Ok(text),
+                Err((_, err)) => {
+                    if err.starts_with("HTTP ") {
+                        last_http = Some(err.clone());
+                    }
+                    attempts.push(format!("系统TLS代理:{err}"));
+                }
+            }
+        }
+    }
+
+    // 4. Direct + OS native TLS + HTTP/1.1 + no Referer
+    let remain = deadline.saturating_duration_since(std::time::Instant::now());
+    if remain > Duration::from_secs(2) {
+        let secs = remain.as_secs().clamp(3, 7);
+        if let Ok(client) = build_client_with_options(true, secs, secs.min(4), true, true) {
+            match send_get(&client, trimmed, false).await {
+                Ok(text) => return Ok(text),
+                Err((_, err)) => {
+                    if err.starts_with("HTTP ") {
+                        last_http = Some(err.clone());
+                    }
+                    attempts.push(format!("系统TLS直连:{err}"));
+                }
+            }
+        }
+    }
+
+    if attempts.is_empty() {
+        return Err("请求客户端初始化失败".to_string());
+    }
+    let detail = attempts.join("；");
+    if let Some(http) = last_http {
+        if attempts.iter().all(|a| a.contains(&http)) {
+            return Err(http);
+        }
+    }
+    Err(detail)
 }
 
 // ---------------------------------------------------------------------------
