@@ -168,9 +168,9 @@ export function isTauriRuntime(): boolean {
   const w = window as unknown as Record<string, unknown>;
   return Boolean(
     w.__TAURI_INTERNALS__ ||
-      w.__TAURI__ ||
-      window.location.protocol === 'tauri:' ||
-      window.location.hostname === 'tauri.localhost'
+    w.__TAURI__ ||
+    window.location.protocol === 'tauri:' ||
+    window.location.hostname === 'tauri.localhost'
   );
 }
 
@@ -206,26 +206,6 @@ async function tauriNativeGetText(url: string): Promise<string> {
     return w.__TAURI_INTERNALS__.invoke<string>('native_fetch_text', { url });
   }
   throw new Error('桌面端原生请求通道未就绪');
-}
-
-export async function tauriDownloadAndInstall(url: string): Promise<string> {
-  const w = window as unknown as {
-    __TAURI__?: {
-      core?: {
-        invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
-      };
-    };
-    __TAURI_INTERNALS__?: {
-      invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
-    };
-  };
-  if (typeof w.__TAURI__?.core?.invoke === 'function') {
-    return w.__TAURI__.core.invoke<string>('download_and_open_installer', { url });
-  }
-  if (typeof w.__TAURI_INTERNALS__?.invoke === 'function') {
-    return w.__TAURI_INTERNALS__.invoke<string>('download_and_open_installer', { url });
-  }
-  throw new Error('当前版本不支持一键安装，请打开下载页覆盖安装');
 }
 
 export async function tauriOpenExternalUrl(url: string): Promise<void> {
@@ -299,24 +279,50 @@ function parseMacCmsJsonText(rawText: string): MacCmsApiPayload {
   return JSON.parse(cleaned) as MacCmsApiPayload;
 }
 
+async function readClientText(url: string, signal?: AbortSignal): Promise<string> {
+  if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let cancel!: () => void;
+  const stopped = new Promise<never>((_, reject) => {
+    cancel = () => {
+      reject(new DOMException('已取消', 'AbortError'));
+      controller.abort();
+    };
+    signal?.addEventListener('abort', cancel, { once: true });
+    timer = setTimeout(() => {
+      reject(new Error('源请求超时'));
+      controller.abort();
+    }, 30000);
+  });
+  try {
+    const request = isTauriRuntime() ? tauriNativeGetText(url) :
+      fetch(url, { signal: controller.signal }).then(response => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return response.text();
+      });
+    const text = await Promise.race([request, stopped]);
+    if (!text.trim() || /^\s*</.test(text)) throw new Error('源未返回有效数据，请检查接口地址及格式');
+    return text;
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') throw error;
+    const message = error instanceof Error ? error.message : String(error);
+    const status = message.match(/\bHTTP (\d{3})\b/);
+    if (status) throw new Error(`源请求失败：${status[0]}`);
+    if (message.startsWith('源未返回') || message === '源请求超时') throw error;
+    throw new Error('源连接失败，请检查网络或接口地址');
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', cancel);
+  }
+}
+
 async function fetchJsonViaSource(
   source: VodSource,
   targetUrl: string,
   signal?: AbortSignal
 ): Promise<MacCmsApiPayload> {
-  // Desktop (Tauri): use Rust reqwest directly (zero CORS, no local Express needed)
-  if (isTauriRuntime()) {
-    const text = await tauriNativeGetText(targetUrl);
-    return parseMacCmsJsonText(text);
-  }
-
-  // Mobile (Capacitor): CapacitorHttp routes fetch natively through OkHttp/URLSession
-  if (isCapacitorRuntime()) {
-    const res = await fetch(targetUrl, { signal });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const text = await res.text();
-    return parseMacCmsJsonText(text);
-  }
+  if (isPackagedRuntime()) return parseMacCmsJsonText(await readClientText(targetUrl, signal));
 
   const proxyUrl = `/api/proxy/vod?url=${encodeURIComponent(targetUrl)}`;
 
@@ -373,13 +379,7 @@ export async function probeVodSource(source: VodSource): Promise<ProbeResult> {
 
     // Packaged desktop/mobile apps probe directly without hitting non-existent /api/probe
     if (isPackagedRuntime()) {
-      const text = isTauriRuntime()
-        ? await tauriNativeGetText(testUrl)
-        : await (async () => {
-            const r = await fetch(testUrl);
-            if (!r.ok) throw new Error(`HTTP ${r.status}`);
-            return r.text();
-          })();
+      const text = await readClientText(testUrl);
       const latencyMs = Math.round(performance.now() - start);
       const trimmed = text.replace(/^\uFEFF/, '').trim();
       let detectedFormat: ProbeResult['detectedFormat'] = 'unknown';
@@ -397,6 +397,9 @@ export async function probeVodSource(source: VodSource): Promise<ProbeResult> {
         }
       } else {
         detectedFormat = 'text';
+      }
+      if (source.type === 'maccms' && detectedFormat !== 'maccms-json') {
+        throw new Error('接口未返回 MacCMS 片单');
       }
       return {
         ok: true,
@@ -417,9 +420,9 @@ export async function probeVodSource(source: VodSource): Promise<ProbeResult> {
   } catch (err) {
     return {
       ok: false,
-      status: 0,
+      status: Number(String(err).match(/HTTP (\d{3})/)?.[1] || 0),
       latencyMs: Math.round(performance.now() - start),
-      error: err instanceof Error ? err.message : '测速失败',
+      error: err instanceof SyntaxError ? '源响应不是有效 JSON' : err instanceof Error ? err.message : '测速失败',
       checkedAt,
     };
   }
@@ -441,12 +444,12 @@ export async function fetchRemoteCatalog(
     const kw = (options.keyword || '').trim().toLowerCase();
     const filtered = kw
       ? CURATED_CATALOG.filter(
-          (item) =>
-            item.title.toLowerCase().includes(kw) ||
-            (item.subtitle || '').toLowerCase().includes(kw) ||
-            item.tags.some((t) => t.toLowerCase().includes(kw)) ||
-            item.director.toLowerCase().includes(kw)
-        )
+        (item) =>
+          item.title.toLowerCase().includes(kw) ||
+          (item.subtitle || '').toLowerCase().includes(kw) ||
+          item.tags.some((t) => t.toLowerCase().includes(kw)) ||
+          item.director.toLowerCase().includes(kw)
+      )
       : CURATED_CATALOG;
     return {
       items: filtered,
@@ -498,8 +501,8 @@ export async function fetchRemoteCatalog(
 
   const categories = Array.isArray(payload.class)
     ? payload.class
-        .map((c) => ({ id: String(c.type_id), name: String(c.type_name || '').trim() }))
-        .filter((c) => c.id && c.name)
+      .map((c) => ({ id: String(c.type_id), name: String(c.type_name || '').trim() }))
+      .filter((c) => c.id && c.name)
     : [];
 
   if (categories.length > 0) {
@@ -553,8 +556,8 @@ export async function fetchSourceCategories(
     );
     const cats = Array.isArray(payload.class)
       ? payload.class
-          .map((c) => ({ id: String(c.type_id), name: String(c.type_name || '').trim() }))
-          .filter((c) => c.id && c.name)
+        .map((c) => ({ id: String(c.type_id), name: String(c.type_name || '').trim() }))
+        .filter((c) => c.id && c.name)
       : [];
     if (cats.length > 0) {
       sourceCategoryCache.set(source.id, cats);
@@ -1794,8 +1797,8 @@ export function parseSourceImportDetailed(raw: string): SourceImportSummary {
   const list = Array.isArray(parsed)
     ? parsed
     : typeof parsed === 'object' &&
-        parsed &&
-        Array.isArray((parsed as { sources?: unknown }).sources)
+      parsed &&
+      Array.isArray((parsed as { sources?: unknown }).sources)
       ? (parsed as { sources: unknown[] }).sources
       : null;
 
@@ -1863,18 +1866,7 @@ export async function fetchAndParseSourceImportUrl(
     throw new Error('订阅地址必须以 http:// 或 https:// 开头');
   }
 
-  if (isTauriRuntime()) {
-    const text = await tauriNativeGetText(trimmed);
-    return parseSourceImportDetailed(text);
-  }
-
-  if (isCapacitorRuntime()) {
-    const res = await fetch(trimmed);
-    if (!res.ok) {
-      throw new Error(`读取订阅地址失败（HTTP ${res.status}）`);
-    }
-    return parseSourceImportDetailed(await res.text());
-  }
+  if (isPackagedRuntime()) return parseSourceImportDetailed(await readClientText(trimmed));
 
   const proxyUrl = `/api/proxy/config?url=${encodeURIComponent(trimmed)}`;
   const res = await fetch(proxyUrl);

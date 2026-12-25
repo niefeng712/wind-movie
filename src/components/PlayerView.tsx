@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Hls from 'hls.js';
+import { clientMediaUrl, preferNativeHls } from '../services/playback';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -201,24 +202,16 @@ export function PlayerView({
     );
   }, [danmakuEnabled, episodeDanmaku, currentTime]);
 
+  const isHls = Boolean(activeEpisode?.url.toLowerCase().includes('.m3u8') || activeLine?.format === 'hls');
   const effectiveUrl = useMemo(() => {
     const raw = activeEpisode?.url || '';
     if (!raw) return '';
-    // Desktop (Tauri): route remote http(s) streams through local Rust loopback relay
-    // which connects DIRECT (.no_proxy()) first for China CDNs even when a proxy/VPN is on,
-    // and falls back to system proxy for overseas streams, with full CORS headers.
-    if (isDesktopApp && /^https?:\/\//i.test(raw)) {
-      if (localMediaProxyBase === undefined) return '';
-      if (localMediaProxyBase) {
-        return `${localMediaProxyBase}/media?url=${encodeURIComponent(raw)}`;
-      }
-      return raw;
-    }
+    if (isDesktopApp) return clientMediaUrl(raw, isHls, localMediaProxyBase);
     if (!packagedApp && useProxyStream && raw.toLowerCase().includes('.m3u8')) {
       return `/api/proxy/m3u8?url=${encodeURIComponent(raw)}`;
     }
     return raw;
-  }, [activeEpisode?.url, isDesktopApp, localMediaProxyBase, useProxyStream, packagedApp]);
+  }, [activeEpisode?.url, isHls, isDesktopApp, localMediaProxyBase, useProxyStream, packagedApp]);
 
   const persistProgress = useCallback(
     (timeOverride?: number, durOverride?: number) => {
@@ -339,8 +332,8 @@ export function PlayerView({
     const applyInitialSeek = () => {
       const target =
         initialResumeTime &&
-        initialEpisodeId === activeEpisode?.id &&
-        initialResumeTime > 5
+          initialEpisodeId === activeEpisode?.id &&
+          initialResumeTime > 5
           ? initialResumeTime
           : skipConfig.introSeconds || settings.defaultSkipIntro || 0;
 
@@ -358,11 +351,8 @@ export function PlayerView({
       });
     };
 
-    const isHls =
-      activeEpisode?.url.toLowerCase().includes('.m3u8') ||
-      activeLine?.format === 'hls';
-
-    if (isHls && Hls.isSupported()) {
+    const nativeHls = preferNativeHls(packagedApp && !isDesktopApp, video.canPlayType('application/vnd.apple.mpegurl'));
+    if (isHls && !nativeHls && Hls.isSupported()) {
       const hls = new Hls({
         enableWorker: true,
         lowLatencyMode: false,
@@ -374,10 +364,10 @@ export function PlayerView({
         fragLoadingMaxRetry: 2,
         ...(settings.blockAds !== false
           ? {
-              pLoader: createAdFilterLoader((r) =>
-                showToast(`已过滤插播广告约 ${Math.round(r.removedSeconds)} 秒`)
-              ),
-            }
+            pLoader: createAdFilterLoader((r) =>
+              showToast(`已过滤插播广告约 ${Math.round(r.removedSeconds)} 秒`)
+            ),
+          }
           : {}),
       });
       hlsRef.current = hls;
@@ -399,6 +389,12 @@ export function PlayerView({
       hls.on(Hls.Events.ERROR, (_evt, data) => {
         if (!data.fatal) return;
         const statusCode = data.response?.code || 0;
+        if (packagedApp && statusCode >= 400 && statusCode < 500) {
+          const stage = data.frag ? '视频分片' : '播放列表';
+          setStreamError(`${stage}请求失败（HTTP ${statusCode}），${statusCode === 429 ? '请稍后再试' : '请检查片源或切换线路'}。`);
+          setIsBuffering(false);
+          return;
+        }
         const isHardHttpFailure = statusCode === 403 || statusCode === 404 || statusCode === 410;
         const canAutoFallback =
           !packagedApp &&
@@ -433,10 +429,10 @@ export function PlayerView({
                 ? '源站拒绝了中转服务器访问（403 地区限制），已尝试直连仍失败。请切换下方其他片源播放。'
                 : '源站拒绝直接访问（403 防盗链或地区限制），请切换其他片源或线路。'
               : statusCode === 404
-              ? '当前片源地址返回 404（资源已失效或节点不可达），请切换其他片源或线路。'
-              : useProxyStream
-              ? '当前线路无法加载（跨域中转与直连均失败），请切换备用片源或线路。'
-              : '视频流加载失败（可能是源站限制跨域或线路已失效），请切换备用片源或尝试中转/直连。';
+                ? '当前片源地址返回 404（资源已失效或节点不可达），请切换其他片源或线路。'
+                : useProxyStream
+                  ? '当前线路无法加载（跨域中转与直连均失败），请切换备用片源或线路。'
+                  : '视频流加载失败（可能是源站限制跨域或线路已失效），请切换备用片源或尝试中转/直连。';
 
           setStreamError(reasonText);
           setIsBuffering(false);
@@ -464,9 +460,14 @@ export function PlayerView({
 
     return () => {
       persistProgress(video.currentTime, video.duration);
+      video.removeEventListener('loadedmetadata', applyInitialSeek);
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
+      } else if (packagedApp) {
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
       }
     };
   }, [
@@ -527,7 +528,7 @@ export function PlayerView({
     const video = videoRef.current;
     if (!video) return;
     if (video.paused) {
-      video.play().catch(() => {});
+      video.play().catch(() => { });
     } else {
       video.pause();
       persistProgress();
@@ -553,9 +554,9 @@ export function PlayerView({
 
   const toggleFullscreen = useCallback(() => {
     if (!document.fullscreenElement) {
-      containerRef.current?.requestFullscreen?.().catch(() => {});
+      containerRef.current?.requestFullscreen?.().catch(() => { });
     } else {
-      document.exitFullscreen?.().catch(() => {});
+      document.exitFullscreen?.().catch(() => { });
     }
   }, []);
 
@@ -736,11 +737,10 @@ export function PlayerView({
           <button
             type="button"
             onClick={() => onToggleBookmark(item)}
-            className={`inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
-              isBookmarked
+            className={`inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${isBookmarked
                 ? 'border-accent bg-accent/10 text-accent'
                 : 'border-hairline bg-surface text-ink hover:bg-surface-hover'
-            }`}
+              }`}
           >
             {isBookmarked ? (
               <BookmarkCheck className="h-3.5 w-3.5" aria-hidden="true" />
@@ -784,9 +784,8 @@ export function PlayerView({
 
       {/* Main layout */}
       <div
-        className={`grid gap-6 ${
-          theaterMode ? 'grid-cols-1' : 'grid-cols-1 lg:grid-cols-[1fr_320px]'
-        }`}
+        className={`grid gap-6 ${theaterMode ? 'grid-cols-1' : 'grid-cols-1 lg:grid-cols-[1fr_320px]'
+          }`}
       >
         {/* Video Column */}
         <div className="flex flex-col">
@@ -914,9 +913,8 @@ export function PlayerView({
 
             {/* Control bar */}
             <div
-              className={`absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/55 to-transparent px-4 pb-3 pt-10 transition-opacity duration-200 ${
-                showControls || !isPlaying ? 'opacity-100' : 'pointer-events-none opacity-0'
-              }`}
+              className={`absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/55 to-transparent px-4 pb-3 pt-10 transition-opacity duration-200 ${showControls || !isPlaying ? 'opacity-100' : 'pointer-events-none opacity-0'
+                }`}
             >
               {/* Seekbar */}
               <div className="group relative mb-3 flex h-4 cursor-pointer items-center">
@@ -1071,9 +1069,8 @@ export function PlayerView({
                     type="button"
                     title={danmakuEnabled ? '关闭弹幕笔记' : '开启弹幕笔记'}
                     onClick={() => setDanmakuEnabled((v) => !v)}
-                    className={`cursor-pointer rounded-md p-1.5 transition-colors hover:bg-white/15 ${
-                      danmakuEnabled ? 'text-[#f5b742]' : 'text-white/60'
-                    }`}
+                    className={`cursor-pointer rounded-md p-1.5 transition-colors hover:bg-white/15 ${danmakuEnabled ? 'text-[#f5b742]' : 'text-white/60'
+                      }`}
                   >
                     <MessageSquare className="h-4 w-4" aria-hidden="true" />
                   </button>
@@ -1134,11 +1131,10 @@ export function PlayerView({
                     setReloadNonce((n) => n + 1);
                     showToast(useProxyStream ? '已切换直连播放' : '已开启内置跨域中转（无需 VPN）');
                   }}
-                  className={`cursor-pointer whitespace-nowrap rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
-                    useProxyStream
+                  className={`cursor-pointer whitespace-nowrap rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${useProxyStream
                       ? 'border-accent bg-accent/10 text-accent'
                       : 'border-hairline bg-canvas text-ink-muted hover:text-ink'
-                  }`}
+                    }`}
                 >
                   {useProxyStream ? '跨域中转中' : '直连播放'}
                 </button>
@@ -1266,16 +1262,14 @@ export function PlayerView({
                         persistProgress(t, videoRef.current?.duration ?? duration);
                         onSwitchSourceItem(srcMatch.item, Math.max(0, currentEpIndex), t);
                         showToast(
-                          `已切换至「${srcMatch.sourceName}」${
-                            t > 5 ? `（续播 ${formatTime(t)}）` : ''
+                          `已切换至「${srcMatch.sourceName}」${t > 5 ? `（续播 ${formatTime(t)}）` : ''
                           }`
                         );
                       }}
-                      className={`flex items-center justify-between rounded-lg border px-3 py-2 text-left text-xs transition-colors ${
-                        isCurrent
+                      className={`flex items-center justify-between rounded-lg border px-3 py-2 text-left text-xs transition-colors ${isCurrent
                           ? 'border-accent bg-accent/10 font-semibold text-accent cursor-default'
                           : 'cursor-pointer border-hairline bg-canvas text-ink hover:border-accent/60 hover:bg-surface-hover'
-                      }`}
+                        }`}
                     >
                       <span className="truncate">{srcMatch.sourceName}</span>
                       <span className="ml-2 shrink-0 font-mono text-[11px] tabular-nums opacity-75">
@@ -1326,11 +1320,10 @@ export function PlayerView({
                     );
                     setEpisodeId(line.episodes[matchIdx]?.id || line.episodes[0]?.id || '');
                   }}
-                  className={`flex cursor-pointer items-center justify-between rounded-lg border px-3 py-2 text-left text-xs font-medium transition-colors ${
-                    active
+                  className={`flex cursor-pointer items-center justify-between rounded-lg border px-3 py-2 text-left text-xs font-medium transition-colors ${active
                       ? 'border-accent bg-accent/10 text-accent'
                       : 'border-hairline bg-canvas text-ink-muted hover:text-ink'
-                  }`}
+                    }`}
                 >
                   <span className="truncate">{line.name}</span>
                   <span className="ml-2 shrink-0 font-mono text-[11px] uppercase opacity-75">
@@ -1354,18 +1347,16 @@ export function PlayerView({
                       persistProgress();
                       setEpisodeId(ep.id);
                     }}
-                    className={`flex cursor-pointer items-center justify-between rounded-lg border px-3 py-2.5 text-left text-xs transition-colors ${
-                      active
+                    className={`flex cursor-pointer items-center justify-between rounded-lg border px-3 py-2.5 text-left text-xs transition-colors ${active
                         ? 'border-accent bg-accent text-accent-ink font-semibold'
                         : 'border-hairline bg-canvas text-ink hover:bg-surface-hover'
-                    }`}
+                      }`}
                   >
                     <span className="truncate">{ep.name}</span>
                     {ep.durationHint && (
                       <span
-                        className={`ml-2 shrink-0 font-mono text-[11px] tabular-nums ${
-                          active ? 'text-accent-ink/80' : 'text-ink-subtle'
-                        }`}
+                        className={`ml-2 shrink-0 font-mono text-[11px] tabular-nums ${active ? 'text-accent-ink/80' : 'text-ink-subtle'
+                          }`}
                       >
                         {ep.durationHint}
                       </span>

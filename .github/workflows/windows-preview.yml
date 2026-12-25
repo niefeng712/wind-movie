@@ -1,0 +1,58 @@
+name: Windows portable preview
+on:
+  push:
+    branches: [test/windows-portable-305]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+      - run: npm install --legacy-peer-deps --no-audit --no-fund
+      - run: npm install --no-save --legacy-peer-deps --no-audit --no-fund @tauri-apps/cli@^2
+      - run: npx tsx --test tests/playback.test.ts tests/update.test.ts
+      - run: npm run lint
+      - name: Generate Windows icon
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          $bmp = [System.Drawing.Bitmap]::new(1024,1024)
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.Clear([System.Drawing.Color]::FromArgb(8,9,12))
+          $g.FillEllipse([System.Drawing.Brushes]::Goldenrod,128,128,768,768)
+          $g.FillPolygon([System.Drawing.Brushes]::Black,[System.Drawing.Point[]]@([System.Drawing.Point]::new(420,320),[System.Drawing.Point]::new(420,704),[System.Drawing.Point]::new(710,512)))
+          $bmp.Save('preview.png',[System.Drawing.Imaging.ImageFormat]::Png)
+          $g.Dispose()
+          $bmp.Dispose()
+          npx tauri icon preview.png
+      - run: npx tauri build --no-bundle
+      - run: cargo test --release --manifest-path src-tauri/Cargo.toml
+      - run: Compress-Archive -Path src-tauri/target/release/wind-movie.exe -DestinationPath wind-movie-v3.0.5-beta.1-windows-x64-portable.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portable
+          path: wind-movie-v3.0.5-beta.1-windows-x64-portable.zip
+          if-no-files-found: error
+  preview:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: portable
+      - name: Publish Windows test ZIP only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          zip=wind-movie-v3.0.5-beta.1-windows-x64-portable.zip
+          unzip -t "$zip"
+          gh release create v3.0.5-beta.1 "$zip" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false --title '風的影视屋 v3.0.5-beta.1 · Windows x64 便携测试版' --notes '解压后运行 wind-movie.exe。用于验证导入、连源、搜索及播放，不含自动升级签名。请先备份源和历史，不替代正式版。'

@@ -138,12 +138,7 @@ async fn native_fetch_text(url: String) -> Result<String, String> {
 // ---------------------------------------------------------------------------
 // Local loopback media relay (127.0.0.1:<ephemeral>)
 //
-// Video CDNs used by MacCMS sites (e.g. feifan / baofeng) often geo-block
-// overseas proxy IPs with 403/404, while API domains require the proxy.
-// Fetching media through Rust lets us call reqwest with .no_proxy() FIRST so
-// China CDNs see the user's real home IP even when a global VPN/proxy is on,
-// then automatically fall back to system proxy for overseas streams, with
-// Access-Control-Allow-Origin: * on every response.
+// 源接口和 HLS 共用系统网络优先策略。应用层代理设置不能覆盖系统 TUN 路由。
 // ---------------------------------------------------------------------------
 
 fn local_proxy_base_store() -> &'static OnceLock<String> {
@@ -331,31 +326,30 @@ async fn send_media_get(
     })
 }
 
-fn should_retry_via_proxy(status_code: u16) -> bool {
-    matches!(status_code, 403 | 404 | 451 | 502 | 503 | 504)
+#[cfg(test)]
+mod media_tests {
+    use super::*;
+    #[test]
+    fn relative_playlists_and_segments_keep_signed_query() {
+        let base = reqwest::Url::parse("https://example.org/a/main.m3u8").unwrap();
+        let local = "http://127.0.0.1:12345";
+        for (line, expected) in [("sub/list.m3u8", "https://example.org/a/sub/list.m3u8"),
+            ("../seg.ts?k=x%2By&v=1", "https://example.org/seg.ts?k=x%2By&v=1")] {
+            let text = rewrite_m3u8_playlist(line, &base, local);
+            let (_, query) = text.trim().split_once('?').unwrap();
+            assert_eq!(extract_query_param(query, "url").as_deref(), Some(expected));
+        }
+    }
 }
 
-async fn fetch_media_direct_first(
+async fn fetch_media_system_first(
     target: &str,
     range_header: Option<&str>,
 ) -> Result<MediaUpstreamResponse, String> {
-    let direct = media_direct_client()?;
-    match send_media_get(direct, target, range_header).await {
-        Ok(res) if !should_retry_via_proxy(res.status_code) => Ok(res),
-        direct_outcome => {
-            // Try system proxy as fallback (for overseas streams blocked directly)
-            if let Ok(proxied) = media_proxy_client() {
-                if let Ok(proxy_res) = send_media_get(proxied, target, range_header).await {
-                    if (200..300).contains(&proxy_res.status_code) || proxy_res.status_code == 206 {
-                        return Ok(proxy_res);
-                    }
-                    if direct_outcome.is_err() {
-                        return Ok(proxy_res);
-                    }
-                }
-            }
-            direct_outcome
-        }
+    let first = send_media_get(media_proxy_client()?, target, range_header).await;
+    match first {
+        Ok(res) if !matches!(res.status_code, 502 | 504) => Ok(res),
+        _ => send_media_get(media_direct_client()?, target, range_header).await,
     }
 }
 
@@ -488,7 +482,7 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
         }
     }
 
-    let result = tauri::async_runtime::block_on(fetch_media_direct_first(
+    let result = tauri::async_runtime::block_on(fetch_media_system_first(
         &target_url,
         range_header.as_deref(),
     ));
@@ -593,88 +587,35 @@ fn validate_github_release_url(raw: &str) -> Result<reqwest::Url, String> {
     Ok(parsed)
 }
 
-fn sanitize_installer_name(url: &reqwest::Url) -> Result<String, String> {
-    let raw = url
-        .path_segments()
-        .and_then(|mut s| s.next_back())
-        .unwrap_or("");
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        .collect();
-    if cleaned.is_empty() || (!cleaned.ends_with(".exe") && !cleaned.ends_with(".dmg")) {
-        return Err("仅支持直接下载 .exe 或 .dmg 安装包".to_string());
+async fn desktop_release(app: &tauri::AppHandle) -> Result<Option<tauri_plugin_updater::Update>, String> {
+    use tauri_plugin_updater::UpdaterExt;
+    if option_env!("WIND_UPDATER_PUBLIC_KEY").unwrap_or("").trim().is_empty() {
+        return Err("此构建未配置更新公钥，无法自动升级".into());
     }
-    Ok(cleaned)
-}
-
-async fn download_bytes(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, (bool, String)> {
-    let resp = client
-        .get(url)
-        .header("Accept", "application/octet-stream, */*")
-        .send()
-        .await
-        .map_err(|e| (true, format_error_chain(&e)))?;
-
-    let status = resp.status();
-    if !status.is_success() {
-        let retryable = matches!(status.as_u16(), 502 | 504);
-        return Err((retryable, format!("HTTP {status}")));
+    let updater = app.updater_builder().timeout(Duration::from_secs(180))
+        .build().map_err(|e| e.to_string())?;
+    let update = updater.check().await.map_err(|e| format!("当前平台更新清单不可用：{e}"))?;
+    if let Some(candidate) = &update {
+        validate_github_release_url(candidate.download_url.as_str())?;
     }
-
-    let data = resp
-        .bytes()
-        .await
-        .map_err(|e| (false, format!("读取安装包失败: {}", format_error_chain(&e))))?;
-    Ok(data.to_vec())
+    Ok(update)
 }
 
 #[tauri::command]
-async fn download_and_open_installer(url: String) -> Result<String, String> {
-    let parsed = validate_github_release_url(&url)?;
-    let filename = sanitize_installer_name(&parsed)?;
-    let target = parsed.as_str();
+async fn check_desktop_update(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    Ok(desktop_release(&app).await?.map(|update| update.version))
+}
 
-    let primary = build_client(false, 180)?;
-    let bytes = match download_bytes(&primary, target).await {
-        Ok(data) => data,
-        Err((can_retry_direct, first_err)) => {
-            if !can_retry_direct {
-                return Err(first_err);
-            }
-            let fallback = build_client(true, 180)?;
-            download_bytes(&fallback, target)
-                .await
-                .map_err(|(_, direct_err)| {
-                    format!("代理下载失败({first_err})；直连下载也失败({direct_err})")
-                })?
-        }
-    };
-
-    let dest = std::env::temp_dir().join(&filename);
-    std::fs::write(&dest, &bytes).map_err(|e| format!("写入安装包失败: {e}"))?;
-
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new(&dest)
-            .spawn()
-            .map_err(|e| format!("启动安装程序失败: {e}"))?;
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(&dest)
-            .spawn()
-            .map_err(|e| format!("打开安装包失败: {e}"))?;
-    }
-
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        return Err("当前桌面平台暂不支持自动启动安装程序".to_string());
-    }
-
-    Ok(dest.display().to_string())
+#[tauri::command]
+async fn apply_desktop_update(app: tauri::AppHandle, version: String) -> Result<(), String> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let update = desktop_release(&app).await?
+        .filter(|u| u.version == version).ok_or("版本已变化，请重新检查更新")?;
+    let bytes = update.download(|_, _| {}, || {}).await
+        .map_err(|e| format!("下载或签名校验失败：{e}"))?;
+    let _guard = LOCK.try_lock().map_err(|_| "正在更新")?;
+    update.install(bytes).map_err(|e| format!("无法应用更新：{e}"))?;
+    app.restart()
 }
 
 #[tauri::command]
@@ -708,10 +649,14 @@ fn open_external_url(url: String) -> Result<(), String> {
 fn main() {
     start_local_media_proxy();
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new()
+            .pubkey(option_env!("WIND_UPDATER_PUBLIC_KEY").unwrap_or("").trim())
+            .build())
         .invoke_handler(tauri::generate_handler![
             native_fetch_text,
             get_local_media_proxy_base,
-            download_and_open_installer,
+            check_desktop_update,
+            apply_desktop_update,
             open_external_url
         ])
         .run(tauri::generate_context!())
