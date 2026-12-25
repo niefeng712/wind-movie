@@ -35,10 +35,11 @@ env:
 
 jobs:
   prepare-release:
-    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.get_tag.outputs.tag }}
+      should_release: ${{ steps.check_release.outputs.should_release }}
     steps:
       - uses: actions/checkout@v4
       - name: Determine release tag
@@ -52,13 +53,23 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "Resolved release tag: ${TAG}"
       - name: Create or verify GitHub Release
+        id: check_release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${{ steps.get_tag.outputs.tag }}"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            test "$(gh release view "$TAG" --json isDraft,targetCommitish --jq '[.isDraft,.targetCommitish]|@tsv')" = "$(printf 'true\t%s' "$GITHUB_SHA")"
-            exit 0
+            STATE="$(gh release view "$TAG" --json isDraft,targetCommitish --jq '[.isDraft,.targetCommitish]|@tsv')"
+            if [[ "$STATE" == "$(printf 'true\t%s' "$GITHUB_SHA")" ]]; then
+              echo "should_release=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [[ "${{ github.event_name }}" == "push" && "$STATE" == false$'\t'* ]]; then
+              echo "Release $TAG already published; skipping push build."
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            exit 1
           fi
           test -z "$(git ls-remote origin "refs/tags/$TAG")"
           NOTES="Windows 和 macOS 请下载对应安装包手动更新，不支持签名自动升级。Android APK 为调试签名，签名不一致时无法覆盖安装，请先备份数据。iOS IPA 未签名，需另行签名后安装。"
@@ -69,9 +80,11 @@ jobs:
             --target "${{ github.sha }}" \
             --title "風的影视屋 ($TAG)" \
             --notes "$NOTES"
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
 
   build-windows:
     needs: prepare-release
+    if: needs.prepare-release.outputs.should_release == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -140,6 +153,7 @@ jobs:
 
   build-macos:
     needs: prepare-release
+    if: needs.prepare-release.outputs.should_release == 'true'
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -208,6 +222,7 @@ jobs:
 
   build-ios:
     needs: prepare-release
+    if: needs.prepare-release.outputs.should_release == 'true'
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -279,6 +294,7 @@ jobs:
 
   build-android:
     needs: prepare-release
+    if: needs.prepare-release.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
