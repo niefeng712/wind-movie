@@ -38,6 +38,7 @@ import {
 } from './services/storage';
 import {
   dedupeMediaItems,
+  clearCatalogPageCache,
   fetchAggregatedMacCmsCatalog,
   isRealMacCmsSource,
 } from './services/vodAdapter';
@@ -143,7 +144,7 @@ export default function App() {
     setDiscoverError(null);
     fetchAggregatedMacCmsCatalog(macCmsSources, 1, controller.signal)
       .then((res) => {
-        setDiscoverRemoteItems(dedupeMediaItems(res.items));
+        if (!controller.signal.aborted) setDiscoverRemoteItems(dedupeMediaItems(res.items));
       })
       .catch((err) => {
         if (controller.signal.aborted) return;
@@ -202,9 +203,9 @@ export default function App() {
 
       const resumeTime =
         existing &&
-        existing.episodeId === targetEpId &&
-        existing.currentTime > 5 &&
-        (existing.duration === 0 || existing.currentTime < existing.duration - 15)
+          existing.episodeId === targetEpId &&
+          existing.currentTime > 5 &&
+          (existing.duration === 0 || existing.currentTime < existing.duration - 15)
           ? existing.currentTime
           : 0;
 
@@ -469,7 +470,7 @@ export default function App() {
                     <div className="flex shrink-0 items-center gap-2">
                       <button
                         type="button"
-                        onClick={() => setDiscoverRefreshTick((t) => t + 1)}
+                        onClick={() => { clearCatalogPageCache(); setDiscoverRefreshTick((t) => t + 1); }}
                         className="cursor-pointer rounded-lg bg-accent px-3.5 py-1.5 font-semibold text-accent-ink hover:opacity-90"
                       >
                         重试连接
@@ -504,7 +505,7 @@ export default function App() {
                     {discoverError && (
                       <button
                         type="button"
-                        onClick={() => setDiscoverRefreshTick((t) => t + 1)}
+                        onClick={() => { clearCatalogPageCache(); setDiscoverRefreshTick((t) => t + 1); }}
                         className="cursor-pointer text-xs font-medium text-accent hover:underline"
                       >
                         重试
@@ -749,9 +750,9 @@ export default function App() {
         skipConfig={
           detailItem
             ? skipConfigs[detailItem.id] || {
-                introSeconds: settings.defaultSkipIntro,
-                outroSeconds: settings.defaultSkipOutro,
-              }
+              introSeconds: settings.defaultSkipIntro,
+              outroSeconds: settings.defaultSkipOutro,
+            }
             : { introSeconds: 0, outroSeconds: 0 }
         }
         onClose={() => setDetailItem(null)}

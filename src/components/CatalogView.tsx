@@ -16,6 +16,7 @@ import {
 } from '../data/catalog';
 import {
   dedupeMediaItems,
+  clearCatalogPageCache,
   fetchAggregatedMacCmsCatalog,
   fetchRemoteCatalog,
   isRealMacCmsSource,
@@ -54,8 +55,8 @@ const REGION_OPTIONS = [
 ];
 const LANG_OPTIONS = ['全部', '国语', '粤语', '英语', '日语', '韩语', '无对白', '其他'];
 
-const PREFETCH_AHEAD_STANDARD = 5;
-const PREFETCH_AHEAD_DEEP = 4;
+const PREFETCH_AHEAD_STANDARD = 2;
+const PREFETCH_AHEAD_DEEP = 1;
 const PREFETCH_DELAY_MS = 320;
 const MAX_AGG_FILL_ROUNDS = 4;
 
@@ -84,8 +85,8 @@ function buildPageTokens(current: number, total: number): PageToken[] {
     current <= 4
       ? Math.min(total - 1, 6)
       : current >= total - 3
-      ? total - 1
-      : Math.min(total - 1, current + 2);
+        ? total - 1
+        : Math.min(total - 1, current + 2);
 
   const tokens: PageToken[] = [1];
   if (start > 2) tokens.push('ellipsis-left');
@@ -137,11 +138,10 @@ function FilterRow({
               key={opt.value}
               type="button"
               onClick={() => onChange(opt.value)}
-              className={`cursor-pointer whitespace-nowrap rounded-md px-2.5 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
-                active
+              className={`cursor-pointer whitespace-nowrap rounded-md px-2.5 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${active
                   ? 'bg-accent font-semibold text-accent-ink'
                   : 'text-ink-muted hover:bg-surface-hover hover:text-ink'
-              }`}
+                }`}
             >
               {opt.label}
             </button>
@@ -414,15 +414,15 @@ export function CatalogView({
       const filteredBatch =
         isHomeAggregate && (channel !== '全部' || genre !== '全部')
           ? res.items.filter((item) =>
-              matchesCatalogFilters(
-                item,
-                { channel, genre, region: '全部', year: '全部', language: '全部' },
-                {
-                  channel: res.matchedChannelByTypeId,
-                  genre: res.matchedGenreByTypeId,
-                }
-              )
+            matchesCatalogFilters(
+              item,
+              { channel, genre, region: '全部', year: '全部', language: '全部' },
+              {
+                channel: res.matchedChannelByTypeId,
+                genre: res.matchedGenreByTypeId,
+              }
             )
+          )
           : res.items;
 
       filteredBatch.forEach((item) => {
@@ -590,9 +590,9 @@ export function CatalogView({
     const standardTask = useBufferedAggregate
       ? fetchBufferedAggregatePage(page, controller.signal)
       : fetchStandardPage(page, controller.signal).then((res) => ({
-          ...res,
-          fetchedAny: true,
-        }));
+        ...res,
+        fetchedAny: true,
+      }));
 
     standardTask
       .then((res) => {
@@ -600,8 +600,8 @@ export function CatalogView({
         const finalItems = useBufferedAggregate
           ? res.items
           : isHomeAggregate
-          ? dedupeMediaItems(res.items)
-          : res.items;
+            ? dedupeMediaItems(res.items)
+            : res.items;
         const entry: CachedPageEntry = {
           items: finalItems,
           matchedChannelByTypeId: res.matchedChannelByTypeId,
@@ -727,8 +727,8 @@ export function CatalogView({
             const finalItems = useBufferedAggregate
               ? res.items
               : isHomeAggregate
-              ? dedupeMediaItems(res.items)
-              : res.items;
+                ? dedupeMediaItems(res.items)
+                : res.items;
             if (finalItems.length === 0 && useBufferedAggregate && aggExhaustedRef.current) {
               break;
             }
@@ -856,16 +856,15 @@ export function CatalogView({
   const sourceBreakdownText =
     isHomeAggregate && sourceTotals.length > 1
       ? sourceTotals
-          .filter((s) => s.total > 0)
-          .map((s) => `${s.name} ${s.total.toLocaleString()}`)
-          .join(' + ')
+        .filter((s) => s.total > 0)
+        .map((s) => `${s.name} ${s.total.toLocaleString()}`)
+        .join(' + ')
       : '';
 
   const subtitleLabel = isHomeAggregate
     ? shouldUseRemote
-      ? `已汇总 ${macCmsSources.map((s) => s.name).join('、')} 真实数据${
-          sourceBreakdownText ? `（${sourceBreakdownText}）` : ''
-        }`
+      ? `已汇总 ${macCmsSources.map((s) => s.name).join('、')} 真实数据${sourceBreakdownText ? `（${sourceBreakdownText}）` : ''
+      }`
       : '尚未导入并启用苹果CMS源，当前展示内置演示影片'
     : `当前数据源：${activeRemoteSource?.name || ''}`;
 
@@ -883,18 +882,15 @@ export function CatalogView({
     }
     if (isDeepFilterActive) {
       if (loading) {
-        return `正在深度检索第 ${page} 页（已扫描 ${Math.max(1, scannedPages)} 页 · 当前命中 ${displayedItems.length} 部）${
-          remoteTotal > 0 ? ` · 资源库共 ${remoteTotal.toLocaleString()} 部` : ''
-        }`;
+        return `正在深度检索第 ${page} 页（已扫描 ${Math.max(1, scannedPages)} 页 · 当前命中 ${displayedItems.length} 部）${remoteTotal > 0 ? ` · 资源库共 ${remoteTotal.toLocaleString()} 部` : ''
+          }`;
       }
       if (serverFiltered) {
-        return `第 ${page} 页 · ${displayedItems.length} 部匹配${
-          remoteTotal > 0 ? ` · 资源库共 ${remoteTotal.toLocaleString()} 部` : ''
-        }`;
+        return `第 ${page} 页 · ${displayedItems.length} 部匹配${remoteTotal > 0 ? ` · 资源库共 ${remoteTotal.toLocaleString()} 部` : ''
+          }`;
       }
-      return `第 ${page} 页 · ${displayedItems.length} 部匹配 · 已扫描 ${scannedPages} 页${
-        remoteTotal > 0 ? `（资源库共 ${remoteTotal.toLocaleString()} 部）` : ''
-      }`;
+      return `第 ${page} 页 · ${displayedItems.length} 部匹配 · 已扫描 ${scannedPages} 页${remoteTotal > 0 ? `（资源库共 ${remoteTotal.toLocaleString()} 部）` : ''
+        }`;
     }
     if (remoteTotal > displayedItems.length) {
       return `资源库共 ${remoteTotal.toLocaleString()} 部 · 第 ${page} / ${pageCount.toLocaleString()} 页（本页 ${displayedItems.length} 部）`;
@@ -1073,7 +1069,7 @@ export function CatalogView({
           <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
             <button
               type="button"
-              onClick={() => setRefreshTick((t) => t + 1)}
+              onClick={() => { clearCatalogPageCache(); setRefreshTick((t) => t + 1); }}
               className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-accent px-4 py-2 text-xs font-semibold text-accent-ink"
             >
               <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1168,13 +1164,12 @@ export function CatalogView({
                   aria-label={`第 ${token} 页${isCached ? '（已预加载）' : isPrefetching ? '（后台加载中）' : ''}`}
                   title={isCached && !isCurrent ? '已预加载，点击秒切' : undefined}
                   onClick={() => goToPage(token)}
-                  className={`relative inline-flex min-w-9 cursor-pointer items-center justify-center rounded-lg px-2.5 py-2 font-mono text-xs tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
-                    isCurrent
+                  className={`relative inline-flex min-w-9 cursor-pointer items-center justify-center rounded-lg px-2.5 py-2 font-mono text-xs tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${isCurrent
                       ? 'bg-accent font-semibold text-accent-ink'
                       : isCached
-                      ? 'border border-accent/40 bg-surface text-ink hover:bg-surface-hover'
-                      : 'border border-hairline bg-surface text-ink-muted hover:bg-surface-hover hover:text-ink'
-                  }`}
+                        ? 'border border-accent/40 bg-surface text-ink hover:bg-surface-hover'
+                        : 'border border-hairline bg-surface text-ink-muted hover:bg-surface-hover hover:text-ink'
+                    }`}
                 >
                   <span>{token}</span>
                   {!isCurrent && isCached && (

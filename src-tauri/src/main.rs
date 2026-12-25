@@ -361,12 +361,25 @@ fn write_http_response(
     content_range: Option<&str>,
     body: &[u8],
 ) {
+    write_marked_response(stream, status_code, reason, content_type, content_range, body, "local");
+}
+
+fn write_marked_response(
+    stream: &mut TcpStream,
+    status_code: u16,
+    reason: &str,
+    content_type: &str,
+    content_range: Option<&str>,
+    body: &[u8],
+    origin: &'static str,
+) {
     let mut header = format!(
         "HTTP/1.1 {status_code} {reason}\r\n\
 Access-Control-Allow-Origin: *\r\n\
 Access-Control-Allow-Methods: GET, OPTIONS\r\n\
 Access-Control-Allow-Headers: Range, Content-Type\r\n\
-Access-Control-Expose-Headers: Content-Length, Content-Range\r\n\
+Access-Control-Expose-Headers: Content-Length, Content-Range, X-Wind-Origin\r\n\
+X-Wind-Origin: {origin}\r\n\
 Accept-Ranges: bytes\r\n\
 Content-Type: {content_type}\r\n\
 Content-Length: {}\r\n",
@@ -516,24 +529,25 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
                 }
             }
 
-            write_http_response(
+            write_marked_response(
                 &mut stream,
                 res.status_code,
                 res.reason,
                 &res.content_type,
                 res.content_range.as_deref(),
                 &res.body,
+                "upstream",
             );
         }
-        Err(err) => {
-            let msg = format!("Media relay error: {err}");
-            write_http_response(
+        Err(_) => {
+            write_marked_response(
                 &mut stream,
                 502,
                 "Bad Gateway",
                 "text/plain; charset=utf-8",
                 None,
-                msg.as_bytes(),
+                b"Media connection failed",
+                "transport",
             );
         }
     }

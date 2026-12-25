@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Hls from 'hls.js';
-import { clientMediaUrl, preferNativeHls } from '../services/playback';
+import { clientMediaUrl, mediaDiagnostic, preferNativeHls } from '../services/playback';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -389,6 +389,12 @@ export function PlayerView({
       hls.on(Hls.Events.ERROR, (_evt, data) => {
         if (!data.fatal) return;
         const statusCode = data.response?.code || 0;
+        if (isDesktopApp && statusCode >= 400 && statusCode < 600 &&
+          (statusCode < 500 || retryCountRef.current >= 1)) {
+          setStreamError(mediaDiagnostic(statusCode, Boolean(data.frag), localMediaProxyBase ? data.networkDetails : null));
+          setIsBuffering(false);
+          return;
+        }
         if (packagedApp && statusCode >= 400 && statusCode < 500) {
           const stage = data.frag ? '视频分片' : '播放列表';
           setStreamError(`${stage}请求失败（HTTP ${statusCode}），${statusCode === 429 ? '请稍后再试' : '请检查片源或切换线路'}。`);
@@ -738,8 +744,8 @@ export function PlayerView({
             type="button"
             onClick={() => onToggleBookmark(item)}
             className={`inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${isBookmarked
-                ? 'border-accent bg-accent/10 text-accent'
-                : 'border-hairline bg-surface text-ink hover:bg-surface-hover'
+              ? 'border-accent bg-accent/10 text-accent'
+              : 'border-hairline bg-surface text-ink hover:bg-surface-hover'
               }`}
           >
             {isBookmarked ? (
@@ -1132,8 +1138,8 @@ export function PlayerView({
                     showToast(useProxyStream ? '已切换直连播放' : '已开启内置跨域中转（无需 VPN）');
                   }}
                   className={`cursor-pointer whitespace-nowrap rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${useProxyStream
-                      ? 'border-accent bg-accent/10 text-accent'
-                      : 'border-hairline bg-canvas text-ink-muted hover:text-ink'
+                    ? 'border-accent bg-accent/10 text-accent'
+                    : 'border-hairline bg-canvas text-ink-muted hover:text-ink'
                     }`}
                 >
                   {useProxyStream ? '跨域中转中' : '直连播放'}
@@ -1267,8 +1273,8 @@ export function PlayerView({
                         );
                       }}
                       className={`flex items-center justify-between rounded-lg border px-3 py-2 text-left text-xs transition-colors ${isCurrent
-                          ? 'border-accent bg-accent/10 font-semibold text-accent cursor-default'
-                          : 'cursor-pointer border-hairline bg-canvas text-ink hover:border-accent/60 hover:bg-surface-hover'
+                        ? 'border-accent bg-accent/10 font-semibold text-accent cursor-default'
+                        : 'cursor-pointer border-hairline bg-canvas text-ink hover:border-accent/60 hover:bg-surface-hover'
                         }`}
                     >
                       <span className="truncate">{srcMatch.sourceName}</span>
@@ -1321,8 +1327,8 @@ export function PlayerView({
                     setEpisodeId(line.episodes[matchIdx]?.id || line.episodes[0]?.id || '');
                   }}
                   className={`flex cursor-pointer items-center justify-between rounded-lg border px-3 py-2 text-left text-xs font-medium transition-colors ${active
-                      ? 'border-accent bg-accent/10 text-accent'
-                      : 'border-hairline bg-canvas text-ink-muted hover:text-ink'
+                    ? 'border-accent bg-accent/10 text-accent'
+                    : 'border-hairline bg-canvas text-ink-muted hover:text-ink'
                     }`}
                 >
                   <span className="truncate">{line.name}</span>
@@ -1348,8 +1354,8 @@ export function PlayerView({
                       setEpisodeId(ep.id);
                     }}
                     className={`flex cursor-pointer items-center justify-between rounded-lg border px-3 py-2.5 text-left text-xs transition-colors ${active
-                        ? 'border-accent bg-accent text-accent-ink font-semibold'
-                        : 'border-hairline bg-canvas text-ink hover:bg-surface-hover'
+                      ? 'border-accent bg-accent text-accent-ink font-semibold'
+                      : 'border-hairline bg-canvas text-ink hover:bg-surface-hover'
                       }`}
                   >
                     <span className="truncate">{ep.name}</span>

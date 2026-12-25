@@ -428,6 +428,14 @@ export async function probeVodSource(source: VodSource): Promise<ProbeResult> {
   }
 }
 
+// 仅在内存中短时复用成功片单，离开片库后仍可命中；刷新后旧请求不能重新填充缓存。
+const catalogPages = new Map<string, { expires: number; page: RemoteCatalogPage }>();
+let catalogGeneration = 0;
+export function clearCatalogPageCache() {
+  catalogGeneration++;
+  catalogPages.clear();
+}
+
 export async function fetchRemoteCatalog(
   source: VodSource,
   options: {
@@ -474,11 +482,17 @@ export async function fetchRemoteCatalog(
   if (options.area) params.area = options.area;
   if (options.lang) params.lang = options.lang;
 
-  let payload = await fetchJsonViaSource(
-    source,
-    buildVodApiUrl(source.url, params),
-    signal
-  );
+  if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
+  const targetUrl = buildVodApiUrl(source.url, params);
+  const cacheKey = !options.keyword && isPackagedRuntime()
+    ? JSON.stringify([source.id, source.name, source.useProxy, targetUrl]) : '';
+  const generation = catalogGeneration;
+  if (cacheKey) {
+    const hit = catalogPages.get(cacheKey);
+    if (hit && hit.expires > Date.now()) return hit.page;
+    catalogPages.delete(cacheKey);
+  }
+  let payload = await fetchJsonViaSource(source, targetUrl, signal);
   let rawList = Array.isArray(payload.list) ? payload.list : [];
 
   // Some AppleCMS sites (e.g. certain resource stations) respond with ac=videolist
@@ -514,13 +528,18 @@ export async function fetchRemoteCatalog(
     sourceUnfilteredTotalCache.set(source.id, Math.max(sourceUnfilteredTotalCache.get(source.id) || 0, total));
   }
 
-  return {
+  const result: RemoteCatalogPage = {
     items: rawList.map((item) => mapMacCmsItem(item, source)),
     categories,
     page: Number(payload.page) || 1,
     pageCount: Number(payload.pagecount) || 1,
     total,
   };
+  if (cacheKey && result.items.length && generation === catalogGeneration && !signal?.aborted) {
+    catalogPages.set(cacheKey, { expires: Date.now() + 60_000, page: result });
+    if (catalogPages.size > 48) catalogPages.delete(catalogPages.keys().next().value!);
+  }
+  return result;
 }
 
 export function isRealMacCmsSource(source: VodSource): boolean {
