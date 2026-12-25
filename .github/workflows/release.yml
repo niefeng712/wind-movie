@@ -64,10 +64,9 @@ jobs:
           gh release create "$TAG" --draft \
             --target "${{ github.sha }}" \
             --title "風的影视屋 ($TAG)" \
-            --notes "多平台自动构建发布：Windows (.exe / .zip)、macOS (.dmg / .zip)、Android (.apk)、iOS (.ipa) 及统一更新清单 latest.json"
+            --notes "Windows 和 macOS 请下载对应安装包手动更新，不支持签名自动升级。Android APK 为调试签名，签名不一致时无法覆盖安装，请先备份数据。iOS IPA 未签名，需另行签名后安装。"
 
   build-windows:
-    environment: production
     needs: prepare-release
     runs-on: windows-latest
     steps:
@@ -112,14 +111,7 @@ jobs:
           }
 
       - name: Build Tauri Windows (.exe)
-        shell: bash
-        env:
-          WIND_UPDATER_PUBLIC_KEY: ${{ vars.WIND_UPDATER_PUBLIC_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: |
-          : "${WIND_UPDATER_PUBLIC_KEY:?Missing updater public key}" "${TAURI_SIGNING_PRIVATE_KEY:?Missing signing key}"
-          npx tauri build --target x86_64-pc-windows-msvc --bundles nsis --config '{"bundle":{"createUpdaterArtifacts":true}}'
+        run: npx tauri build --target x86_64-pc-windows-msvc --bundles nsis
 
       - name: Package portable ZIP and upload assets
         shell: pwsh
@@ -139,15 +131,7 @@ jobs:
 
           gh release upload $TAG $exeOut $zipOut --clobber
 
-      - name: Publish signed Windows update
-        env:
-          RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
-          WIND_UPDATER_PUBLIC_KEY: ${{ vars.WIND_UPDATER_PUBLIC_KEY }}
-          GH_TOKEN: ${{ github.token }}
-        run: node scripts/desktop-update.mjs
-
   build-macos:
-    environment: production
     needs: prepare-release
     runs-on: macos-15
     timeout-minutes: 45
@@ -197,13 +181,7 @@ jobs:
           fi
 
       - name: Build Tauri macOS (.dmg & .app)
-        env:
-          WIND_UPDATER_PUBLIC_KEY: ${{ vars.WIND_UPDATER_PUBLIC_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: |
-          : "${WIND_UPDATER_PUBLIC_KEY:?Missing updater public key}" "${TAURI_SIGNING_PRIVATE_KEY:?Missing signing key}"
-          npx tauri build --bundles dmg,app --config '{"bundle":{"createUpdaterArtifacts":true}}'
+        run: npx tauri build --bundles dmg,app
 
       - name: Package macOS assets and upload
         env:
@@ -220,13 +198,6 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent "$APP_SRC" "$ZIP_OUT"
 
           gh release upload "$TAG" "$DMG_OUT" "$ZIP_OUT" --clobber
-
-      - name: Publish signed macOS update
-        env:
-          RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
-          WIND_UPDATER_PUBLIC_KEY: ${{ vars.WIND_UPDATER_PUBLIC_KEY }}
-          GH_TOKEN: ${{ github.token }}
-        run: node scripts/desktop-update.mjs
 
   build-ios:
     needs: prepare-release
@@ -300,7 +271,6 @@ jobs:
           gh release upload "$TAG" "$IPA" --clobber
 
   build-android:
-    environment: production
     needs: prepare-release
     runs-on: ubuntu-latest
     steps:
@@ -344,30 +314,7 @@ jobs:
           IFS=. read -r major minor patch <<< "$VERSION"
           CODE=$((major * 1000000 + minor * 1000 + patch))
           sed -i -E "s/versionCode [0-9]+/versionCode $CODE/; s/versionName .*/versionName \"$VERSION\"/" app/build.gradle
-          ./gradlew assembleRelease
-
-      - name: Sign and verify release APK
-        env:
-          STORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          STORE_PASS: ${{ secrets.ANDROID_STORE_PASSWORD }}
-          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          CERT: ${{ vars.ANDROID_CERT_SHA256 }}
-          TAG: ${{ needs.prepare-release.outputs.tag }}
-        run: |
-          set -euo pipefail
-          : "${STORE:?}" "${STORE_PASS:?}" "${KEY_PASS:?}" "${ALIAS:?}" "${CERT:?}"
-          umask 077
-          ks=$(mktemp)
-          trap 'rm -f "$ks"' EXIT
-          printf '%s' "$STORE" | base64 --decode > "$ks"
-          unset STORE
-          tools=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
-          apk="wind-movie-${TAG}-android.apk"
-          "$tools" sign --ks "$ks" --ks-key-alias "$ALIAS" --ks-pass env:STORE_PASS --key-pass env:KEY_PASS --out "$apk" android/app/build/outputs/apk/release/app-release-unsigned.apk
-          fingerprint=$("$tools" verify --print-certs "$apk" | awk '/Signer #1 certificate SHA-256 digest:/ {print $NF}')
-          expected=${CERT//:/}
-          [[ "$fingerprint" =~ ^[a-fA-F0-9]{64}$ && "${fingerprint,,}" == "${expected,,}" ]]
+          ./gradlew assembleDebug
 
       - name: Upload APK to GitHub Release
         env:
@@ -375,12 +322,12 @@ jobs:
         run: |
           TAG="${{ needs.prepare-release.outputs.tag }}"
           APK_OUT="wind-movie-${TAG}-android.apk"
+          cp android/app/build/outputs/apk/debug/app-debug.apk "$APK_OUT"
           test -s "$APK_OUT"
           gh release upload "$TAG" "$APK_OUT" --clobber
 
   publish-update-manifest:
     needs: [prepare-release, build-windows, build-macos, build-ios, build-android]
-    environment: production
     runs-on: ubuntu-latest
     steps:
       - name: Generate and upload unified latest.json update manifest
@@ -398,10 +345,7 @@ jobs:
           if not info['isDraft'] or info['targetCommitish'] != os.environ['GITHUB_SHA']:
               raise SystemExit('非当前提交草稿，停止发布')
           files = {a['name'] for a in info['assets'] if a['size'] > 0 and a['state'] == 'uploaded'}
-          required = {f'wind-movie-{tag}-{suffix}' for suffix in ('windows-x64-portable.zip', 'windows-x64-setup.exe', 'macos.dmg', 'macos-app.zip', 'android.apk', 'ios-unsigned.ipa', 'windows-x86_64-update.exe')}
-          required.add('update-windows-x86_64.json')
-          if not any(f'update-darwin-{arch}.json' in files and f'wind-movie-{tag}-darwin-{arch}-update.app.tar.gz' in files for arch in ('aarch64', 'x86_64')):
-              raise SystemExit('macOS 更新文件不完整')
+          required = {f'wind-movie-{tag}-{suffix}' for suffix in ('windows-x64-portable.zip', 'windows-x64-setup.exe', 'macos.dmg', 'macos-app.zip', 'android.apk', 'ios-unsigned.ipa')}
           if required - files:
               raise SystemExit(f'缺少发布文件：{sorted(required-files)}')
           assets = {}
