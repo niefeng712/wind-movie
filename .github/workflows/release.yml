@@ -345,6 +345,7 @@ jobs:
         run: |
           python3 - <<'EOF'
           import json, os, subprocess
+          from datetime import datetime, timezone
           tag = os.environ["TAG"]
           repo = os.environ["REPO"]
           raw = subprocess.check_output(["gh", "release", "view", tag, "-R", repo, "--json", "assets,body,publishedAt,isDraft,targetCommitish"], text=True)
@@ -356,9 +357,9 @@ jobs:
           if required - files:
               raise SystemExit(f'缺少发布文件：{sorted(required-files)}')
           assets = {}
-          for a in info.get("assets", []):
-              name = a["name"]
-              url = a.get("url") or f"https://github.com/{repo}/releases/download/{tag}/{name}"
+          # Draft asset URLs contain a temporary untagged-* path.
+          for name in sorted(required):
+              url = f"https://github.com/{repo}/releases/download/{tag}/{name}"
               if name.endswith("-setup.exe"):
                   assets["windows_exe"] = url
               elif name.endswith("-portable.zip"):
@@ -374,7 +375,7 @@ jobs:
           manifest = {
               "version": tag.lstrip("v"),
               "tag": tag,
-              "pub_date": info.get("publishedAt", ""),
+              "pub_date": info.get("publishedAt") or datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
               "notes": info.get("body", ""),
               "repository": f"https://github.com/{repo}",
               "assets": assets,

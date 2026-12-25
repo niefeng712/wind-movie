@@ -17,7 +17,7 @@ def commands(job):
 class ReleaseGate(unittest.TestCase):
     def render(self, suffixes, tag):
         code = commands('publish-update-manifest').split("<<'EOF'\n", 1)[1].split('\nEOF', 1)[0]
-        draft = dict(isDraft=True, targetCommitish='abc', assets=[
+        draft = dict(isDraft=True, targetCommitish='abc', publishedAt=None, assets=[
             dict(name=name, size=1, state='uploaded', url='https://example.invalid/draft')
             for name in suffixes])
         output = mock_open()
@@ -32,7 +32,11 @@ class ReleaseGate(unittest.TestCase):
             files = {f'wind-movie-{tag}-' + suffix for suffix in (
                 'windows-x64-portable.zip', 'windows-x64-setup.exe', 'macos.dmg', 'macos-app.zip',
                 'android.apk', 'ios-unsigned.ipa')}
-            self.assertEqual(len(self.render(files, tag)['assets']), 6)
+            manifest = self.render(files, tag)
+            self.assertEqual(set(manifest['assets'].values()), {
+                f'https://github.com/owner/project/releases/download/{tag}/{name}' for name in files
+            })
+            self.assertTrue(manifest['pub_date'])
             for missing in files:
                 with self.subTest(missing=missing), self.assertRaises(SystemExit):
                     self.render(files - {missing}, tag)
