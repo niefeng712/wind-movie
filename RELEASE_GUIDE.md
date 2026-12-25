@@ -1,5 +1,12 @@
 # 風的影视屋（wind-movie）四端打包与 Release 发布指南
 
+## 桌面更新迁移（发布前必读）
+
+- 使用 Tauri 2 官方 signer generate 在仓库外生成密钥对，离线备份。将公钥文件内容存入仓库变量 `WIND_UPDATER_PUBLIC_KEY`，私钥内容与密码分别存入 Actions Secrets `TAURI_SIGNING_PRIVATE_KEY`、`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。不要提交私钥。未配置时桌面签名构建停止，本地无公钥构建不启用升级。
+- 每次发布使用新的版本号，确保 package.json、Cargo.toml、tauri.conf.json、源管理页当前版本和标签一致。旧安装版需首次手动覆盖迁移；Windows 便携版不支持原地替换。macOS 应先将应用放入可写的应用目录。更新签名不替代系统代码签名或公证。
+- 桌面端读取独立的 update-平台-架构.json，不使用通用 latest.json。只为当前实际构建的架构上传更新包；缺包时不使用其他平台附件。Windows 安装版使用 quiet，macOS 使用签名应用归档。
+- 发布前用两个连续测试版本验证升级、重启和用户数据保留；另测断网、错误签名与缺包。Android 需相同签名及系统确认，iOS 未签名 IPA 需另行签名安装。
+
 本项目已内置完整的 GitHub Actions 自动发布流水线（`.github/workflows/release.yml`），同步到 GitHub 仓库 `niefeng712/wind-movie` 后即可自动编译并发布四个平台的安装包：
 
 | 平台 | 产物文件 | 说明 |

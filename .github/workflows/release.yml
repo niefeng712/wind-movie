@@ -35,6 +35,7 @@ env:
 
 jobs:
   prepare-release:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.get_tag.outputs.tag }}
@@ -42,15 +43,12 @@ jobs:
       - uses: actions/checkout@v4
       - name: Determine release tag
         id: get_tag
+        env:
+          REQUESTED: ${{ inputs.tag_name }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ github.event.inputs.tag_name }}" ]; then
-            TAG="${{ github.event.inputs.tag_name }}"
-          elif [ "${{ github.event_name }}" = "push" ] && [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            TAG="${GITHUB_REF#refs/tags/}"
-          else
-            VER=$(node -p "require('./package.json').version")
-            TAG="v${VER}"
-          fi
+          TAG="v$(node -p "require('./package.json').version")"
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ -z "$REQUESTED" || "$REQUESTED" == "$TAG" ]]
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "Resolved release tag: ${TAG}"
       - name: Create or verify GitHub Release
@@ -58,12 +56,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${{ steps.get_tag.outputs.tag }}"
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" \
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            test "$(gh release view "$TAG" --json isDraft,targetCommitish --jq '[.isDraft,.targetCommitish]|@tsv')" = "$(printf 'true\t%s' "$GITHUB_SHA")"
+            exit 0
+          fi
+          test -z "$(git ls-remote origin "refs/tags/$TAG")"
+          gh release create "$TAG" --draft \
             --target "${{ github.sha }}" \
             --title "風的影视屋 ($TAG)" \
             --notes "多平台自动构建发布：Windows (.exe / .zip)、macOS (.dmg / .zip)、Android (.apk)、iOS (.ipa) 及统一更新清单 latest.json"
 
   build-windows:
+    environment: production
     needs: prepare-release
     runs-on: windows-latest
     steps:
@@ -108,7 +112,14 @@ jobs:
           }
 
       - name: Build Tauri Windows (.exe)
-        run: npx tauri build --target x86_64-pc-windows-msvc --bundles nsis
+        shell: bash
+        env:
+          WIND_UPDATER_PUBLIC_KEY: ${{ vars.WIND_UPDATER_PUBLIC_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          : "${WIND_UPDATER_PUBLIC_KEY:?Missing updater public key}" "${TAURI_SIGNING_PRIVATE_KEY:?Missing signing key}"
+          npx tauri build --target x86_64-pc-windows-msvc --bundles nsis --config '{"bundle":{"createUpdaterArtifacts":true}}'
 
       - name: Package portable ZIP and upload assets
         shell: pwsh
@@ -128,7 +139,15 @@ jobs:
 
           gh release upload $TAG $exeOut $zipOut --clobber
 
+      - name: Publish signed Windows update
+        env:
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
+          WIND_UPDATER_PUBLIC_KEY: ${{ vars.WIND_UPDATER_PUBLIC_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/desktop-update.mjs
+
   build-macos:
+    environment: production
     needs: prepare-release
     runs-on: macos-15
     timeout-minutes: 45
@@ -178,7 +197,13 @@ jobs:
           fi
 
       - name: Build Tauri macOS (.dmg & .app)
-        run: npx tauri build --bundles dmg,app
+        env:
+          WIND_UPDATER_PUBLIC_KEY: ${{ vars.WIND_UPDATER_PUBLIC_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          : "${WIND_UPDATER_PUBLIC_KEY:?Missing updater public key}" "${TAURI_SIGNING_PRIVATE_KEY:?Missing signing key}"
+          npx tauri build --bundles dmg,app --config '{"bundle":{"createUpdaterArtifacts":true}}'
 
       - name: Package macOS assets and upload
         env:
@@ -196,6 +221,23 @@ jobs:
 
           gh release upload "$TAG" "$DMG_OUT" "$ZIP_OUT" --clobber
 
+      - name: Publish signed macOS update
+        env:
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
+          WIND_UPDATER_PUBLIC_KEY: ${{ vars.WIND_UPDATER_PUBLIC_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/desktop-update.mjs
+
+  build-ios:
+    needs: prepare-release
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --legacy-peer-deps --no-audit --no-fund && npm run build
       - name: Add and sync Capacitor iOS project
         run: |
           npm install --no-save --legacy-peer-deps --no-audit --no-fund @capacitor/core@^6 @capacitor/cli@^6 @capacitor/ios@^6
@@ -218,7 +260,10 @@ jobs:
 
       - name: Build unsigned iOS IPA
         run: |
+          VERSION=$(node -p "require('./package.json').version")
           cd ios/App
+          export BUILD_VERSION="$VERSION"
+          sed -i '' "s/MARKETING_VERSION = [^;]*;/MARKETING_VERSION = $VERSION;/g; s/CURRENT_PROJECT_VERSION = [^;]*;/CURRENT_PROJECT_VERSION = $GITHUB_RUN_NUMBER;/g" App.xcodeproj/project.pbxproj
           if [ -d "App.xcworkspace" ]; then
             xcodebuild \
               -workspace App.xcworkspace \
@@ -249,9 +294,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${{ needs.prepare-release.outputs.tag }}"
-          gh release upload "$TAG" "wind-movie-${TAG}-ios-unsigned.ipa" --clobber
+          IPA="wind-movie-${TAG}-ios-unsigned.ipa"
+          unzip -tq "$IPA"
+          unzip -Z1 "$IPA" | grep -Fx 'Payload/App.app/App'
+          gh release upload "$TAG" "$IPA" --clobber
 
   build-android:
+    environment: production
     needs: prepare-release
     runs-on: ubuntu-latest
     steps:
@@ -291,7 +340,34 @@ jobs:
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug
+          VERSION=$(node -p "require('../package.json').version")
+          IFS=. read -r major minor patch <<< "$VERSION"
+          CODE=$((major * 1000000 + minor * 1000 + patch))
+          sed -i -E "s/versionCode [0-9]+/versionCode $CODE/; s/versionName .*/versionName \"$VERSION\"/" app/build.gradle
+          ./gradlew assembleRelease
+
+      - name: Sign and verify release APK
+        env:
+          STORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          CERT: ${{ vars.ANDROID_CERT_SHA256 }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          : "${STORE:?}" "${STORE_PASS:?}" "${KEY_PASS:?}" "${ALIAS:?}" "${CERT:?}"
+          umask 077
+          ks=$(mktemp)
+          trap 'rm -f "$ks"' EXIT
+          printf '%s' "$STORE" | base64 --decode > "$ks"
+          unset STORE
+          tools=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          apk="wind-movie-${TAG}-android.apk"
+          "$tools" sign --ks "$ks" --ks-key-alias "$ALIAS" --ks-pass env:STORE_PASS --key-pass env:KEY_PASS --out "$apk" android/app/build/outputs/apk/release/app-release-unsigned.apk
+          fingerprint=$("$tools" verify --print-certs "$apk" | awk '/Signer #1 certificate SHA-256 digest:/ {print $NF}')
+          expected=${CERT//:/}
+          [[ "$fingerprint" =~ ^[a-fA-F0-9]{64}$ && "${fingerprint,,}" == "${expected,,}" ]]
 
       - name: Upload APK to GitHub Release
         env:
@@ -299,12 +375,12 @@ jobs:
         run: |
           TAG="${{ needs.prepare-release.outputs.tag }}"
           APK_OUT="wind-movie-${TAG}-android.apk"
-          cp android/app/build/outputs/apk/debug/app-debug.apk "$APK_OUT"
+          test -s "$APK_OUT"
           gh release upload "$TAG" "$APK_OUT" --clobber
 
   publish-update-manifest:
-    needs: [prepare-release, build-windows, build-macos, build-android]
-    if: always() && needs.prepare-release.result == 'success'
+    needs: [prepare-release, build-windows, build-macos, build-ios, build-android]
+    environment: production
     runs-on: ubuntu-latest
     steps:
       - name: Generate and upload unified latest.json update manifest
@@ -317,8 +393,17 @@ jobs:
           import json, os, subprocess
           tag = os.environ["TAG"]
           repo = os.environ["REPO"]
-          raw = subprocess.check_output(["gh", "release", "view", tag, "-R", repo, "--json", "assets,body,publishedAt"], text=True)
+          raw = subprocess.check_output(["gh", "release", "view", tag, "-R", repo, "--json", "assets,body,publishedAt,isDraft,targetCommitish"], text=True)
           info = json.loads(raw)
+          if not info['isDraft'] or info['targetCommitish'] != os.environ['GITHUB_SHA']:
+              raise SystemExit('非当前提交草稿，停止发布')
+          files = {a['name'] for a in info['assets'] if a['size'] > 0 and a['state'] == 'uploaded'}
+          required = {f'wind-movie-{tag}-{suffix}' for suffix in ('windows-x64-portable.zip', 'windows-x64-setup.exe', 'macos.dmg', 'macos-app.zip', 'android.apk', 'ios-unsigned.ipa', 'windows-x86_64-update.exe')}
+          required.add('update-windows-x86_64.json')
+          if not any(f'update-darwin-{arch}.json' in files and f'wind-movie-{tag}-darwin-{arch}-update.app.tar.gz' in files for arch in ('aarch64', 'x86_64')):
+              raise SystemExit('macOS 更新文件不完整')
+          if required - files:
+              raise SystemExit(f'缺少发布文件：{sorted(required-files)}')
           assets = {}
           for a in info.get("assets", []):
               name = a["name"]
@@ -348,3 +433,4 @@ jobs:
           print(json.dumps(manifest, ensure_ascii=False, indent=2))
           EOF
           gh release upload "$TAG" latest.json -R "$REPO" --clobber
+          gh release edit "$TAG" -R "$REPO" --draft=false --latest

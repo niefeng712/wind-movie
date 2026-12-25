@@ -1,0 +1,22 @@
+import { readFileSync, readdirSync, writeFileSync, copyFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { join } from 'node:path';
+
+const read = path => JSON.parse(readFileSync(path, 'utf8'));
+const version = read('src-tauri/tauri.conf.json').version;
+const tag = `v${version}`;
+if (tag !== process.env.RELEASE_TAG || version !== read('package.json').version) throw Error('发布版本不一致');
+const win = process.platform === 'win32';
+const platform = win ? 'windows-x86_64' : `darwin-${process.arch === 'arm64' ? 'aarch64' : 'x86_64'}`;
+const ext = win ? '.exe' : '.app.tar.gz';
+const dir = win ? 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis' : 'src-tauri/target/release/bundle/macos';
+const [file, extra] = readdirSync(dir).filter(n => n.endsWith(ext));
+if (!file || extra) throw Error('未找到唯一更新包');
+const signature = readFileSync(join(dir, file + '.sig'), 'utf8').trim();
+if (!signature || !process.env.WIND_UPDATER_PUBLIC_KEY?.trim()) throw Error('缺少更新签名或公钥');
+const asset = `wind-movie-${tag}-${platform}-update${ext}`;
+const manifest = `update-${platform}.json`;
+const url = `https://github.com/niefeng712/wind-movie/releases/download/${tag}/${asset}`;
+copyFileSync(join(dir, file), asset);
+writeFileSync(manifest, JSON.stringify({ version, platforms: { [platform]: { url, signature } } }));
+for (const name of [asset, manifest]) execFileSync('gh', ['release', 'upload', tag, name, '--clobber'], { stdio: 'inherit' });
