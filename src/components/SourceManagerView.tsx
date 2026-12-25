@@ -25,7 +25,13 @@ import {
   probeVodSource,
   tauriOpenExternalUrl,
 } from '../services/vodAdapter';
-import { desktopUpdate, selectMobileAsset } from '../services/update';
+import {
+  desktopUpdate,
+  getDesktopUpdateLabels,
+  selectMobileAsset,
+  type DesktopUpdateInfo,
+  type DesktopUpdateMode,
+} from '../services/update';
 import type { AppSettings, VodSource, VodSourceType } from '../types/movie';
 
 interface SourceManagerViewProps {
@@ -66,7 +72,7 @@ export function SourceManagerView({
   const isDesktopApp = useMemo(() => isTauriRuntime(), []);
 
   // In-app update check state
-  const CURRENT_VERSION = '3.0.6';
+  const CURRENT_VERSION = '3.0.7';
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<{
@@ -75,6 +81,7 @@ export function SourceManagerView({
     notes?: string;
     downloadUrl?: string;
     releasePage?: string;
+    mode?: DesktopUpdateMode;
     error?: string;
   } | null>(null);
 
@@ -94,10 +101,13 @@ export function SourceManagerView({
     setUpdateInfo(null);
     try {
       if (isDesktopApp) {
-        const version = await desktopUpdate<string | null>('check_desktop_update');
+        const result = await desktopUpdate<DesktopUpdateInfo | null>('check_desktop_update');
         setUpdateInfo({
-          status: version ? 'available' : 'latest', latestVersion: version || CURRENT_VERSION,
-          releasePage: 'https://github.com/niefeng712/wind-movie/releases/latest'
+          status: result ? 'available' : 'latest',
+          latestVersion: result?.version || CURRENT_VERSION,
+          notes: result?.notes || '',
+          mode: result?.mode,
+          releasePage: result?.releaseUrl || 'https://github.com/niefeng712/wind-movie/releases/latest',
         });
         return;
       }
@@ -140,14 +150,20 @@ export function SourceManagerView({
     }
   };
 
-  const handleInstallUpdate = async (downloadUrl: string) => {
+  const handleInstallUpdate = async (target: string) => {
     if (!isDesktopApp) {
-      window.location.href = downloadUrl;
+      window.location.href = target;
+      return;
+    }
+    if (updateInfo?.mode === 'manual') {
+      await handleOpenReleasePage(
+        updateInfo.releasePage || 'https://github.com/niefeng712/wind-movie/releases/latest',
+      );
       return;
     }
     setInstallingUpdate(true);
     try {
-      await desktopUpdate<void>('apply_desktop_update', downloadUrl);
+      await desktopUpdate<void>('apply_desktop_update', target);
     } catch (err) {
       flash('err', err instanceof Error ? err.message : String(err));
     } finally {
@@ -974,11 +990,11 @@ export function SourceManagerView({
                     >
                       <Download className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>
-                        {installingUpdate
-                          ? '正在下载并校验签名…'
-                          : isDesktopApp
-                            ? '立即更新并重启'
-                            : '获取当前平台更新包'}
+                        {isDesktopApp
+                          ? installingUpdate
+                            ? getDesktopUpdateLabels(updateInfo.mode).progressLabel
+                            : getDesktopUpdateLabels(updateInfo.mode).actionLabel
+                          : '获取当前平台更新包'}
                       </span>
                     </button>
                   )}
@@ -998,7 +1014,7 @@ export function SourceManagerView({
         )}
 
         <p className="mt-3 text-[11px] leading-relaxed text-ink-subtle">
-          桌面版未配置更新签名时，请从官方发布页下载安装包手动更新。Android 需系统确认且签名一致，iOS 需重新签名安装。请勿卸载旧版，以免丢失本地数据。
+          Windows 版支持后台自动更新并重启（便携版直接替换程序文件，安装版静默覆盖），不弹出安装向导；更新包会先通过 GitHub 官方 SHA-256 校验。macOS 请下载安装包手动更新，Android 需系统确认且签名一致，iOS 需重新签名安装。请勿卸载旧版，以免丢失本地数据。
         </p>
       </section>
     </div>

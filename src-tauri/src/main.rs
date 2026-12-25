@@ -751,6 +751,30 @@ fn get_local_media_proxy_base() -> Result<String, String> {
 // In-app updater helpers (GitHub Releases only)
 // ---------------------------------------------------------------------------
 
+const GITHUB_RELEASE_API_LATEST: &str =
+    "https://api.github.com/repos/niefeng712/wind-movie/releases/latest";
+const MIN_UPDATE_BYTES: u64 = 1_000_000;
+const MAX_UPDATE_BYTES: u64 = 200 * 1024 * 1024;
+
+struct UpdateInFlightGuard(&'static std::sync::atomic::AtomicBool);
+
+impl UpdateInFlightGuard {
+    fn acquire(flag: &'static std::sync::atomic::AtomicBool) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        if flag.swap(true, Ordering::SeqCst) {
+            None
+        } else {
+            Some(Self(flag))
+        }
+    }
+}
+
+impl Drop for UpdateInFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 fn validate_github_release_url(raw: &str) -> Result<reqwest::Url, String> {
     let parsed = reqwest::Url::parse(raw.trim()).map_err(|_| "无效的更新链接".to_string())?;
     if parsed.scheme() != "https" {
@@ -763,14 +787,410 @@ fn validate_github_release_url(raw: &str) -> Result<reqwest::Url, String> {
     Ok(parsed)
 }
 
-async fn desktop_release(app: &tauri::AppHandle) -> Result<Option<tauri_plugin_updater::Update>, String> {
-    use tauri_plugin_updater::UpdaterExt;
-    if option_env!("WIND_UPDATER_PUBLIC_KEY").unwrap_or("").trim().is_empty() {
-        return Err("此构建未配置更新公钥，无法自动升级".into());
+fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let mut parts = trimmed.split('.');
+    let major = parts.next()?;
+    let minor = parts.next()?;
+    let patch = parts.next()?;
+    if parts.next().is_some() {
+        return None;
     }
-    let updater = app.updater_builder().timeout(Duration::from_secs(180))
-        .build().map_err(|e| e.to_string())?;
-    let update = updater.check().await.map_err(|e| format!("当前平台更新清单不可用：{e}"))?;
+    let parse_num = |s: &str| {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse::<u64>().ok()
+    };
+    Some((parse_num(major)?, parse_num(minor)?, parse_num(patch)?))
+}
+
+fn is_version_newer(latest: &str, current: &str) -> bool {
+    matches!(
+        (parse_semver(latest), parse_semver(current)),
+        (Some(l), Some(c)) if l > c
+    )
+}
+
+fn extract_expected_sha256(digest_field: Option<&str>) -> Option<String> {
+    let raw = digest_field?.trim();
+    let (algo, hex) = raw.split_once(':')?;
+    if !algo.eq_ignore_ascii_case("sha256") {
+        return None;
+    }
+    let hex = hex.trim();
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(hex.to_ascii_lowercase())
+}
+
+fn validate_windows_update_asset_url(
+    raw: &str,
+    expected_tag: &str,
+    expected_filename: &str,
+) -> Result<reqwest::Url, String> {
+    let parsed = validate_github_release_url(raw)?;
+    let expected_path =
+        format!("/niefeng712/wind-movie/releases/download/{expected_tag}/{expected_filename}");
+    if parsed.path() != expected_path || parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("更新包地址不符合官方发布规范".to_string());
+    }
+    Ok(parsed)
+}
+
+fn has_signing_pubkey() -> bool {
+    !option_env!("WIND_UPDATER_PUBLIC_KEY")
+        .unwrap_or("")
+        .trim()
+        .is_empty()
+}
+
+fn build_update_http_client(disable_proxy: bool, timeout_secs: u64) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(timeout_secs))
+        .redirect(reqwest::redirect::Policy::limited(8))
+        .user_agent(format!("wind-movie/{}", env!("CARGO_PKG_VERSION")));
+    if disable_proxy {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|e| format!("初始化更新客户端失败: {}", format_error_chain(&e)))
+}
+
+async fn fetch_latest_github_release() -> Result<serde_json::Value, String> {
+    async fn attempt(disable_proxy: bool) -> Result<String, (bool, String)> {
+        let client = build_update_http_client(disable_proxy, 20).map_err(|e| (false, e))?;
+        let resp = client
+            .get(GITHUB_RELEASE_API_LATEST)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+            .map_err(|e| (true, format_error_chain(&e)))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let retryable = matches!(status.as_u16(), 502 | 504);
+            return Err((retryable, format!("GitHub 接口返回 HTTP {status}")));
+        }
+        resp.text()
+            .await
+            .map_err(|e| (false, format!("读取版本信息失败: {}", format_error_chain(&e))))
+    }
+
+    let text = match attempt(false).await {
+        Ok(body) => body,
+        Err((true, first_err)) => attempt(true).await.map_err(|(_, direct_err)| {
+            format!("代理检查更新失败({first_err})；直连重试也失败({direct_err})")
+        })?,
+        Err((false, err)) => return Err(err),
+    };
+
+    serde_json::from_str::<serde_json::Value>(&text)
+        .map_err(|e| format!("解析 GitHub 版本清单失败: {e}"))
+}
+
+fn find_release_asset<'a>(
+    release: &'a serde_json::Value,
+    expected_name: &str,
+) -> Option<(&'a str, String)> {
+    let assets = release.get("assets")?.as_array()?;
+    for asset in assets {
+        let name = asset.get("name").and_then(|v| v.as_str())?;
+        if name == expected_name {
+            let url = asset.get("browser_download_url").and_then(|v| v.as_str())?;
+            let digest = extract_expected_sha256(asset.get("digest").and_then(|v| v.as_str()))?;
+            return Some((url, digest));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn is_nsis_installed(exe_path: &std::path::Path) -> bool {
+    exe_path
+        .parent()
+        .map(|dir| dir.join("uninstall.exe").is_file())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "windows")]
+fn ensure_dir_writable(exe_path: &std::path::Path) -> Result<(), String> {
+    let dir = exe_path
+        .parent()
+        .ok_or_else(|| "无法定位当前程序目录".to_string())?;
+    let probe = dir.join(format!(".wind-movie-write-check-{}.tmp", std::process::id()));
+    std::fs::write(&probe, b"ok").map_err(|_| {
+        "当前程序目录没有写入权限，无法后台直接替换（请移至用户目录或从官网下载）".to_string()
+    })?;
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+async fn download_update_file(url: &reqwest::Url, dest: &std::path::Path) -> Result<u64, String> {
+    async fn attempt(
+        disable_proxy: bool,
+        url: &reqwest::Url,
+        dest: &std::path::Path,
+    ) -> Result<u64, (bool, String)> {
+        let client = build_update_http_client(disable_proxy, 180).map_err(|e| (false, e))?;
+        let mut resp = client
+            .get(url.clone())
+            .send()
+            .await
+            .map_err(|e| (true, format_error_chain(&e)))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let retryable = matches!(status.as_u16(), 502 | 504);
+            return Err((retryable, format!("下载更新包失败（HTTP {status}）")));
+        }
+        if let Some(len) = resp.content_length() {
+            if len > MAX_UPDATE_BYTES {
+                return Err((false, "更新包体积超出安全限制".to_string()));
+            }
+        }
+        let mut file =
+            std::fs::File::create(dest).map_err(|e| (false, format!("创建临时文件失败: {e}")))?;
+        let mut total: u64 = 0;
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| (true, format!("下载中断: {}", format_error_chain(&e))))?
+        {
+            total = total.saturating_add(chunk.len() as u64);
+            if total > MAX_UPDATE_BYTES {
+                let _ = std::fs::remove_file(dest);
+                return Err((false, "更新包体积超出安全限制".to_string()));
+            }
+            file.write_all(&chunk)
+                .map_err(|e| (false, format!("写入临时文件失败: {e}")))?;
+        }
+        file.flush()
+            .map_err(|e| (false, format!("保存更新包失败: {e}")))?;
+        if total < MIN_UPDATE_BYTES {
+            let _ = std::fs::remove_file(dest);
+            return Err((false, "下载的更新包不完整".to_string()));
+        }
+        Ok(total)
+    }
+
+    match attempt(false, url, dest).await {
+        Ok(bytes) => Ok(bytes),
+        Err((true, first_err)) => attempt(true, url, dest).await.map_err(|(_, direct_err)| {
+            let _ = std::fs::remove_file(dest);
+            format!("代理下载失败({first_err})；直连重试也失败({direct_err})")
+        }),
+        Err((false, err)) => {
+            let _ = std::fs::remove_file(dest);
+            Err(err)
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn verify_file_sha256(path: &std::path::Path, expected_hex: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let output = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            "$ErrorActionPreference='Stop'; (Get-FileHash -LiteralPath $env:WM_PKG_PATH -Algorithm SHA256).Hash.ToLowerInvariant()",
+        ])
+        .env("WM_PKG_PATH", path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("无法校验更新包完整性: {e}"))?;
+    if !output.status.success() {
+        return Err("校验更新包 SHA-256 失败".to_string());
+    }
+    let actual = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .to_ascii_lowercase();
+    if actual.len() != 64 || !actual.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("获取更新包校验值异常".to_string());
+    }
+    if actual != expected_hex {
+        return Err("更新包 SHA-256 校验不一致，已拒绝更新".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn extract_portable_exe(
+    zip_path: &std::path::Path,
+    stage_dir: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let output = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            "$ErrorActionPreference='Stop'; Expand-Archive -LiteralPath $env:WM_ZIP_PATH -DestinationPath $env:WM_STAGE_DIR -Force",
+        ])
+        .env("WM_ZIP_PATH", zip_path)
+        .env("WM_STAGE_DIR", stage_dir)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("解压便携更新包失败: {e}"))?;
+    if !output.status.success() {
+        return Err("解压便携更新包失败".to_string());
+    }
+    let exe_path = stage_dir.join("wind-movie.exe");
+    if !exe_path.is_file() {
+        return Err("便携更新包中未找到 wind-movie.exe".to_string());
+    }
+    let mut header = [0u8; 2];
+    let mut f = std::fs::File::open(&exe_path).map_err(|e| format!("读取新版本程序失败: {e}"))?;
+    f.read_exact(&mut header)
+        .map_err(|_| "新版本程序文件已损坏".to_string())?;
+    if &header != b"MZ" {
+        return Err("新版本程序格式无效".to_string());
+    }
+    Ok(exe_path)
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_portable_replace_helper(
+    tmp_dir: &std::path::Path,
+    new_exe: &std::path::Path,
+    target_exe: &std::path::Path,
+) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$pidNum = [int]$env:WM_PID
+$target = $env:WM_TARGET_EXE
+$newExe = $env:WM_NEW_EXE
+$tmpDir = $env:WM_TMP_DIR
+$backup = "$target.old"
+for ($i = 0; $i -lt 100; $i++) {
+    if (-not (Get-Process -Id $pidNum -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 200
+}
+Start-Sleep -Milliseconds 300
+$replaced = $false
+for ($i = 0; $i -lt 30; $i++) {
+    try {
+        if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $target) { Move-Item -LiteralPath $target -Destination $backup -Force }
+        Copy-Item -LiteralPath $newExe -Destination $target -Force
+        $replaced = $true
+        break
+    } catch {
+        if (-not (Test-Path -LiteralPath $target) -and (Test-Path -LiteralPath $backup)) {
+            Move-Item -LiteralPath $backup -Destination $target -Force -ErrorAction SilentlyContinue
+        }
+        Start-Sleep -Milliseconds 300
+    }
+}
+if ($replaced) {
+    Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+    Start-Process -FilePath $target -WorkingDirectory (Split-Path -Parent $target) | Out-Null
+} elseif (-not (Test-Path -LiteralPath $target) -and (Test-Path -LiteralPath $backup)) {
+    Move-Item -LiteralPath $backup -Destination $target -Force -ErrorAction SilentlyContinue
+    Start-Process -FilePath $target -WorkingDirectory (Split-Path -Parent $target) | Out-Null
+}
+if (Test-Path -LiteralPath $tmpDir) {
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+"#;
+    std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ])
+        .env("WM_PID", std::process::id().to_string())
+        .env("WM_TARGET_EXE", target_exe)
+        .env("WM_NEW_EXE", new_exe)
+        .env("WM_TMP_DIR", tmp_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+        .spawn()
+        .map_err(|e| format!("启动后台替换进程失败: {e}"))?;
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_silent_installer_helper(
+    tmp_dir: &std::path::Path,
+    installer_path: &std::path::Path,
+    target_exe: &std::path::Path,
+) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$pidNum = [int]$env:WM_PID
+$target = $env:WM_TARGET_EXE
+$installer = $env:WM_INSTALLER
+$tmpDir = $env:WM_TMP_DIR
+for ($i = 0; $i -lt 100; $i++) {
+    if (-not (Get-Process -Id $pidNum -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 200
+}
+Start-Sleep -Milliseconds 300
+$proc = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru
+if ($proc -and $proc.ExitCode -eq 0 -and (Test-Path -LiteralPath $target)) {
+    Start-Process -FilePath $target -WorkingDirectory (Split-Path -Parent $target) | Out-Null
+}
+if (Test-Path -LiteralPath $tmpDir) {
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+"#;
+    std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ])
+        .env("WM_PID", std::process::id().to_string())
+        .env("WM_TARGET_EXE", target_exe)
+        .env("WM_INSTALLER", installer_path)
+        .env("WM_TMP_DIR", tmp_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+        .spawn()
+        .map_err(|e| format!("启动后台静默更新失败: {e}"))?;
+    Ok(())
+}
+
+async fn desktop_release(
+    app: &tauri::AppHandle,
+) -> Result<Option<tauri_plugin_updater::Update>, String> {
+    use tauri_plugin_updater::UpdaterExt;
+    let updater = app
+        .updater_builder()
+        .timeout(Duration::from_secs(180))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let update = updater
+        .check()
+        .await
+        .map_err(|e| format!("当前平台更新清单不可用：{e}"))?;
     if let Some(candidate) = &update {
         validate_github_release_url(candidate.download_url.as_str())?;
     }
@@ -778,20 +1198,184 @@ async fn desktop_release(app: &tauri::AppHandle) -> Result<Option<tauri_plugin_u
 }
 
 #[tauri::command]
-async fn check_desktop_update(app: tauri::AppHandle) -> Result<Option<String>, String> {
-    Ok(desktop_release(&app).await?.map(|update| update.version))
+async fn check_desktop_update(app: tauri::AppHandle) -> Result<Option<serde_json::Value>, String> {
+    if has_signing_pubkey() {
+        let Some(candidate) = desktop_release(&app).await? else {
+            return Ok(None);
+        };
+        return Ok(Some(serde_json::json!({
+            "version": candidate.version,
+            "notes": candidate.body.unwrap_or_default(),
+            "releaseUrl": "https://github.com/niefeng712/wind-movie/releases/latest",
+            "mode": "signed",
+        })));
+    }
+
+    let release = fetch_latest_github_release().await?;
+    let tag = release
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let latest = tag.trim_start_matches(['v', 'V']);
+    if !is_version_newer(latest, env!("CARGO_PKG_VERSION")) {
+        return Ok(None);
+    }
+
+    let notes = release
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let release_url = release
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .filter(|u| validate_github_release_url(u).is_ok())
+        .unwrap_or("https://github.com/niefeng712/wind-movie/releases/latest")
+        .to_string();
+
+    #[cfg(target_os = "windows")]
+    let mode = {
+        let exe_path = std::env::current_exe().ok();
+        let nsis = exe_path.as_deref().map_or(false, is_nsis_installed);
+        let expected_name = if nsis {
+            format!("wind-movie-v{latest}-windows-x64-setup.exe")
+        } else {
+            format!("wind-movie-v{latest}-windows-x64-portable.zip")
+        };
+        match find_release_asset(&release, &expected_name) {
+            Some((url, _)) if validate_windows_update_asset_url(url, tag, &expected_name).is_ok() => {
+                if nsis {
+                    "silent-installer"
+                } else {
+                    "portable-replace"
+                }
+            }
+            _ => "manual",
+        }
+    };
+
+    #[cfg(not(target_os = "windows"))]
+    let mode = "manual";
+
+    Ok(Some(serde_json::json!({
+        "version": latest,
+        "notes": notes,
+        "releaseUrl": release_url,
+        "mode": mode,
+    })))
 }
 
 #[tauri::command]
 async fn apply_desktop_update(app: tauri::AppHandle, version: String) -> Result<(), String> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let update = desktop_release(&app).await?
-        .filter(|u| u.version == version).ok_or("版本已变化，请重新检查更新")?;
-    let bytes = update.download(|_, _| {}, || {}).await
-        .map_err(|e| format!("下载或签名校验失败：{e}"))?;
-    let _guard = LOCK.try_lock().map_err(|_| "正在更新")?;
-    update.install(bytes).map_err(|e| format!("无法应用更新：{e}"))?;
-    app.restart()
+    static UPDATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let _guard = UpdateInFlightGuard::acquire(&UPDATING).ok_or("正在执行更新，请稍候")?;
+
+    let target_ver = version.trim().trim_start_matches(['v', 'V']).to_string();
+    if parse_semver(&target_ver).is_none() {
+        return Err("无效的目标版本号".to_string());
+    }
+    if !is_version_newer(&target_ver, env!("CARGO_PKG_VERSION")) {
+        return Err("当前已是该版本或更新版本".to_string());
+    }
+
+    if has_signing_pubkey() {
+        let update = desktop_release(&app)
+            .await?
+            .filter(|u| u.version.trim_start_matches(['v', 'V']) == target_ver)
+            .ok_or("版本已变化，请重新检查更新")?;
+        let bytes = update
+            .download(|_, _| {}, || {})
+            .await
+            .map_err(|e| format!("下载或签名校验失败：{e}"))?;
+        update
+            .install(bytes)
+            .map_err(|e| format!("无法应用更新：{e}"))?;
+        app.restart();
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let exe_path =
+            std::env::current_exe().map_err(|e| format!("无法定位当前程序路径: {e}"))?;
+        let nsis = is_nsis_installed(&exe_path);
+        if !nsis {
+            ensure_dir_writable(&exe_path)?;
+        }
+
+        let release = fetch_latest_github_release().await?;
+        let tag = release
+            .get("tag_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let latest = tag.trim_start_matches(['v', 'V']);
+        if latest != target_ver {
+            return Err("最新版本已变化，请重新检查更新".to_string());
+        }
+
+        let expected_name = if nsis {
+            format!("wind-movie-v{latest}-windows-x64-setup.exe")
+        } else {
+            format!("wind-movie-v{latest}-windows-x64-portable.zip")
+        };
+        let (raw_url, expected_sha256) = find_release_asset(&release, &expected_name)
+            .ok_or_else(|| "当前版本缺少可用的更新包或官方 SHA-256 校验信息".to_string())?;
+        let url = validate_windows_update_asset_url(raw_url, tag, &expected_name)?;
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "wind-movie-update-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_dir)
+            .map_err(|e| format!("创建临时更新目录失败: {e}"))?;
+
+        let pkg_path = tmp_dir.join(&expected_name);
+        if let Err(err) = download_update_file(&url, &pkg_path).await {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err(err);
+        }
+        if let Err(err) = verify_file_sha256(&pkg_path, &expected_sha256) {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err(err);
+        }
+
+        if nsis {
+            if let Err(err) = spawn_silent_installer_helper(&tmp_dir, &pkg_path, &exe_path) {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return Err(err);
+            }
+        } else {
+            let stage_dir = tmp_dir.join("extracted");
+            if let Err(e) = std::fs::create_dir_all(&stage_dir) {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return Err(format!("创建解压目录失败: {e}"));
+            }
+            let new_exe = match extract_portable_exe(&pkg_path, &stage_dir) {
+                Ok(p) => p,
+                Err(err) => {
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    return Err(err);
+                }
+            };
+            if let Err(err) = spawn_portable_replace_helper(&tmp_dir, &new_exe, &exe_path) {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return Err(err);
+            }
+        }
+
+        app.exit(0);
+        return Ok(());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("当前系统未配置更新签名，请前往 GitHub 官方发布页下载更新包".to_string())
+    }
 }
 
 #[tauri::command]
@@ -825,9 +1409,11 @@ fn open_external_url(url: String) -> Result<(), String> {
 fn main() {
     start_local_media_proxy();
     tauri::Builder::default()
-        .plugin(tauri_plugin_updater::Builder::new()
-            .pubkey(option_env!("WIND_UPDATER_PUBLIC_KEY").unwrap_or("").trim())
-            .build())
+        .plugin(
+            tauri_plugin_updater::Builder::new()
+                .pubkey(option_env!("WIND_UPDATER_PUBLIC_KEY").unwrap_or("").trim())
+                .build(),
+        )
         .invoke_handler(tauri::generate_handler![
             native_fetch_text,
             get_local_media_proxy_base,
@@ -837,4 +1423,46 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running wind-movie desktop app");
+}
+
+#[cfg(test)]
+mod updater_tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_compares_semver() {
+        assert_eq!(parse_semver("v3.0.7"), Some((3, 0, 7)));
+        assert_eq!(parse_semver("3.0.6"), Some((3, 0, 6)));
+        assert_eq!(parse_semver("3.0.6-beta"), None);
+        assert_eq!(parse_semver("../3.0.6"), None);
+        assert!(is_version_newer("3.0.7", "3.0.6"));
+        assert!(!is_version_newer("3.0.6", "3.0.6"));
+        assert!(!is_version_newer("3.0.5", "3.0.6"));
+    }
+
+    #[test]
+    fn validates_sha256_digest_and_asset_urls() {
+        let valid_hex = "a".repeat(64);
+        assert_eq!(
+            extract_expected_sha256(Some(&format!("sha256:{valid_hex}"))),
+            Some(valid_hex.clone())
+        );
+        assert_eq!(extract_expected_sha256(Some("md5:1234")), None);
+        assert_eq!(extract_expected_sha256(Some("sha256:short")), None);
+        assert!(validate_windows_update_asset_url(
+            "https://github.com/niefeng712/wind-movie/releases/download/v3.0.7/wind-movie-v3.0.7-windows-x64-portable.zip",
+            "v3.0.7",
+            "wind-movie-v3.0.7-windows-x64-portable.zip"
+        ).is_ok());
+        assert!(validate_windows_update_asset_url(
+            "https://github.com/evil/wind-movie/releases/download/v3.0.7/wind-movie-v3.0.7-windows-x64-portable.zip",
+            "v3.0.7",
+            "wind-movie-v3.0.7-windows-x64-portable.zip"
+        ).is_err());
+        assert!(validate_windows_update_asset_url(
+            "https://github.com/niefeng712/wind-movie/releases/download/v3.0.7/other.exe",
+            "v3.0.7",
+            "wind-movie-v3.0.7-windows-x64-portable.zip"
+        ).is_err());
+    }
 }
