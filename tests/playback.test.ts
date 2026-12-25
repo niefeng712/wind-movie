@@ -3,6 +3,19 @@ import assert from 'node:assert/strict';
 import { probeVodSource, fetchRemoteCatalog, fetchAndParseSourceImportUrl } from '../src/services/vodAdapter';
 import { clientMediaUrl, preferNativeHls } from '../src/services/playback';
 
+test('仅非凡的桌面 HLS 入口选择自动网络，保留签名和原有播放路径', () => {
+    const base = 'http://127.0.0.1:12000';
+    const api = 'https://cj.ffzyapi.com/api.php/provide/vod/at/json/';
+    const raw = 'https://demo.invalid/master.m3u8?k=a%2Bb&route=foo';
+    const url = new URL(clientMediaUrl(raw, true, base, api));
+    assert.equal(url.searchParams.get('route'), 'auto');
+    assert.equal(url.searchParams.get('url'), raw);
+    assert.equal(clientMediaUrl(raw, true, base, 'https://cj.ffzyapi.com.example.org/'),
+        clientMediaUrl(raw, true, base));
+    assert.equal(clientMediaUrl(raw, true, null, api), raw);
+    assert.equal(clientMediaUrl(raw, false, base, api), raw);
+});
+
 test('桌面 HLS 保留查询参数，普通视频直接交给系统流式播放', () => {
     const base = 'http://127.0.0.1:12000';
     const raw = 'https://example.org/a.m3u8?token=x%2By&v=1';

@@ -66,7 +66,7 @@ export function SourceManagerView({
   const isDesktopApp = useMemo(() => isTauriRuntime(), []);
 
   // In-app update check state
-  const CURRENT_VERSION = '3.0.5';
+  const CURRENT_VERSION = '3.0.6';
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<{
@@ -922,7 +922,15 @@ export function SourceManagerView({
           <div>
             <h2 className="font-display text-lg font-semibold text-ink">版本与客户端更新</h2>
             <p className="mt-1 text-xs text-ink-muted tabular-nums">
-              当前版本：v{CURRENT_VERSION} · 自动对接 GitHub Releases（niefeng712/wind-movie）与统一更新清单 latest.json
+              当前版本：v{CURRENT_VERSION} · {isDesktopApp ? (
+                <button
+                  type="button"
+                  onClick={() => handleOpenReleasePage('https://github.com/niefeng712/wind-movie/releases/latest')}
+                  className="cursor-pointer text-accent hover:underline"
+                >
+                  前往 GitHub 下载最新版
+                </button>
+              ) : '自动对接 GitHub Releases（niefeng712/wind-movie）与统一更新清单 latest.json'}
             </p>
           </div>
           <button
@@ -990,7 +998,7 @@ export function SourceManagerView({
         )}
 
         <p className="mt-3 text-[11px] leading-relaxed text-ink-subtle">
-          桌面安装版校验签名后原位更新并重启。Android 需系统确认且签名一致，iOS 需重新签名安装。请勿卸载旧版，以免丢失本地数据。
+          桌面版未配置更新签名时，请从官方发布页下载安装包手动更新。Android 需系统确认且签名一致，iOS 需重新签名安装。请勿卸载旧版，以免丢失本地数据。
         </p>
       </section>
     </div>

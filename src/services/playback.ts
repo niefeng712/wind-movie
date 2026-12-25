@@ -1,8 +1,11 @@
 // 普通视频交给系统按需读取，避免本机 HLS 转发器缓存整个文件。
-export function clientMediaUrl(raw: string, hls: boolean, base: string | null | undefined): string {
+export function clientMediaUrl(raw: string, hls: boolean, base: string | null | undefined, sourceUrl?: string): string {
     if (!hls || !/^https?:\/\//i.test(raw)) return raw;
     if (base === undefined) return '';
-    return base ? `${base}/media?url=${encodeURIComponent(raw)}` : raw;
+    if (!base) return raw;
+    // 只给非凡源的本机转发请求加标记，不能修改上游签名地址。
+    const autoRoute = /^https?:\/\/cj\.ffzyapi\.com\/api\.php\/provide\/vod(?:[/?]|$)/i.test(sourceUrl?.trim() ?? '');
+    return `${base}/media?${autoRoute ? 'route=auto&' : ''}url=${encodeURIComponent(raw)}`;
 }
 
 export function preferNativeHls(mobile: boolean, support: CanPlayTypeResult): boolean {

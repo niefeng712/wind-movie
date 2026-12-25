@@ -203,15 +203,16 @@ export function PlayerView({
   }, [danmakuEnabled, episodeDanmaku, currentTime]);
 
   const isHls = Boolean(activeEpisode?.url.toLowerCase().includes('.m3u8') || activeLine?.format === 'hls');
+  const sourceUrl = sources.find((source) => source.id === item.sourceId)?.url;
   const effectiveUrl = useMemo(() => {
     const raw = activeEpisode?.url || '';
     if (!raw) return '';
-    if (isDesktopApp) return clientMediaUrl(raw, isHls, localMediaProxyBase);
+    if (isDesktopApp) return clientMediaUrl(raw, isHls, localMediaProxyBase, sourceUrl);
     if (!packagedApp && useProxyStream && raw.toLowerCase().includes('.m3u8')) {
       return `/api/proxy/m3u8?url=${encodeURIComponent(raw)}`;
     }
     return raw;
-  }, [activeEpisode?.url, isHls, isDesktopApp, localMediaProxyBase, useProxyStream, packagedApp]);
+  }, [activeEpisode?.url, isHls, isDesktopApp, localMediaProxyBase, sourceUrl, useProxyStream, packagedApp]);
 
   const persistProgress = useCallback(
     (timeOverride?: number, durOverride?: number) => {
@@ -353,12 +354,14 @@ export function PlayerView({
 
     const nativeHls = preferNativeHls(packagedApp && !isDesktopApp, video.canPlayType('application/vnd.apple.mpegurl'));
     if (isHls && !nativeHls && Hls.isSupported()) {
+      const autoRoute = localMediaProxyBase && effectiveUrl.startsWith(`${localMediaProxyBase}/media?route=auto&`);
       const hls = new Hls({
         enableWorker: true,
         lowLatencyMode: false,
         backBufferLength: 90,
         maxBufferLength: 30,
-        manifestLoadingTimeOut: 10000,
+        manifestLoadingTimeOut: autoRoute ? 18000 : 10000,
+        ...(autoRoute ? { levelLoadingTimeOut: 18000 } : {}),
         manifestLoadingMaxRetry: 1,
         fragLoadingTimeOut: 12000,
         fragLoadingMaxRetry: 2,

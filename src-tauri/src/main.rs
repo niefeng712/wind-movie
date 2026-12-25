@@ -54,12 +54,19 @@ fn direct_client() -> Result<&'static reqwest::Client, String> {
         .map_err(|e| e.clone())
 }
 
-fn media_proxy_client() -> Result<&'static reqwest::Client, String> {
-    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| build_client(false, 25))
-        .as_ref()
-        .map_err(|e| e.clone())
+fn media_proxy_client(refresh: bool) -> Result<reqwest::Client, String> {
+    // reqwest reads system proxy settings at construction. Refresh at playback
+    // start, not on every segment. Clones share a pool and hold no mutex on I/O.
+    static CLIENT: std::sync::Mutex<Option<reqwest::Client>> = std::sync::Mutex::new(None);
+    let mut slot = CLIENT.lock().map_err(|_| "媒体客户端不可用".to_string())?;
+    if !refresh {
+        if let Some(client) = slot.as_ref() {
+            return Ok(client.clone());
+        }
+    }
+    let client = build_client(false, 25)?;
+    *slot = Some(client.clone());
+    Ok(client)
 }
 
 fn media_direct_client() -> Result<&'static reqwest::Client, String> {
@@ -200,7 +207,7 @@ fn extract_query_param(query: &str, name: &str) -> Option<String> {
     None
 }
 
-fn rewrite_uri_attrs(line: &str, base_url: &reqwest::Url, proxy_base: &str) -> String {
+fn rewrite_uri_attrs(line: &str, base_url: &reqwest::Url, prefix: &str) -> String {
     let marker = "URI=\"";
     let mut result = String::with_capacity(line.len() + 64);
     let mut rest = line;
@@ -213,8 +220,7 @@ fn rewrite_uri_attrs(line: &str, base_url: &reqwest::Url, proxy_base: &str) -> S
             if let Ok(resolved) = base_url.join(raw_uri) {
                 let s = resolved.as_str();
                 if s.starts_with("http://") || s.starts_with("https://") {
-                    result.push_str(proxy_base);
-                    result.push_str("/media?url=");
+                    result.push_str(prefix);
                     result.push_str(&percent_encode(s));
                 } else {
                     result.push_str(raw_uri);
@@ -233,7 +239,7 @@ fn rewrite_uri_attrs(line: &str, base_url: &reqwest::Url, proxy_base: &str) -> S
     result
 }
 
-fn rewrite_m3u8_playlist(body: &str, base_url: &reqwest::Url, proxy_base: &str) -> String {
+fn rewrite_m3u8_playlist(body: &str, base_url: &reqwest::Url, prefix: &str) -> String {
     let mut out = String::with_capacity(body.len() * 2);
     for raw_line in body.lines() {
         let trimmed = raw_line.trim();
@@ -243,7 +249,7 @@ fn rewrite_m3u8_playlist(body: &str, base_url: &reqwest::Url, proxy_base: &str) 
         }
         if trimmed.starts_with('#') {
             if trimmed.contains("URI=\"") {
-                out.push_str(&rewrite_uri_attrs(trimmed, base_url, proxy_base));
+                out.push_str(&rewrite_uri_attrs(trimmed, base_url, prefix));
             } else {
                 out.push_str(trimmed);
             }
@@ -251,8 +257,7 @@ fn rewrite_m3u8_playlist(body: &str, base_url: &reqwest::Url, proxy_base: &str) 
         } else if let Ok(resolved) = base_url.join(trimmed) {
             let s = resolved.as_str();
             if s.starts_with("http://") || s.starts_with("https://") {
-                out.push_str(proxy_base);
-                out.push_str("/media?url=");
+                out.push_str(prefix);
                 out.push_str(&percent_encode(s));
             } else {
                 out.push_str(trimmed);
@@ -279,12 +284,17 @@ async fn send_media_get(
     client: &reqwest::Client,
     target: &str,
     range_header: Option<&str>,
+    auto_playlist: bool,
 ) -> Result<MediaUpstreamResponse, String> {
     let mut req = client
         .get(target)
         .header("Accept", "*/*")
         .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
 
+    // Reserve time for both attempts inside the player's 18s playlist deadline.
+    if auto_playlist {
+        req = req.timeout(Duration::from_secs(8));
+    }
     if let Some(referer) = origin_referer(target) {
         req = req.header("Referer", referer);
     }
@@ -330,9 +340,82 @@ async fn send_media_get(
 mod media_tests {
     use super::*;
     #[test]
+    fn only_auto_playlists_retry_http_errors_once() {
+        assert!(retry_playlist(403, true, true));
+        assert!(retry_playlist(404, true, true));
+        for status in [200, 206, 401, 410, 429, 500] {
+            assert!(!retry_playlist(status, true, true));
+        }
+        assert!(!retry_playlist(404, false, true));
+        assert!(!retry_playlist(404, true, false));
+        assert!(!valid_playlist(200, b"<html>not a playlist</html>"));
+        assert!(!valid_playlist(404, b"#EXTM3U\n"));
+        assert!(valid_playlist(200, b"#EXTM3U\n#EXTINF:1,\na.ts"));
+    }
+
+    #[test]
+    fn chosen_route_propagates_to_children_without_changing_their_queries() {
+        let base = reqwest::Url::parse("https://demo.invalid/v/main.m3u8").unwrap();
+        for route in [MediaRoute::Default, MediaRoute::System, MediaRoute::Direct] {
+            let prefix = route.child_prefix("http://127.0.0.1:12345");
+            let list = rewrite_m3u8_playlist(
+                "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\nsub.m3u8\nseg.ts?k=x%2By&route=foo",
+                &base, &prefix,
+            );
+            assert_eq!(list.matches(&prefix).count(), 3);
+            let query = list.lines().last().unwrap().split_once('?').unwrap().1;
+            assert_eq!(MediaRoute::from_query(query), route);
+            assert_eq!(extract_query_param(query, "url").as_deref(), Some("https://demo.invalid/v/seg.ts?k=x%2By&route=foo"));
+        }
+    }
+
+    #[test]
+    fn playlist_fallback_selects_a_working_route_or_preserves_the_first_error() {
+        use MediaRoute::*;
+        let hls = b"#EXTM3U\n#EXTINF:1,\nseg.ts\n".as_slice();
+        let html = b"<html>error</html>".as_slice();
+        for (route, playlist, status, fallback, expected, calls) in [
+            (Auto, true, 200, None, (200, System), vec![false]),
+            (Auto, true, 404, Some((200, hls)), (200, Direct), vec![false, true]),
+            (Direct, true, 403, Some((200, hls)), (200, System), vec![true, false]),
+            (System, true, 404, Some((200, html)), (404, System), vec![false, true]),
+            (Auto, true, 403, Some((404, html)), (403, System), vec![false, true]),
+            (Auto, true, 404, None, (404, System), vec![false, true]),
+            (Auto, true, 429, None, (429, System), vec![false]),
+            (System, false, 404, None, (404, System), vec![false]),
+            (Direct, false, 206, None, (206, Direct), vec![true]),
+            (Default, true, 404, None, (404, Default), vec![false]),
+            (Default, true, 502, Some((200, hls)), (200, Default), vec![false, true]),
+        ] {
+            let mut seen = Vec::new();
+            let get = |direct| {
+                seen.push(direct);
+                let reply = if seen.len() == 1 {
+                    Some((status, if status == 200 { hls } else { html }))
+                } else {
+                    fallback
+                };
+                std::future::ready(reply.map(|(status_code, body)| MediaUpstreamResponse {
+                    status_code,
+                    reason: "test",
+                    final_url: reqwest::Url::parse("https://demo.invalid/index.m3u8").unwrap(),
+                    content_type: String::new(),
+                    content_range: None,
+                    body: body.to_vec(),
+                }).ok_or_else(|| "offline".to_string()))
+            };
+            let (res, selected) = tauri::async_runtime::block_on(
+                fetch_with_fallback(route, playlist, get),
+            ).unwrap();
+            assert_eq!((res.status_code, selected), expected);
+            assert_eq!(seen, calls);
+        }
+    }
+
+    #[test]
     fn relative_playlists_and_segments_keep_signed_query() {
         let base = reqwest::Url::parse("https://example.org/a/main.m3u8").unwrap();
-        let local = "http://127.0.0.1:12345";
+        let local = "http://127.0.0.1:12345/media?url=";
         for (line, expected) in [("sub/list.m3u8", "https://example.org/a/sub/list.m3u8"),
             ("../seg.ts?k=x%2By&v=1", "https://example.org/seg.ts?k=x%2By&v=1")] {
             let text = rewrite_m3u8_playlist(line, &base, local);
@@ -342,15 +425,89 @@ mod media_tests {
     }
 }
 
-async fn fetch_media_system_first(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MediaRoute {
+    Default,
+    Auto,
+    System,
+    Direct,
+}
+
+impl MediaRoute {
+    fn from_query(query: &str) -> Self {
+        match extract_query_param(query, "route").as_deref() {
+            Some("auto") => Self::Auto,
+            Some("system") => Self::System,
+            Some("direct") => Self::Direct,
+            _ => Self::Default,
+        }
+    }
+
+    fn child_prefix(self, base: &str) -> String {
+        let hint = match self {
+            Self::Default => "",
+            Self::Direct => "route=direct&",
+            Self::Auto | Self::System => "route=system&",
+        };
+        format!("{base}/media?{hint}url=")
+    }
+}
+
+fn retry_playlist(status: u16, auto: bool, playlist: bool) -> bool {
+    auto && playlist && matches!(status, 403 | 404)
+}
+
+fn valid_playlist(status: u16, body: &[u8]) -> bool {
+    matches!(status, 200 | 206) && std::str::from_utf8(body).ok().is_some_and(|text| {
+        text.trim_start_matches('\u{feff}').trim_start().lines().next() == Some("#EXTM3U")
+    })
+}
+
+// A route hint belongs to one playlist tree, never to a global host cache.
+async fn fetch_with_fallback<F>(
+    route: MediaRoute,
+    playlist: bool,
+    mut get: impl FnMut(bool) -> F,
+) -> Result<(MediaUpstreamResponse, MediaRoute), String>
+where
+    F: std::future::Future<Output = Result<MediaUpstreamResponse, String>>,
+{
+    let auto = route != MediaRoute::Default;
+    let direct = route == MediaRoute::Direct;
+    let preferred = if direct { MediaRoute::Direct } else { MediaRoute::System };
+    let other = if direct { MediaRoute::System } else { MediaRoute::Direct };
+    match get(direct).await {
+        Ok(first) if retry_playlist(first.status_code, auto, playlist) => {
+            // Never replace a meaningful HTTP error with a gateway error or an HTML page.
+            match get(!direct).await {
+                Ok(next) if valid_playlist(next.status_code, &next.body) => Ok((next, other)),
+                _ => Ok((first, preferred)),
+            }
+        }
+        Ok(first) if !matches!(first.status_code, 502 | 504) => {
+            Ok((first, if auto { preferred } else { MediaRoute::Default }))
+        }
+        _ => get(!direct).await.map(|res| (res, if auto { other } else { MediaRoute::Default })),
+    }
+}
+
+async fn fetch_media(
     target: &str,
     range_header: Option<&str>,
-) -> Result<MediaUpstreamResponse, String> {
-    let first = send_media_get(media_proxy_client()?, target, range_header).await;
-    match first {
-        Ok(res) if !matches!(res.status_code, 502 | 504) => Ok(res),
-        _ => send_media_get(media_direct_client()?, target, range_header).await,
-    }
+    route: MediaRoute,
+) -> Result<(MediaUpstreamResponse, MediaRoute), String> {
+    let playlist = route == MediaRoute::Auto || target.split(['?', '#']).next()
+        .is_some_and(|path| path.to_ascii_lowercase().ends_with(".m3u8"));
+    let auto_playlist = route != MediaRoute::Default && playlist;
+    fetch_with_fallback(route, playlist, |direct| async move {
+        let client = if direct {
+            media_direct_client()?.clone()
+        } else {
+            let refresh = matches!(route, MediaRoute::Auto | MediaRoute::Direct);
+            media_proxy_client(refresh)?
+        };
+        send_media_get(&client, target, range_header, auto_playlist).await
+    }).await
 }
 
 fn write_http_response(
@@ -385,6 +542,9 @@ Content-Type: {content_type}\r\n\
 Content-Length: {}\r\n",
         body.len()
     );
+    if status_code >= 400 || content_type.starts_with("application/vnd.apple.mpegurl") {
+        header.push_str("Cache-Control: no-store\r\n");
+    }
     if let Some(cr) = content_range {
         header.push_str(&format!("Content-Range: {cr}\r\n"));
     }
@@ -495,13 +655,14 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
         }
     }
 
-    let result = tauri::async_runtime::block_on(fetch_media_system_first(
+    let result = tauri::async_runtime::block_on(fetch_media(
         &target_url,
         range_header.as_deref(),
+        MediaRoute::from_query(query),
     ));
 
     match result {
-        Ok(res) => {
+        Ok((res, route)) => {
             let trimmed_text = std::str::from_utf8(&res.body)
                 .ok()
                 .map(|s| s.trim_start_matches('\u{feff}').trim_start());
@@ -516,7 +677,8 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
 
             if is_m3u8 {
                 if let Some(text) = trimmed_text {
-                    let rewritten = rewrite_m3u8_playlist(text, &res.final_url, &proxy_base);
+                    let prefix = route.child_prefix(&proxy_base);
+                    let rewritten = rewrite_m3u8_playlist(text, &res.final_url, &prefix);
                     write_http_response(
                         &mut stream,
                         200,

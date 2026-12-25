@@ -61,10 +61,14 @@ jobs:
             exit 0
           fi
           test -z "$(git ls-remote origin "refs/tags/$TAG")"
+          NOTES="Windows 和 macOS 请下载对应安装包手动更新，不支持签名自动升级。Android APK 为调试签名，签名不一致时无法覆盖安装，请先备份数据。iOS IPA 未签名，需另行签名后安装。"
+          if [[ "$TAG" == 'v3.0.6' ]]; then
+            NOTES=$'发现页启动时只加载已启用的导入源，不再闪现内置影片。\n\n桌面版：非凡资源播放时重新读取系统代理设置。若播放列表返回 403/404，会尝试一次备用路径（可能直接连接源站），不更换影片来源。若两种路径均不可用或受同一 TUN 规则控制，仍可能无法播放。\n\n'"$NOTES"
+          fi
           gh release create "$TAG" --draft \
             --target "${{ github.sha }}" \
             --title "風的影视屋 ($TAG)" \
-            --notes "Windows 和 macOS 请下载对应安装包手动更新，不支持签名自动升级。Android APK 为调试签名，签名不一致时无法覆盖安装，请先备份数据。iOS IPA 未签名，需另行签名后安装。"
+            --notes "$NOTES"
 
   build-windows:
     needs: prepare-release
@@ -112,6 +116,9 @@ jobs:
 
       - name: Build Tauri Windows (.exe)
         run: npx tauri build --target x86_64-pc-windows-msvc --bundles nsis
+
+      - name: Test desktop media relay before uploading installers
+        run: cargo test --release --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml
 
       - name: Package portable ZIP and upload assets
         shell: pwsh
