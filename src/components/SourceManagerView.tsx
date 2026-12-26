@@ -1,8 +1,10 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   ArrowDown,
   ArrowUp,
+  Check,
+  Copy,
   Download,
   Moon,
   Plus,
@@ -28,10 +30,13 @@ import {
 } from '../services/vodAdapter';
 import {
   desktopUpdate,
+  formatUpdateBytes,
+  formatUpdateSpeed,
   getDesktopUpdateLabels,
   selectMobileAsset,
   type DesktopUpdateInfo,
   type DesktopUpdateMode,
+  type DesktopUpdateProgress,
 } from '../services/update';
 import type { AppSettings, VodSource, VodSourceType } from '../types/movie';
 
@@ -73,10 +78,15 @@ export function SourceManagerView({
   const isDesktopApp = useMemo(() => isTauriRuntime(), []);
 
   // In-app update check state
-  const CURRENT_VERSION = '3.0.9';
+  const CURRENT_VERSION = '3.0.10';
   const [pendingBackup, setPendingBackup] = useState<BackupPayload | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<DesktopUpdateProgress | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [copiedUpdateLog, setCopiedUpdateLog] = useState(false);
+  const updatePollRef = useRef<number | null>(null);
+  const updateLogBoxRef = useRef<HTMLDivElement>(null);
   const [updateInfo, setUpdateInfo] = useState<{
     status: 'latest' | 'available' | 'error';
     latestVersion?: string;
@@ -86,6 +96,25 @@ export function SourceManagerView({
     mode?: DesktopUpdateMode;
     error?: string;
   } | null>(null);
+
+  const stopUpdatePolling = () => {
+    if (updatePollRef.current !== null) {
+      window.clearInterval(updatePollRef.current);
+      updatePollRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      stopUpdatePolling();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (updateLogBoxRef.current) {
+      updateLogBoxRef.current.scrollTop = updateLogBoxRef.current.scrollHeight;
+    }
+  }, [updateProgress?.logs.length]);
 
   const isVersionNewer = (latest: string, current: string) => {
     const a = latest.split('.').map((n) => parseInt(n, 10) || 0);
@@ -164,12 +193,66 @@ export function SourceManagerView({
       return;
     }
     setInstallingUpdate(true);
+    setUpdateError(null);
+    setCopiedUpdateLog(false);
+    setUpdateProgress({
+      stage: 'preparing',
+      percent: 2,
+      downloaded: 0,
+      total: null,
+      speedBps: 0,
+      message: '正在启动更新任务…',
+      error: null,
+      logs: ['正在启动更新任务…'],
+      logFile: null,
+    });
+
+    const pullProgress = async () => {
+      try {
+        const snapshot = await desktopUpdate<DesktopUpdateProgress>('get_desktop_update_progress');
+        if (snapshot && typeof snapshot.percent === 'number') {
+          setUpdateProgress(snapshot);
+          if (snapshot.error) {
+            setUpdateError(snapshot.error);
+          }
+        }
+      } catch {
+        // Ignore transient polling error while command starts/exits
+      }
+    };
+
+    stopUpdatePolling();
+    updatePollRef.current = window.setInterval(() => {
+      void pullProgress();
+    }, 250);
+
     try {
       await desktopUpdate<void>('apply_desktop_update', target);
+      await pullProgress();
     } catch (err) {
-      flash('err', err instanceof Error ? err.message : String(err));
+      await pullProgress();
+      const msg = err instanceof Error ? err.message : String(err);
+      setUpdateError(msg);
+      flash('err', msg);
     } finally {
+      stopUpdatePolling();
       setInstallingUpdate(false);
+    }
+  };
+
+  const handleCopyUpdateLog = async () => {
+    const lines = [
+      `wind-movie v${CURRENT_VERSION}`,
+      ...(updateProgress?.logs || []),
+      ...(updateError ? [`错误：${updateError}`] : []),
+      ...(updateProgress?.logFile ? [`日志文件：${updateProgress.logFile}`] : []),
+    ];
+    try {
+      await navigator.clipboard.writeText(lines.join('\n'));
+      setCopiedUpdateLog(true);
+      window.setTimeout(() => setCopiedUpdateLog(false), 2000);
+    } catch {
+      flash('err', '复制日志失败，请手动选中复制');
     }
   };
 
@@ -1047,6 +1130,91 @@ export function SourceManagerView({
                     </button>
                   )}
                 </div>
+
+                {isDesktopApp && updateProgress && (
+                  <div className="space-y-2.5 rounded-xl border border-hairline bg-surface p-3.5">
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className={`font-medium ${updateProgress.stage === 'error' ? 'text-rose-600 dark:text-rose-400' : 'text-ink'}`}>
+                        {updateProgress.message || '正在处理更新…'}
+                      </span>
+                      <span className="shrink-0 font-mono font-semibold text-accent tabular-nums">
+                        {Math.max(0, Math.min(100, Math.round(updateProgress.percent)))}%
+                      </span>
+                    </div>
+
+                    <div className="h-2 w-full overflow-hidden rounded-full bg-canvas">
+                      <div
+                        className={`h-full rounded-full transition-all duration-200 ${
+                          updateProgress.stage === 'error' ? 'bg-rose-500' : 'bg-accent'
+                        }`}
+                        style={{
+                          width: `${Math.max(0, Math.min(100, Math.round(updateProgress.percent)))}%`,
+                        }}
+                      />
+                    </div>
+
+                    {(updateProgress.downloaded > 0 || updateProgress.speedBps > 0) && (
+                      <div className="flex items-center justify-between font-mono text-[11px] text-ink-muted tabular-nums">
+                        <span>
+                          {formatUpdateBytes(updateProgress.downloaded)}
+                          {updateProgress.total ? ` / ${formatUpdateBytes(updateProgress.total)}` : ''}
+                        </span>
+                        <span>{formatUpdateSpeed(updateProgress.speedBps)}</span>
+                      </div>
+                    )}
+
+                    {updateError && (
+                      <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-600 dark:text-rose-300">
+                        更新失败：{updateError}
+                      </div>
+                    )}
+
+                    <div className="space-y-1.5 pt-1">
+                      <div className="flex items-center justify-between text-[11px] text-ink-muted">
+                        <span>更新日志</span>
+                        <button
+                          type="button"
+                          onClick={handleCopyUpdateLog}
+                          className="inline-flex cursor-pointer items-center gap-1 rounded border border-hairline bg-canvas px-2 py-0.5 text-[11px] text-ink-muted hover:text-ink"
+                        >
+                          {copiedUpdateLog ? (
+                            <>
+                              <Check className="h-3 w-3 text-emerald-500" aria-hidden="true" />
+                              <span>已复制</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3 w-3" aria-hidden="true" />
+                              <span>复制日志</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                      <div
+                        ref={updateLogBoxRef}
+                        className="max-h-44 overflow-y-auto rounded-lg border border-hairline bg-canvas p-2.5 font-mono text-[11px] leading-relaxed text-ink-muted"
+                      >
+                        {updateProgress.logs.length === 0 ? (
+                          <p className="text-ink-subtle">等待更新输出…</p>
+                        ) : (
+                          updateProgress.logs.map((line, i) => (
+                            <p
+                              key={`${i}-${line.slice(0, 12)}`}
+                              className={line.includes('失败') ? 'text-rose-600 dark:text-rose-400' : ''}
+                            >
+                              {line}
+                            </p>
+                          ))
+                        )}
+                      </div>
+                      {updateProgress.logFile && (
+                        <p className="truncate font-mono text-[10px] text-ink-subtle" title={updateProgress.logFile}>
+                          日志文件：{updateProgress.logFile}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </div>

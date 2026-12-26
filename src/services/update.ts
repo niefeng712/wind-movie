@@ -45,7 +45,49 @@ export function getDesktopUpdateLabels(mode?: DesktopUpdateMode): {
     }
 }
 
-export function desktopUpdate<T>(command: 'check_desktop_update' | 'apply_desktop_update', version?: string) {
+export type DesktopUpdateStage =
+    | 'idle'
+    | 'preparing'
+    | 'checking'
+    | 'downloading'
+    | 'verifying'
+    | 'extracting'
+    | 'applying'
+    | 'done'
+    | 'error';
+
+export interface DesktopUpdateProgress {
+    stage: DesktopUpdateStage;
+    percent: number;
+    downloaded: number;
+    total?: number | null;
+    speedBps: number;
+    message: string;
+    error?: string | null;
+    logs: string[];
+    logFile?: string | null;
+}
+
+export function formatUpdateBytes(bytes: number): string {
+    const safe = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+    if (safe >= 1024 * 1024) {
+        return `${(safe / (1024 * 1024)).toFixed(1)} MB`;
+    }
+    if (safe >= 1024) {
+        return `${Math.round(safe / 1024)} KB`;
+    }
+    return `${Math.round(safe)} B`;
+}
+
+export function formatUpdateSpeed(bps: number): string {
+    if (!Number.isFinite(bps) || bps <= 0) return '';
+    return `${formatUpdateBytes(bps)}/s`;
+}
+
+export function desktopUpdate<T>(
+    command: 'check_desktop_update' | 'apply_desktop_update' | 'get_desktop_update_progress',
+    version?: string,
+) {
     const bridge = window as unknown as {
         __TAURI_INTERNALS__: {
             invoke<R>(cmd: string, args: Record<string, unknown>): Promise<R>;

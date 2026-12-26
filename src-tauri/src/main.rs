@@ -1025,49 +1025,299 @@ fn has_signing_pubkey() -> bool {
         .is_empty()
 }
 
-fn build_update_http_client(disable_proxy: bool, timeout_secs: u64) -> Result<reqwest::Client, String> {
+struct UpdateProgress {
+    stage: &'static str,
+    percent: u8,
+    downloaded: u64,
+    total: Option<u64>,
+    speed_bps: u64,
+    message: String,
+    error: Option<String>,
+    logs: Vec<String>,
+    started_at: std::time::Instant,
+    log_file: String,
+}
+
+impl UpdateProgress {
+    fn new() -> Self {
+        Self {
+            stage: "idle",
+            percent: 0,
+            downloaded: 0,
+            total: None,
+            speed_bps: 0,
+            message: String::new(),
+            error: None,
+            logs: Vec::new(),
+            started_at: std::time::Instant::now(),
+            log_file: update_log_file_path().to_string_lossy().into_owned(),
+        }
+    }
+
+    fn elapsed_tag(&self) -> String {
+        let secs = self.started_at.elapsed().as_secs();
+        format!("[{:02}:{:02}]", secs / 60, secs % 60)
+    }
+
+    fn push_log(&mut self, msg: String) {
+        let line = format!("{} {msg}", self.elapsed_tag());
+        append_update_log_file(&line);
+        if self.logs.len() >= 80 {
+            self.logs.remove(0);
+        }
+        self.logs.push(line);
+    }
+}
+
+fn update_log_file_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("wind-movie-update.log")
+}
+
+fn append_update_log_file(line: &str) {
+    let path = update_log_file_path();
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+fn update_progress_store() -> &'static std::sync::Mutex<UpdateProgress> {
+    static STORE: OnceLock<std::sync::Mutex<UpdateProgress>> = OnceLock::new();
+    STORE.get_or_init(|| std::sync::Mutex::new(UpdateProgress::new()))
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{} KB", (bytes + 512) / 1024)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn download_percent(downloaded: u64, total: Option<u64>) -> u8 {
+    match total {
+        Some(t) if t > 0 => {
+            let ratio = (downloaded.min(t) as f64) / (t as f64);
+            (10.0 + ratio * 70.0).round().clamp(10.0, 80.0) as u8
+        }
+        _ => {
+            let mb = downloaded as f64 / (1024.0 * 1024.0);
+            (10.0 + (mb * 5.0).min(65.0)).round().clamp(10.0, 75.0) as u8
+        }
+    }
+}
+
+fn reset_update_progress(stage: &'static str, message: &str) {
+    let path = update_log_file_path();
+    let _ = std::fs::write(&path, format!("=== wind-movie update log (v{}) ===\n", env!("CARGO_PKG_VERSION")));
+    if let Ok(mut state) = update_progress_store().lock() {
+        state.stage = stage;
+        state.percent = 2;
+        state.downloaded = 0;
+        state.total = None;
+        state.speed_bps = 0;
+        state.message = message.to_string();
+        state.error = None;
+        state.logs.clear();
+        state.started_at = std::time::Instant::now();
+        state.log_file = path.to_string_lossy().into_owned();
+        state.push_log(message.to_string());
+    }
+}
+
+fn log_update_step(stage: &'static str, percent: u8, message: impl Into<String>) {
+    let msg = message.into();
+    if let Ok(mut state) = update_progress_store().lock() {
+        state.stage = stage;
+        state.percent = percent.max(state.percent).min(100);
+        state.message = msg.clone();
+        state.push_log(msg);
+    }
+}
+
+fn append_update_info_log(message: impl Into<String>) {
+    let msg = message.into();
+    if let Ok(mut state) = update_progress_store().lock() {
+        state.push_log(msg);
+    }
+}
+
+fn set_update_download_metrics(
+    downloaded: u64,
+    total: Option<u64>,
+    speed_bps: u64,
+    message: String,
+    log_line: Option<String>,
+) {
+    if let Ok(mut state) = update_progress_store().lock() {
+        state.stage = "downloading";
+        state.downloaded = downloaded;
+        state.total = total;
+        state.speed_bps = speed_bps;
+        state.percent = download_percent(downloaded, total);
+        state.message = message;
+        if let Some(line) = log_line {
+            state.push_log(line);
+        }
+    }
+}
+
+fn fail_update_progress(err: &str) {
+    if let Ok(mut state) = update_progress_store().lock() {
+        state.stage = "error";
+        state.speed_bps = 0;
+        state.error = Some(err.to_string());
+        state.message = err.to_string();
+        state.push_log(format!("失败：{err}"));
+    }
+}
+
+fn sanitize_stderr(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let compact = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let shortened: String = compact.chars().take(160).collect();
+    shortened
+}
+
+#[tauri::command]
+fn get_desktop_update_progress() -> serde_json::Value {
+    match update_progress_store().lock() {
+        Ok(state) => serde_json::json!({
+            "stage": state.stage,
+            "percent": state.percent,
+            "downloaded": state.downloaded,
+            "total": state.total,
+            "speedBps": state.speed_bps,
+            "message": state.message,
+            "error": state.error,
+            "logs": state.logs,
+            "logFile": state.log_file,
+        }),
+        Err(_) => serde_json::json!({
+            "stage": "error",
+            "percent": 0,
+            "downloaded": 0,
+            "total": null,
+            "speedBps": 0,
+            "message": "更新状态读取失败",
+            "error": "更新状态读取失败",
+            "logs": [],
+            "logFile": null,
+        }),
+    }
+}
+
+fn build_update_http_client_opts(
+    disable_proxy: bool,
+    native_tls: bool,
+    http1_only: bool,
+    connect_secs: u64,
+    read_secs: u64,
+    timeout_secs: u64,
+) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
+        .connect_timeout(Duration::from_secs(connect_secs))
+        .read_timeout(Duration::from_secs(read_secs))
         .timeout(Duration::from_secs(timeout_secs))
         .redirect(reqwest::redirect::Policy::limited(8))
         .user_agent(format!("wind-movie/{}", env!("CARGO_PKG_VERSION")));
     if disable_proxy {
         builder = builder.no_proxy();
     }
+    if native_tls {
+        builder = builder.use_native_tls();
+    } else {
+        builder = builder.use_rustls_tls();
+    }
+    if http1_only {
+        builder = builder.http1_only();
+    }
     builder
         .build()
         .map_err(|e| format!("初始化更新客户端失败: {}", format_error_chain(&e)))
 }
 
-async fn fetch_latest_github_release() -> Result<serde_json::Value, String> {
-    async fn attempt(disable_proxy: bool) -> Result<String, (bool, String)> {
-        let client = build_update_http_client(disable_proxy, 20).map_err(|e| (false, e))?;
-        let resp = client
+const UPDATE_ROUTES: [(&str, bool, bool, bool); 4] = [
+    ("系统代理", false, false, false),
+    ("直连", true, false, false),
+    ("系统TLS代理", false, true, true),
+    ("系统TLS直连", true, true, true),
+];
+
+async fn fetch_latest_github_release(log_steps: bool) -> Result<serde_json::Value, String> {
+    let mut errors: Vec<String> = Vec::with_capacity(4);
+    for (idx, (label, disable_proxy, native_tls, http1_only)) in UPDATE_ROUTES.iter().enumerate() {
+        if log_steps {
+            append_update_info_log(format!("请求 GitHub 发布信息（方式 {}/4：{label}）…", idx + 1));
+        }
+        let client = match build_update_http_client_opts(
+            *disable_proxy,
+            *native_tls,
+            *http1_only,
+            6,
+            12,
+            18,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                errors.push(format!("{label}:{e}"));
+                continue;
+            }
+        };
+        let resp = match client
             .get(GITHUB_RELEASE_API_LATEST)
             .header("Accept", "application/vnd.github+json")
             .send()
             .await
-            .map_err(|e| (true, format_error_chain(&e)))?;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let reason = format_reqwest_error(&e);
+                if log_steps {
+                    append_update_info_log(format!("{label}失败：{reason}"));
+                }
+                errors.push(format!("{label}:{reason}"));
+                continue;
+            }
+        };
         let status = resp.status();
         if !status.is_success() {
-            let retryable = is_retryable_status(status.as_u16());
-            return Err((retryable, format!("GitHub 接口返回 HTTP {status}")));
+            let reason = format!("HTTP {}", status.as_u16());
+            if log_steps {
+                append_update_info_log(format!("{label}返回 {reason}"));
+            }
+            errors.push(format!("{label}:{reason}"));
+            if !is_retryable_status(status.as_u16()) {
+                return Err(format!("GitHub 接口返回 {reason}"));
+            }
+            continue;
         }
-        resp.text()
-            .await
-            .map_err(|e| (false, format!("读取版本信息失败: {}", format_error_chain(&e))))
+        let text = match resp.text().await {
+            Ok(t) => t,
+            Err(e) => {
+                let reason = format_reqwest_error(&e);
+                if log_steps {
+                    append_update_info_log(format!("{label}读取响应失败：{reason}"));
+                }
+                errors.push(format!("{label}:读取失败({reason})"));
+                continue;
+            }
+        };
+        return serde_json::from_str::<serde_json::Value>(&text)
+            .map_err(|e| format!("解析 GitHub 版本清单失败: {e}"));
     }
 
-    let text = match attempt(false).await {
-        Ok(body) => body,
-        Err((true, first_err)) => attempt(true).await.map_err(|(_, direct_err)| {
-            format!("代理检查更新失败({first_err})；直连重试也失败({direct_err})")
-        })?,
-        Err((false, err)) => return Err(err),
-    };
-
-    serde_json::from_str::<serde_json::Value>(&text)
-        .map_err(|e| format!("解析 GitHub 版本清单失败: {e}"))
+    Err(format!("获取最新版本信息失败（{}）", errors.join("；")))
 }
 
 fn find_release_asset<'a>(
@@ -1109,63 +1359,172 @@ fn ensure_dir_writable(exe_path: &std::path::Path) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 async fn download_update_file(url: &reqwest::Url, dest: &std::path::Path) -> Result<u64, String> {
-    async fn attempt(
-        disable_proxy: bool,
-        url: &reqwest::Url,
-        dest: &std::path::Path,
-    ) -> Result<u64, (bool, String)> {
-        let client = build_update_http_client(disable_proxy, 180).map_err(|e| (false, e))?;
-        let mut resp = client
-            .get(url.clone())
-            .send()
-            .await
-            .map_err(|e| (true, format_error_chain(&e)))?;
+    let mut errors: Vec<String> = Vec::with_capacity(4);
+    for (idx, (label, disable_proxy, native_tls, http1_only)) in UPDATE_ROUTES.iter().enumerate() {
+        let _ = std::fs::remove_file(dest);
+        set_update_download_metrics(
+            0,
+            None,
+            0,
+            format!("正在连接下载服务器（方式 {}/4：{label}）…", idx + 1),
+            Some(format!("开始下载（方式 {}/4：{label}）…", idx + 1)),
+        );
+        let client = match build_update_http_client_opts(
+            *disable_proxy,
+            *native_tls,
+            *http1_only,
+            8,
+            20,
+            90,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                errors.push(format!("{label}:{e}"));
+                append_update_info_log(format!("{label}初始化失败：{e}"));
+                continue;
+            }
+        };
+
+        let mut resp = match client.get(url.clone()).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                let reason = format_reqwest_error(&e);
+                errors.push(format!("{label}:{reason}"));
+                append_update_info_log(format!("{label}连接失败：{reason}，准备切换下一种方式…"));
+                continue;
+            }
+        };
+
         let status = resp.status();
         if !status.is_success() {
-            let retryable = is_retryable_status(status.as_u16());
-            return Err((retryable, format!("下载更新包失败（HTTP {status}）")));
+            let reason = format!("HTTP {}", status.as_u16());
+            errors.push(format!("{label}:{reason}"));
+            append_update_info_log(format!("{label}返回 {reason}"));
+            if !is_retryable_status(status.as_u16()) {
+                return Err(format!("下载更新包失败（{reason}）"));
+            }
+            continue;
         }
-        if let Some(len) = resp.content_length() {
+
+        let total_len = resp.content_length();
+        if let Some(len) = total_len {
             if len > MAX_UPDATE_BYTES {
-                return Err((false, "更新包体积超出安全限制".to_string()));
+                return Err("更新包体积超出安全限制".to_string());
             }
+            append_update_info_log(format!("{label}已连接，文件大小：{}", format_bytes(len)));
+        } else {
+            append_update_info_log(format!("{label}已连接，开始接收数据…"));
         }
+
         let mut file =
-            std::fs::File::create(dest).map_err(|e| (false, format!("创建临时文件失败: {e}")))?;
+            std::fs::File::create(dest).map_err(|e| format!("创建临时文件失败: {e}"))?;
+        let attempt_started = std::time::Instant::now();
+        let mut last_ui_tick = std::time::Instant::now();
+        let mut last_milestone: u8 = 0;
         let mut total: u64 = 0;
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| (true, format!("下载中断: {}", format_error_chain(&e))))?
-        {
-            total = total.saturating_add(chunk.len() as u64);
-            if total > MAX_UPDATE_BYTES {
-                let _ = std::fs::remove_file(dest);
-                return Err((false, "更新包体积超出安全限制".to_string()));
+        let mut chunk_err: Option<String> = None;
+
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    total = total.saturating_add(chunk.len() as u64);
+                    if total > MAX_UPDATE_BYTES {
+                        drop(file);
+                        let _ = std::fs::remove_file(dest);
+                        return Err("更新包体积超出安全限制".to_string());
+                    }
+                    if let Err(e) = file.write_all(&chunk) {
+                        drop(file);
+                        let _ = std::fs::remove_file(dest);
+                        return Err(format!("写入临时文件失败: {e}"));
+                    }
+                    let elapsed = attempt_started.elapsed().as_secs_f64().max(0.05);
+                    let speed_bps = (total as f64 / elapsed) as u64;
+                    let milestone = match total_len {
+                        Some(len) if len > 0 => (((total.min(len) * 100) / len) / 20) as u8 * 20,
+                        _ => ((total / (2 * 1024 * 1024)) * 20).min(100) as u8,
+                    };
+                    let hit_milestone = milestone >= 20 && milestone > last_milestone;
+                    if hit_milestone || last_ui_tick.elapsed() >= Duration::from_millis(150) {
+                        if hit_milestone {
+                            last_milestone = milestone;
+                        }
+                        last_ui_tick = std::time::Instant::now();
+                        let summary = match total_len {
+                            Some(len) if len > 0 => {
+                                let raw_pct = ((total.min(len) * 100) / len) as u8;
+                                format!(
+                                    "正在下载：{}/{}（{}%）· {}/s",
+                                    format_bytes(total),
+                                    format_bytes(len),
+                                    raw_pct,
+                                    format_bytes(speed_bps)
+                                )
+                            }
+                            _ => format!(
+                                "正在下载：{} · {}/s",
+                                format_bytes(total),
+                                format_bytes(speed_bps)
+                            ),
+                        };
+                        let log_line = if hit_milestone {
+                            Some(format!("{label} {summary}"))
+                        } else {
+                            None
+                        };
+                        set_update_download_metrics(total, total_len, speed_bps, summary, log_line);
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    chunk_err = Some(format_reqwest_error(&e));
+                    break;
+                }
             }
-            file.write_all(&chunk)
-                .map_err(|e| (false, format!("写入临时文件失败: {e}")))?;
         }
-        file.flush()
-            .map_err(|e| (false, format!("保存更新包失败: {e}")))?;
+
+        if let Some(reason) = chunk_err {
+            drop(file);
+            let _ = std::fs::remove_file(dest);
+            errors.push(format!("{label}:下载中断({reason})"));
+            append_update_info_log(format!("{label}下载中断：{reason}，准备切换下一种方式…"));
+            continue;
+        }
+
+        if let Err(e) = file.flush() {
+            drop(file);
+            let _ = std::fs::remove_file(dest);
+            return Err(format!("保存更新包失败: {e}"));
+        }
+        drop(file);
+
         if total < MIN_UPDATE_BYTES {
             let _ = std::fs::remove_file(dest);
-            return Err((false, "下载的更新包不完整".to_string()));
+            errors.push(format!("{label}:文件不完整({})", format_bytes(total)));
+            append_update_info_log(format!(
+                "{label}下载的文件过小（{}），准备重试…",
+                format_bytes(total)
+            ));
+            continue;
         }
-        Ok(total)
+
+        let elapsed = attempt_started.elapsed().as_secs_f64().max(0.05);
+        let speed_bps = (total as f64 / elapsed) as u64;
+        set_update_download_metrics(
+            total,
+            Some(total),
+            speed_bps,
+            format!("下载完成：{}（平均 {}/s）", format_bytes(total), format_bytes(speed_bps)),
+            Some(format!(
+                "下载完成（{label}）：{}，耗时 {:.1} 秒",
+                format_bytes(total),
+                elapsed
+            )),
+        );
+        return Ok(total);
     }
 
-    match attempt(false, url, dest).await {
-        Ok(bytes) => Ok(bytes),
-        Err((true, first_err)) => attempt(true, url, dest).await.map_err(|(_, direct_err)| {
-            let _ = std::fs::remove_file(dest);
-            format!("代理下载失败({first_err})；直连重试也失败({direct_err})")
-        }),
-        Err((false, err)) => {
-            let _ = std::fs::remove_file(dest);
-            Err(err)
-        }
-    }
+    Err(format!("下载更新包失败（{}）", errors.join("；")))
 }
 
 #[cfg(target_os = "windows")]
@@ -1186,7 +1545,11 @@ fn verify_file_sha256(path: &std::path::Path, expected_hex: &str) -> Result<(), 
         .output()
         .map_err(|e| format!("无法校验更新包完整性: {e}"))?;
     if !output.status.success() {
-        return Err("校验更新包 SHA-256 失败".to_string());
+        let detail = sanitize_stderr(&output.stderr);
+        if detail.is_empty() {
+            return Err("校验更新包 SHA-256 失败".to_string());
+        }
+        return Err(format!("校验更新包 SHA-256 失败：{detail}"));
     }
     let actual = String::from_utf8_lossy(&output.stdout)
         .trim()
@@ -1222,7 +1585,11 @@ fn extract_portable_exe(
         .output()
         .map_err(|e| format!("解压便携更新包失败: {e}"))?;
     if !output.status.success() {
-        return Err("解压便携更新包失败".to_string());
+        let detail = sanitize_stderr(&output.stderr);
+        if detail.is_empty() {
+            return Err("解压便携更新包失败".to_string());
+        }
+        return Err(format!("解压便携更新包失败：{detail}"));
     }
     let exe_path = stage_dir.join("wind-movie.exe");
     if !exe_path.is_file() {
@@ -1247,13 +1614,19 @@ fn spawn_portable_replace_helper(
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    let log_file = update_log_file_path();
     let script = r#"
 $ErrorActionPreference = 'SilentlyContinue'
 $pidNum = [int]$env:WM_PID
 $target = $env:WM_TARGET_EXE
 $newExe = $env:WM_NEW_EXE
 $tmpDir = $env:WM_TMP_DIR
+$logFile = $env:WM_LOG_FILE
+function Write-Log($m) {
+    if ($logFile) { Add-Content -LiteralPath $logFile -Value ("[helper] " + $m) -Encoding UTF8 }
+}
 $backup = "$target.old"
+Write-Log "waiting for pid $pidNum to exit"
 for ($i = 0; $i -lt 100; $i++) {
     if (-not (Get-Process -Id $pidNum -ErrorAction SilentlyContinue)) { break }
     Start-Sleep -Milliseconds 200
@@ -1266,8 +1639,10 @@ for ($i = 0; $i -lt 30; $i++) {
         if (Test-Path -LiteralPath $target) { Move-Item -LiteralPath $target -Destination $backup -Force }
         Copy-Item -LiteralPath $newExe -Destination $target -Force
         $replaced = $true
+        Write-Log "replace succeeded"
         break
     } catch {
+        Write-Log ("replace retry " + ($i + 1) + ": " + $_.Exception.Message)
         if (-not (Test-Path -LiteralPath $target) -and (Test-Path -LiteralPath $backup)) {
             Move-Item -LiteralPath $backup -Destination $target -Force -ErrorAction SilentlyContinue
         }
@@ -1277,9 +1652,13 @@ for ($i = 0; $i -lt 30; $i++) {
 if ($replaced) {
     Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
     Start-Process -FilePath $target -WorkingDirectory (Split-Path -Parent $target) | Out-Null
+    Write-Log "relaunched target"
 } elseif (-not (Test-Path -LiteralPath $target) -and (Test-Path -LiteralPath $backup)) {
     Move-Item -LiteralPath $backup -Destination $target -Force -ErrorAction SilentlyContinue
     Start-Process -FilePath $target -WorkingDirectory (Split-Path -Parent $target) | Out-Null
+    Write-Log "rolled back and relaunched previous target"
+} else {
+    Write-Log "replace failed"
 }
 if (Test-Path -LiteralPath $tmpDir) {
     Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -1298,6 +1677,7 @@ if (Test-Path -LiteralPath $tmpDir) {
         .env("WM_TARGET_EXE", target_exe)
         .env("WM_NEW_EXE", new_exe)
         .env("WM_TMP_DIR", tmp_dir)
+        .env("WM_LOG_FILE", log_file)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -1316,20 +1696,32 @@ fn spawn_silent_installer_helper(
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    let log_file = update_log_file_path();
     let script = r#"
 $ErrorActionPreference = 'SilentlyContinue'
 $pidNum = [int]$env:WM_PID
 $target = $env:WM_TARGET_EXE
 $installer = $env:WM_INSTALLER
 $tmpDir = $env:WM_TMP_DIR
+$logFile = $env:WM_LOG_FILE
+function Write-Log($m) {
+    if ($logFile) { Add-Content -LiteralPath $logFile -Value ("[helper] " + $m) -Encoding UTF8 }
+}
+Write-Log "waiting for pid $pidNum to exit"
 for ($i = 0; $i -lt 100; $i++) {
     if (-not (Get-Process -Id $pidNum -ErrorAction SilentlyContinue)) { break }
     Start-Sleep -Milliseconds 200
 }
 Start-Sleep -Milliseconds 300
 $proc = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru
+if ($proc) {
+    Write-Log ("silent installer exit code: " + $proc.ExitCode)
+} else {
+    Write-Log "silent installer failed to start"
+}
 if ($proc -and $proc.ExitCode -eq 0 -and (Test-Path -LiteralPath $target)) {
     Start-Process -FilePath $target -WorkingDirectory (Split-Path -Parent $target) | Out-Null
+    Write-Log "relaunched installed target"
 }
 if (Test-Path -LiteralPath $tmpDir) {
     Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -1348,6 +1740,7 @@ if (Test-Path -LiteralPath $tmpDir) {
         .env("WM_TARGET_EXE", target_exe)
         .env("WM_INSTALLER", installer_path)
         .env("WM_TMP_DIR", tmp_dir)
+        .env("WM_LOG_FILE", log_file)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -1390,7 +1783,7 @@ async fn check_desktop_update(app: tauri::AppHandle) -> Result<Option<serde_json
         })));
     }
 
-    let release = fetch_latest_github_release().await?;
+    let release = fetch_latest_github_release(false).await?;
     let tag = release
         .get("tag_name")
         .and_then(|v| v.as_str())
@@ -1451,109 +1844,158 @@ async fn apply_desktop_update(app: tauri::AppHandle, version: String) -> Result<
     let _guard = UpdateInFlightGuard::acquire(&UPDATING).ok_or("正在执行更新，请稍候")?;
 
     let target_ver = version.trim().trim_start_matches(['v', 'V']).to_string();
+    reset_update_progress("preparing", &format!("开始准备更新至 v{target_ver}"));
+
     if parse_semver(&target_ver).is_none() {
-        return Err("无效的目标版本号".to_string());
+        let err = "无效的目标版本号".to_string();
+        fail_update_progress(&err);
+        return Err(err);
     }
     if !is_version_newer(&target_ver, env!("CARGO_PKG_VERSION")) {
-        return Err("当前已是该版本或更新版本".to_string());
+        let err = "当前已是该版本或更新版本".to_string();
+        fail_update_progress(&err);
+        return Err(err);
     }
 
     if has_signing_pubkey() {
-        let update = desktop_release(&app)
-            .await?
-            .filter(|u| u.version.trim_start_matches(['v', 'V']) == target_ver)
-            .ok_or("版本已变化，请重新检查更新")?;
-        let bytes = update
-            .download(|_, _| {}, || {})
-            .await
-            .map_err(|e| format!("下载或签名校验失败：{e}"))?;
-        update
-            .install(bytes)
-            .map_err(|e| format!("无法应用更新：{e}"))?;
+        log_update_step("checking", 10, "正在校验签名更新清单…");
+        let update = match desktop_release(&app).await {
+            Ok(Some(u)) if u.version.trim_start_matches(['v', 'V']) == target_ver => u,
+            Ok(_) => {
+                let err = "版本已变化，请重新检查更新".to_string();
+                fail_update_progress(&err);
+                return Err(err);
+            }
+            Err(err) => {
+                fail_update_progress(&err);
+                return Err(err);
+            }
+        };
+        log_update_step("downloading", 35, "正在下载签名更新包…");
+        let bytes = match update.download(|_, _| {}, || {}).await {
+            Ok(b) => b,
+            Err(e) => {
+                let err = format!("下载或签名校验失败：{e}");
+                fail_update_progress(&err);
+                return Err(err);
+            }
+        };
+        log_update_step("applying", 95, "正在应用更新并准备重启…");
+        if let Err(e) = update.install(bytes) {
+            let err = format!("无法应用更新：{e}");
+            fail_update_progress(&err);
+            return Err(err);
+        }
+        log_update_step("done", 100, "更新完成，正在重启…");
         app.restart();
     }
 
     #[cfg(target_os = "windows")]
     {
-        let exe_path =
-            std::env::current_exe().map_err(|e| format!("无法定位当前程序路径: {e}"))?;
-        let nsis = is_nsis_installed(&exe_path);
-        if !nsis {
-            ensure_dir_writable(&exe_path)?;
-        }
+        let result: Result<(), String> = async {
+            let exe_path =
+                std::env::current_exe().map_err(|e| format!("无法定位当前程序路径: {e}"))?;
+            let nsis = is_nsis_installed(&exe_path);
+            let mode_label = if nsis { "安装版（静默覆盖）" } else { "便携版（直接替换）" };
+            log_update_step("preparing", 4, format!("已识别运行模式：{mode_label}"));
+            if !nsis {
+                append_update_info_log("正在检查当前程序目录写入权限…");
+                ensure_dir_writable(&exe_path)?;
+                append_update_info_log("程序目录写入权限正常");
+            }
 
-        let release = fetch_latest_github_release().await?;
-        let tag = release
-            .get("tag_name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
-        let latest = tag.trim_start_matches(['v', 'V']);
-        if latest != target_ver {
-            return Err("最新版本已变化，请重新检查更新".to_string());
-        }
+            log_update_step("checking", 6, "正在获取官方最新 Release 与 SHA-256 校验信息…");
+            let release = fetch_latest_github_release(true).await?;
+            let tag = release
+                .get("tag_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let latest = tag.trim_start_matches(['v', 'V']);
+            if latest != target_ver {
+                return Err("最新版本已变化，请重新检查更新".to_string());
+            }
 
-        let expected_name = if nsis {
-            format!("wind-movie-v{latest}-windows-x64-setup.exe")
-        } else {
-            format!("wind-movie-v{latest}-windows-x64-portable.zip")
-        };
-        let (raw_url, expected_sha256) = find_release_asset(&release, &expected_name)
-            .ok_or_else(|| "当前版本缺少可用的更新包或官方 SHA-256 校验信息".to_string())?;
-        let url = validate_windows_update_asset_url(raw_url, tag, &expected_name)?;
+            let expected_name = if nsis {
+                format!("wind-movie-v{latest}-windows-x64-setup.exe")
+            } else {
+                format!("wind-movie-v{latest}-windows-x64-portable.zip")
+            };
+            let (raw_url, expected_sha256) = find_release_asset(&release, &expected_name)
+                .ok_or_else(|| "当前版本缺少可用的更新包或官方 SHA-256 校验信息".to_string())?;
+            let url = validate_windows_update_asset_url(raw_url, tag, &expected_name)?;
+            log_update_step("checking", 8, format!("已锁定官方更新包：{expected_name}"));
 
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "wind-movie-update-{}-{stamp}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&tmp_dir)
-            .map_err(|e| format!("创建临时更新目录失败: {e}"))?;
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "wind-movie-update-{}-{stamp}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&tmp_dir)
+                .map_err(|e| format!("创建临时更新目录失败: {e}"))?;
 
-        let pkg_path = tmp_dir.join(&expected_name);
-        if let Err(err) = download_update_file(&url, &pkg_path).await {
-            let _ = std::fs::remove_dir_all(&tmp_dir);
-            return Err(err);
-        }
-        if let Err(err) = verify_file_sha256(&pkg_path, &expected_sha256) {
-            let _ = std::fs::remove_dir_all(&tmp_dir);
-            return Err(err);
-        }
-
-        if nsis {
-            if let Err(err) = spawn_silent_installer_helper(&tmp_dir, &pkg_path, &exe_path) {
+            let pkg_path = tmp_dir.join(&expected_name);
+            if let Err(err) = download_update_file(&url, &pkg_path).await {
                 let _ = std::fs::remove_dir_all(&tmp_dir);
                 return Err(err);
             }
-        } else {
-            let stage_dir = tmp_dir.join("extracted");
-            if let Err(e) = std::fs::create_dir_all(&stage_dir) {
+
+            log_update_step("verifying", 85, "正在校验更新包 SHA-256…");
+            if let Err(err) = verify_file_sha256(&pkg_path, &expected_sha256) {
                 let _ = std::fs::remove_dir_all(&tmp_dir);
-                return Err(format!("创建解压目录失败: {e}"));
+                return Err(err);
             }
-            let new_exe = match extract_portable_exe(&pkg_path, &stage_dir) {
-                Ok(p) => p,
-                Err(err) => {
+            append_update_info_log("SHA-256 官方校验通过");
+
+            if nsis {
+                log_update_step("applying", 96, "正在启动后台静默安装进程…");
+                if let Err(err) = spawn_silent_installer_helper(&tmp_dir, &pkg_path, &exe_path) {
                     let _ = std::fs::remove_dir_all(&tmp_dir);
                     return Err(err);
                 }
-            };
-            if let Err(err) = spawn_portable_replace_helper(&tmp_dir, &new_exe, &exe_path) {
-                let _ = std::fs::remove_dir_all(&tmp_dir);
-                return Err(err);
+            } else {
+                log_update_step("extracting", 92, "正在解压便携更新包并检查程序格式…");
+                let stage_dir = tmp_dir.join("extracted");
+                if let Err(e) = std::fs::create_dir_all(&stage_dir) {
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    return Err(format!("创建解压目录失败: {e}"));
+                }
+                let new_exe = match extract_portable_exe(&pkg_path, &stage_dir) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        let _ = std::fs::remove_dir_all(&tmp_dir);
+                        return Err(err);
+                    }
+                };
+                append_update_info_log("新版本 wind-movie.exe 格式校验通过 (MZ)");
+                log_update_step("applying", 97, "正在启动后台替换进程并准备重启…");
+                if let Err(err) = spawn_portable_replace_helper(&tmp_dir, &new_exe, &exe_path) {
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    return Err(err);
+                }
             }
-        }
 
+            log_update_step("done", 100, "准备完成，程序即将自动退出并重启至新版本…");
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = result {
+            fail_update_progress(&err);
+            return Err(err);
+        }
         app.exit(0);
         return Ok(());
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        Err("当前系统未配置更新签名，请前往 GitHub 官方发布页下载更新包".to_string())
+        let err = "当前系统未配置更新签名，请前往 GitHub 官方发布页下载更新包".to_string();
+        fail_update_progress(&err);
+        Err(err)
     }
 }
 
@@ -1598,6 +2040,7 @@ fn main() {
             get_local_media_proxy_base,
             check_desktop_update,
             apply_desktop_update,
+            get_desktop_update_progress,
             open_external_url
         ])
         .run(tauri::generate_context!())
@@ -1643,5 +2086,16 @@ mod updater_tests {
             "v3.0.7",
             "wind-movie-v3.0.7-windows-x64-portable.zip"
         ).is_err());
+    }
+
+    #[test]
+    fn formats_update_bytes_and_percent() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2 KB");
+        assert_eq!(format_bytes(10 * 1024 * 1024), "10.0 MB");
+        assert_eq!(download_percent(0, Some(100)), 10);
+        assert_eq!(download_percent(50, Some(100)), 45);
+        assert_eq!(download_percent(100, Some(100)), 80);
+        assert!(download_percent(5 * 1024 * 1024, None) >= 30);
     }
 }
