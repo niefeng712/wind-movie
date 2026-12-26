@@ -60,12 +60,24 @@ fn build_client(disable_proxy: bool, timeout_secs: u64) -> Result<reqwest::Clien
     build_client_with_options(disable_proxy, timeout_secs, 8, false, false, false)
 }
 
-fn proxy_client(refresh: bool) -> Result<reqwest::Client, String> {
-    // Follow system proxy when ON and go direct when OFF, matching waifu-project/movie's
-    // 12s connect / 12s receive timeout and HTTP/1.1 simplicity with a warm 30s pool.
+fn proxy_client_slot() -> &'static std::sync::Mutex<Option<(std::time::Instant, reqwest::Client)>> {
     static CLIENT: std::sync::Mutex<Option<(std::time::Instant, reqwest::Client)>> =
         std::sync::Mutex::new(None);
-    let mut slot = CLIENT.lock().map_err(|_| "请求客户端不可用".to_string())?;
+    &CLIENT
+}
+
+fn invalidate_proxy_client() {
+    if let Ok(mut slot) = proxy_client_slot().lock() {
+        *slot = None;
+    }
+}
+
+fn proxy_client(refresh: bool) -> Result<reqwest::Client, String> {
+    // Follow system proxy when ON and go direct when OFF with a warm 30s pool;
+    // invalidated immediately on connect-refused/timeout so proxy toggles recover right away.
+    let mut slot = proxy_client_slot()
+        .lock()
+        .map_err(|_| "请求客户端不可用".to_string())?;
     if !refresh {
         if let Some((created_at, client)) = slot.as_ref() {
             if created_at.elapsed() < Duration::from_secs(30) {
@@ -73,7 +85,7 @@ fn proxy_client(refresh: bool) -> Result<reqwest::Client, String> {
             }
         }
     }
-    let client = build_client_with_options(false, 12, 12, false, true, false)?;
+    let client = build_client_with_options(false, 10, 6, false, true, false)?;
     *slot = Some((std::time::Instant::now(), client.clone()));
     Ok(client)
 }
@@ -81,14 +93,14 @@ fn proxy_client(refresh: bool) -> Result<reqwest::Client, String> {
 fn direct_ipv4_client() -> Result<reqwest::Client, String> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     CLIENT
-        .get_or_init(|| build_client_with_options(true, 12, 12, false, true, true))
+        .get_or_init(|| build_client_with_options(true, 10, 6, false, true, true))
         .clone()
 }
 
 fn native_tls_direct_client() -> Result<reqwest::Client, String> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     CLIENT
-        .get_or_init(|| build_client_with_options(true, 12, 12, true, true, false))
+        .get_or_init(|| build_client_with_options(true, 10, 6, true, true, false))
         .clone()
 }
 
@@ -323,7 +335,7 @@ async fn native_fetch_text(url: String) -> Result<String, String> {
     let preferred = host.as_deref().and_then(get_cached_route);
     let routes = ordered_fetch_routes(preferred);
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(28);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let started_at = std::time::Instant::now();
     let host_label = host.as_deref().unwrap_or("unknown");
     let mut attempts: Vec<String> = Vec::with_capacity(3);
@@ -352,6 +364,12 @@ async fn native_fetch_text(url: String) -> Result<String, String> {
                 return Ok(text);
             }
             Err((retryable, err)) => {
+                if route == FetchRoute::SystemDefault
+                    && matches!(err.as_str(), "连接被拒绝" | "超时")
+                {
+                    // Proxy may have just been turned ON/OFF; drop the cached client immediately.
+                    invalidate_proxy_client();
+                }
                 if preferred == Some(route) {
                     if let Some(ref h) = host {
                         clear_cached_route(h);

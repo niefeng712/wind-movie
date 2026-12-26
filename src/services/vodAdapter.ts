@@ -593,7 +593,7 @@ export async function fetchRemoteCatalog(
       !signal?.aborted
     ) {
       const message = err instanceof Error ? err.message : '源连接失败';
-      recentFailedHosts.set(hostKey, { expires: Date.now() + 25_000, message });
+      recentFailedHosts.set(hostKey, { expires: Date.now() + 60_000, message });
       if (recentFailedHosts.size > 64) {
         recentFailedHosts.delete(recentFailedHosts.keys().next().value!);
       }

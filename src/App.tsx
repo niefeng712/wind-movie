@@ -63,8 +63,13 @@ interface ActivePlayback {
 
 export default function App() {
   const [view, setView] = useState<AppView>('discover');
+  const [hasVisitedCatalog, setHasVisitedCatalog] = useState(false);
   const [previousView, setPreviousView] = useState<AppView>('discover');
   const [heroIndex, setHeroIndex] = useState(0);
+
+  useEffect(() => {
+    if (view === 'catalog') setHasVisitedCatalog(true);
+  }, [view]);
 
   // Persisted states
   const [sources, setSources] = useState<VodSource[]>(() => loadSources());
@@ -603,15 +608,17 @@ export default function App() {
           </>
         )}
 
-        {view === 'catalog' && (
-          <CatalogView
-            sources={sources}
-            genres={genres}
-            history={history}
-            onPlay={(item) => handlePlay(item)}
-            onOpenDetail={(item) => setDetailItem(item)}
-            onGoSources={() => navigate('sources')}
-          />
+        {(hasVisitedCatalog || view === 'catalog') && (
+          <div className={view === 'catalog' ? '' : 'hidden'}>
+            <CatalogView
+              sources={sources}
+              genres={genres}
+              history={history}
+              onPlay={(item) => handlePlay(item)}
+              onOpenDetail={(item) => setDetailItem(item)}
+              onGoSources={() => navigate('sources')}
+            />
+          </div>
         )}
 
         {view === 'bookmarks' && (
