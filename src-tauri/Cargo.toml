@@ -1,6 +1,6 @@
 [package]
 name = "wind-movie"
-version = "3.1.5"
+version = "3.1.6"
 description = "風的影视屋 · 跨平台影视聚合播放器"
 authors = ["niefeng712"]
 edition = "2021"

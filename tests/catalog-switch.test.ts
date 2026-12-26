@@ -135,4 +135,32 @@ test('3个及以上源时每源仅拉1页并按完成顺序流式回调 onPartia
     assert.equal(finalRes.pageCount, 500);
 });
 
+test('短时缓存失效域名避免重复卡顿，清理缓存后立即重试', async t => {
+    vod.clearCatalogPageCache();
+    const dead = {
+        id: 'dead-host', name: '失效测试源', type: 'maccms' as const, enabled: true,
+        url: 'https://dead-cache.invalid/api.php/provide/vod/', priority: 1, useProxy: false,
+    };
+    let calls = 0;
+    const old = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    Object.defineProperty(globalThis, 'window', {
+        configurable: true, value: {
+            __TAURI_INTERNALS__: {
+                invoke: async () => {
+                    calls++;
+                    throw new Error('系统默认:超时；系统TLS直连:超时');
+                },
+            },
+        },
+    });
+    t.after(() => { if (old) Object.defineProperty(globalThis, 'window', old); else Reflect.deleteProperty(globalThis, 'window'); });
 
+    await assert.rejects(() => vod.fetchRemoteCatalog(dead, { page: 1 }));
+    assert.equal(calls, 1);
+    await assert.rejects(() => vod.fetchRemoteCatalog(dead, { page: 1 }));
+    assert.equal(calls, 1);
+
+    vod.clearCatalogPageCache();
+    await assert.rejects(() => vod.fetchRemoteCatalog(dead, { page: 1 }));
+    assert.equal(calls, 2);
+});

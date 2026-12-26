@@ -28,6 +28,7 @@ fn build_client_with_options(
     connect_secs: u64,
     native_tls: bool,
     http1_only: bool,
+    force_ipv4: bool,
 ) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(connect_secs))
@@ -46,6 +47,9 @@ fn build_client_with_options(
     if http1_only {
         builder = builder.http1_only();
     }
+    if force_ipv4 {
+        builder = builder.local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+    }
 
     builder
         .build()
@@ -53,97 +57,82 @@ fn build_client_with_options(
 }
 
 fn build_client(disable_proxy: bool, timeout_secs: u64) -> Result<reqwest::Client, String> {
-    build_client_with_options(disable_proxy, timeout_secs, 8, false, false)
+    build_client_with_options(disable_proxy, timeout_secs, 8, false, false, false)
 }
 
 fn proxy_client(refresh: bool) -> Result<reqwest::Client, String> {
-    // Re-read Windows/macOS system proxy settings periodically (and immediately on retry)
-    // so toggling a proxy ON/OFF while the app is open takes effect without restarting.
+    // Follow system proxy when ON and go direct when OFF, matching waifu-project/movie's
+    // 12s connect / 12s receive timeout and HTTP/1.1 simplicity with a warm 30s pool.
     static CLIENT: std::sync::Mutex<Option<(std::time::Instant, reqwest::Client)>> =
         std::sync::Mutex::new(None);
     let mut slot = CLIENT.lock().map_err(|_| "请求客户端不可用".to_string())?;
     if !refresh {
         if let Some((created_at, client)) = slot.as_ref() {
-            if created_at.elapsed() < Duration::from_secs(3) {
+            if created_at.elapsed() < Duration::from_secs(30) {
                 return Ok(client.clone());
             }
         }
     }
-    let client = build_client_with_options(false, 6, 4, false, false)?;
+    let client = build_client_with_options(false, 12, 12, false, true, false)?;
     *slot = Some((std::time::Instant::now(), client.clone()));
     Ok(client)
 }
 
-fn direct_client() -> Result<reqwest::Client, String> {
+fn direct_ipv4_client() -> Result<reqwest::Client, String> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     CLIENT
-        .get_or_init(|| build_client_with_options(true, 6, 4, false, false))
+        .get_or_init(|| build_client_with_options(true, 12, 12, false, true, true))
         .clone()
-}
-
-fn native_tls_proxy_client() -> Result<reqwest::Client, String> {
-    static CLIENT: std::sync::Mutex<Option<(std::time::Instant, reqwest::Client)>> =
-        std::sync::Mutex::new(None);
-    let mut slot = CLIENT.lock().map_err(|_| "请求客户端不可用".to_string())?;
-    if let Some((created_at, client)) = slot.as_ref() {
-        if created_at.elapsed() < Duration::from_secs(3) {
-            return Ok(client.clone());
-        }
-    }
-    let client = build_client_with_options(false, 6, 4, true, true)?;
-    *slot = Some((std::time::Instant::now(), client.clone()));
-    Ok(client)
 }
 
 fn native_tls_direct_client() -> Result<reqwest::Client, String> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     CLIENT
-        .get_or_init(|| build_client_with_options(true, 6, 4, true, true))
+        .get_or_init(|| build_client_with_options(true, 12, 12, true, true, false))
         .clone()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FetchRoute {
-    ProxyRustls,
+    SystemDefault,
     DirectNativeTls,
-    DirectRustls,
-    ProxyNativeTls,
+    DirectIpv4Rustls,
 }
 
 impl FetchRoute {
     fn label(self) -> &'static str {
         match self {
-            FetchRoute::ProxyRustls => "代理",
+            FetchRoute::SystemDefault => "系统默认",
             FetchRoute::DirectNativeTls => "系统TLS直连",
-            FetchRoute::DirectRustls => "直连",
-            FetchRoute::ProxyNativeTls => "系统TLS代理",
+            FetchRoute::DirectIpv4Rustls => "IPv4直连",
         }
     }
 
     fn send_referer(self) -> bool {
-        matches!(self, FetchRoute::ProxyRustls | FetchRoute::DirectRustls)
+        // Match waifu-project/movie http.dart: do not send Referer on VOD API requests.
+        let _ = self;
+        false
     }
 
     fn client(self) -> Result<reqwest::Client, String> {
         match self {
-            FetchRoute::ProxyRustls => proxy_client(false),
+            FetchRoute::SystemDefault => proxy_client(false),
             FetchRoute::DirectNativeTls => native_tls_direct_client(),
-            FetchRoute::DirectRustls => direct_client(),
-            FetchRoute::ProxyNativeTls => native_tls_proxy_client(),
+            FetchRoute::DirectIpv4Rustls => direct_ipv4_client(),
         }
     }
 }
 
 fn ordered_fetch_routes(preferred: Option<FetchRoute>) -> Vec<FetchRoute> {
-    // Try system-proxy rustls first (fast when proxy is ON or modern direct CDN),
-    // then immediately try direct OS native TLS + HTTP/1.1 (solves proxy-OFF TLS/H2 blocks).
-    const DEFAULT: [FetchRoute; 4] = [
-        FetchRoute::ProxyRustls,
+    // 1. System default (proxy when ON, direct when OFF) — 12s/12s HTTP/1.1 no-Referer
+    // 2. Direct OS native TLS (Schannel) HTTP/1.1 — bypasses stale proxy & rustls blocks
+    // 3. Direct IPv4-only rustls HTTP/1.1 — bypasses broken IPv6 AAAA on direct broadband
+    const DEFAULT: [FetchRoute; 3] = [
+        FetchRoute::SystemDefault,
         FetchRoute::DirectNativeTls,
-        FetchRoute::DirectRustls,
-        FetchRoute::ProxyNativeTls,
+        FetchRoute::DirectIpv4Rustls,
     ];
-    let mut order = Vec::with_capacity(4);
+    let mut order = Vec::with_capacity(3);
     if let Some(first) = preferred {
         order.push(first);
     }
@@ -225,37 +214,53 @@ fn origin_referer(target: &str) -> Option<String> {
 }
 
 fn format_reqwest_error(err: &reqwest::Error) -> String {
-    let clean = err.to_string();
-    // Strip URL query strings if present in error text
-    let summary = if err.is_timeout() {
-        "超时".to_string()
-    } else if err.is_connect() {
-        let lower = clean.to_ascii_lowercase();
-        if lower.contains("dns") || lower.contains("failed to lookup") || lower.contains("no such host") {
-            "DNS解析失败".to_string()
-        } else if lower.contains("certificate") || lower.contains("tls") || lower.contains("ssl") || lower.contains("handshake") {
-            "TLS握手/证书失败".to_string()
-        } else if lower.contains("refused") {
-            "连接被拒绝".to_string()
-        } else if lower.contains("reset") {
-            "连接被重置".to_string()
-        } else {
+    let chain = format_error_chain(err);
+    let lower = chain.to_ascii_lowercase();
+    if err.is_timeout() || lower.contains("timed out") {
+        return "超时".to_string();
+    }
+    if lower.contains("dns") || lower.contains("failed to lookup") || lower.contains("no such host") || lower.contains("resolve") {
+        return "DNS解析失败".to_string();
+    }
+    if lower.contains("10054") || lower.contains("connection reset") || lower.contains("forcibly closed") {
+        return "连接被重置".to_string();
+    }
+    if lower.contains("10053") || lower.contains("connection aborted") {
+        return "连接被中断".to_string();
+    }
+    if lower.contains("10061") || lower.contains("refused") {
+        return "连接被拒绝".to_string();
+    }
+    if lower.contains("10051") || lower.contains("10065") || lower.contains("unreachable") {
+        return "网络不可达".to_string();
+    }
+    if lower.contains("unexpected eof") || lower.contains("early eof") {
+        return "连接意外断开(EOF)".to_string();
+    }
+    if lower.contains("certificate") || lower.contains("tls") || lower.contains("ssl") || lower.contains("handshake") {
+        return "TLS握手/证书失败".to_string();
+    }
+    if lower.contains("decode") || lower.contains("decompress") {
+        return "响应解压失败".to_string();
+    }
+    if lower.contains("redirect") {
+        return "重定向过多".to_string();
+    }
+    // Strip any URL or query string before surfacing the root cause in logs.
+    let raw_cause = chain.split(" -> ").last().unwrap_or(&chain);
+    let no_url = raw_cause.split(" for url ").next().unwrap_or(raw_cause).trim();
+    let short: String = no_url.chars().take(48).collect();
+    if err.is_connect() {
+        if short.is_empty() {
             "网络连接失败".to_string()
-        }
-    } else {
-        let lower = clean.to_ascii_lowercase();
-        if lower.contains("certificate") || lower.contains("tls") || lower.contains("ssl") || lower.contains("handshake") {
-            "TLS握手/证书失败".to_string()
-        } else if lower.contains("decode") || lower.contains("decompress") {
-            "响应解压失败".to_string()
-        } else if lower.contains("redirect") {
-            "重定向过多".to_string()
         } else {
-            let short = clean.split(" for url ").next().unwrap_or(&clean).trim();
-            short.chars().take(60).collect()
+            format!("网络连接失败({short})")
         }
-    };
-    summary
+    } else if short.is_empty() {
+        "请求失败".to_string()
+    } else {
+        short
+    }
 }
 
 fn is_retryable_status(code: u16) -> bool {
@@ -318,10 +323,11 @@ async fn native_fetch_text(url: String) -> Result<String, String> {
     let preferred = host.as_deref().and_then(get_cached_route);
     let routes = ordered_fetch_routes(preferred);
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(24);
+    let deadline = std::time::Instant::now() + Duration::from_secs(28);
     let started_at = std::time::Instant::now();
     let host_label = host.as_deref().unwrap_or("unknown");
-    let mut attempts: Vec<String> = Vec::with_capacity(4);
+    let mut attempts: Vec<String> = Vec::with_capacity(3);
+    let mut raw_errs: Vec<String> = Vec::with_capacity(3);
     let mut last_http: Option<String> = None;
 
     for route in routes {
@@ -332,6 +338,7 @@ async fn native_fetch_text(url: String) -> Result<String, String> {
             Ok(c) => c,
             Err(_) => continue,
         };
+        let route_started = std::time::Instant::now();
         match send_get(&client, trimmed, route.send_referer()).await {
             Ok(text) => {
                 if let Some(ref h) = host {
@@ -353,7 +360,12 @@ async fn native_fetch_text(url: String) -> Result<String, String> {
                 if err.starts_with("HTTP ") {
                     last_http = Some(err.clone());
                 }
-                attempts.push(format!("{}:{err}", route.label()));
+                attempts.push(format!(
+                    "{}:{err}({}ms)",
+                    route.label(),
+                    route_started.elapsed().as_millis()
+                ));
+                raw_errs.push(err.clone());
                 if !retryable {
                     let detail = attempts.join("；");
                     append_app_log(&format!(
@@ -361,6 +373,17 @@ async fn native_fetch_text(url: String) -> Result<String, String> {
                         started_at.elapsed().as_millis()
                     ));
                     return Err(detail);
+                }
+                // Only stop early after the 3 distinct transport stacks (system default,
+                // OS native TLS direct, IPv4-only direct) all hit the exact same hard failure.
+                if raw_errs.len() == 3 && raw_errs[0] == raw_errs[1] && raw_errs[1] == raw_errs[2] {
+                    let repeated = &raw_errs[0];
+                    if matches!(
+                        repeated.as_str(),
+                        "超时" | "DNS解析失败" | "连接被拒绝" | "网络不可达" | "连接被重置" | "连接被中断"
+                    ) {
+                        break;
+                    }
                 }
             }
         }
@@ -2401,10 +2424,17 @@ fn open_external_url(url: String) -> Result<(), String> {
     }
 }
 
+fn has_proxy_env_var() -> bool {
+    ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]
+        .iter()
+        .any(|k| std::env::var(k).map(|v| !v.trim().is_empty()).unwrap_or(false))
+}
+
 fn main() {
     append_app_log(&format!(
-        "应用启动 v{} (日志: {})",
+        "应用启动 v{} (代理环境变量: {} | 日志: {})",
         env!("CARGO_PKG_VERSION"),
+        if has_proxy_env_var() { "有" } else { "无" },
         app_log_file_path().display()
     ));
     start_local_media_proxy();

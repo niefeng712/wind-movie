@@ -307,7 +307,7 @@ async function readClientText(url: string, signal?: AbortSignal): Promise<string
     timer = setTimeout(() => {
       reject(new Error('源请求超时'));
       controller.abort();
-    }, 30000);
+    }, 42000);
   });
   try {
     let text: string;
@@ -318,28 +318,38 @@ async function readClientText(url: string, signal?: AbortSignal): Promise<string
         if (nativeErr instanceof DOMException && nativeErr.name === 'AbortError') {
           throw nativeErr;
         }
-        // Fallback: try Chromium WebView2 fetch briefly (3.5s cap) in case WinHTTP/PAC
-        // or Cloudflare TLS fingerprint succeeds where Rust failed.
-        try {
-          let fbTimer: ReturnType<typeof setTimeout> | undefined;
-          const fbTimeout = new Promise<never>((_, reject) => {
-            fbTimer = setTimeout(() => reject(new Error('webview-timeout')), 3500);
-          });
-          const fallbackReq = fetch(url, { signal: controller.signal })
-            .then(async (res) => {
-              if (!res.ok) return '';
-              return res.text();
-            })
-            .finally(() => clearTimeout(fbTimer));
-          const fallbackText = await Promise.race([fallbackReq, fbTimeout, stopped]);
-          if (fallbackText.trim() && !/^\s*</.test(fallbackText)) {
-            return fallbackText;
+        // Skip WebView2 fallback when every native route already timed out to avoid adding extra hang to dead hosts.
+        const nativeMsg = nativeErr instanceof Error ? nativeErr.message : String(nativeErr);
+        const allTimedOut =
+          nativeMsg.includes('超时') &&
+          nativeMsg
+            .split('；')
+            .filter(Boolean)
+            .every((part) => /:超时(\(\d+ms\))?$/.test(part));
+        if (!allTimedOut) {
+          // Fallback: try Chromium WebView2 fetch briefly (2.5s cap) in case WinHTTP/PAC
+          // or Cloudflare TLS fingerprint succeeds where Rust failed.
+          try {
+            let fbTimer: ReturnType<typeof setTimeout> | undefined;
+            const fbTimeout = new Promise<never>((_, reject) => {
+              fbTimer = setTimeout(() => reject(new Error('webview-timeout')), 2500);
+            });
+            const fallbackReq = fetch(url, { signal: controller.signal })
+              .then(async (res) => {
+                if (!res.ok) return '';
+                return res.text();
+              })
+              .finally(() => clearTimeout(fbTimer));
+            const fallbackText = await Promise.race([fallbackReq, fbTimeout, stopped]);
+            if (fallbackText.trim() && !/^\s*</.test(fallbackText)) {
+              return fallbackText;
+            }
+          } catch (fallbackErr) {
+            if (fallbackErr instanceof DOMException && fallbackErr.name === 'AbortError') {
+              throw fallbackErr;
+            }
+            // Ignore WebView CORS/network failure and surface the detailed native error below.
           }
-        } catch (fallbackErr) {
-          if (fallbackErr instanceof DOMException && fallbackErr.name === 'AbortError') {
-            throw fallbackErr;
-          }
-          // Ignore WebView CORS/network failure and surface the detailed native error below.
         }
         throw nativeErr;
       }
@@ -357,7 +367,13 @@ async function readClientText(url: string, signal?: AbortSignal): Promise<string
     const rawMessage = error instanceof Error ? error.message : String(error);
     const cleaned = redactDiagnostic(rawMessage);
     if (cleaned.startsWith('源未返回') || cleaned === '源请求超时') throw error;
-    if (cleaned.includes('代理:') || cleaned.includes('直连:') || cleaned.includes('系统TLS')) {
+    if (
+      cleaned.includes('系统默认:') ||
+      cleaned.includes('IPv4直连:') ||
+      cleaned.includes('代理:') ||
+      cleaned.includes('直连:') ||
+      cleaned.includes('系统TLS')
+    ) {
       throw new Error(`源连接失败（${cleaned}）`);
     }
     const status = cleaned.match(/\bHTTP (\d{3})\b/);
@@ -483,12 +499,22 @@ export async function probeVodSource(source: VodSource): Promise<ProbeResult> {
   }
 }
 
-// 仅在内存中短时复用成功片单，离开片库后仍可命中；刷新后旧请求不能重新填充缓存。
+// 仅在内存中短时复用成功片单及失败域名，离开片库后仍可命中；刷新后旧请求不能重新填充缓存。
 const catalogPages = new Map<string, { expires: number; page: RemoteCatalogPage }>();
+const recentFailedHosts = new Map<string, { expires: number; message: string }>();
 let catalogGeneration = 0;
 export function clearCatalogPageCache() {
   catalogGeneration++;
   catalogPages.clear();
+  recentFailedHosts.clear();
+}
+
+function getSourceHostKey(url: string): string | null {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
 }
 
 export async function fetchRemoteCatalog(
@@ -547,7 +573,33 @@ export async function fetchRemoteCatalog(
     if (hit && hit.expires > Date.now()) return hit.page;
     catalogPages.delete(cacheKey);
   }
-  let payload = await fetchJsonViaSource(source, targetUrl, signal);
+  const hostKey = isPackagedRuntime() ? getSourceHostKey(targetUrl) : null;
+  if (hostKey) {
+    const failed = recentFailedHosts.get(hostKey);
+    if (failed && failed.expires > Date.now()) {
+      throw new Error(failed.message);
+    }
+    recentFailedHosts.delete(hostKey);
+  }
+  let payload: MacCmsApiPayload;
+  try {
+    payload = await fetchJsonViaSource(source, targetUrl, signal);
+    if (hostKey) recentFailedHosts.delete(hostKey);
+  } catch (err) {
+    if (
+      hostKey &&
+      generation === catalogGeneration &&
+      !(err instanceof DOMException && err.name === 'AbortError') &&
+      !signal?.aborted
+    ) {
+      const message = err instanceof Error ? err.message : '源连接失败';
+      recentFailedHosts.set(hostKey, { expires: Date.now() + 25_000, message });
+      if (recentFailedHosts.size > 64) {
+        recentFailedHosts.delete(recentFailedHosts.keys().next().value!);
+      }
+    }
+    throw err;
+  }
   let rawList = Array.isArray(payload.list) ? payload.list : [];
 
   // Some AppleCMS sites (e.g. certain resource stations) respond with ac=videolist
