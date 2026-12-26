@@ -8,6 +8,7 @@ on:
       - 'src/**'
       - 'src-tauri/**'
       - 'public/**'
+      - '!public/assets/aistudio/**'
       - 'index.html'
       - 'package.json'
       - 'capacitor.config.json'
@@ -227,7 +228,7 @@ jobs:
           gh release upload "$TAG" "$DMG_OUT" "$ZIP_OUT" --clobber
 
   build-ios:
-    needs: prepare-release
+    needs: [prepare-release, build-macos]
     if: needs.prepare-release.outputs.should_release == 'true'
     runs-on: macos-15
     timeout-minutes: 45

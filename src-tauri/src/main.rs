@@ -1050,7 +1050,7 @@ async fn fetch_latest_github_release() -> Result<serde_json::Value, String> {
             .map_err(|e| (true, format_error_chain(&e)))?;
         let status = resp.status();
         if !status.is_success() {
-            let retryable = matches!(status.as_u16(), 502 | 504);
+            let retryable = is_retryable_status(status.as_u16());
             return Err((retryable, format!("GitHub 接口返回 HTTP {status}")));
         }
         resp.text()
@@ -1122,7 +1122,7 @@ async fn download_update_file(url: &reqwest::Url, dest: &std::path::Path) -> Res
             .map_err(|e| (true, format_error_chain(&e)))?;
         let status = resp.status();
         if !status.is_success() {
-            let retryable = matches!(status.as_u16(), 502 | 504);
+            let retryable = is_retryable_status(status.as_u16());
             return Err((retryable, format!("下载更新包失败（HTTP {status}）")));
         }
         if let Some(len) = resp.content_length() {
