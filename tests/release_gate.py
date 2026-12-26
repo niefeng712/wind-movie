@@ -15,36 +15,51 @@ def commands(job):
 
 
 class ReleaseGate(unittest.TestCase):
-    def render(self, suffixes, tag):
+    def render(self, suffixes, tag, include_apple=True, is_draft=True):
         code = commands('publish-update-manifest').split("<<'EOF'\n", 1)[1].split('\nEOF', 1)[0]
-        draft = dict(isDraft=True, targetCommitish='abc', publishedAt=None, assets=[
+        draft = dict(isDraft=is_draft, targetCommitish='abc', publishedAt=None, assets=[
             dict(name=name, size=1, state='uploaded', url='https://example.invalid/draft')
             for name in suffixes])
         output = mock_open()
-        with patch.dict(os.environ, TAG=tag, REPO='owner/project', GITHUB_SHA='abc'), \
+        with patch.dict(os.environ, TAG=tag, REPO='owner/project', GITHUB_SHA='abc',
+                        INCLUDE_APPLE='true' if include_apple else 'false'), \
                 patch('subprocess.check_output', return_value=json.dumps(draft)), \
                 patch('builtins.open', output), patch('builtins.print'):
             exec(code, {})
         return json.loads(''.join(call.args[0] for call in output().write.call_args_list))
 
     def test_actual_build_outputs(self):
-        for tag in ('v3.0.5', 'v3.0.6'):
-            files = {f'wind-movie-{tag}-' + suffix for suffix in (
-                'windows-x64-portable.zip', 'windows-x64-setup.exe', 'macos.dmg', 'macos-app.zip',
-                'android.apk', 'ios-unsigned.ipa')}
-            manifest = self.render(files, tag)
+        for tag in ('v3.0.5', 'v3.0.6', 'v3.0.9'):
+            core = {f'wind-movie-{tag}-' + suffix for suffix in (
+                'windows-x64-portable.zip', 'windows-x64-setup.exe', 'android.apk')}
+            apple = {f'wind-movie-{tag}-' + suffix for suffix in (
+                'macos.dmg', 'macos-app.zip', 'ios-unsigned.ipa')}
+            core_manifest = self.render(core, tag, include_apple=False)
+            self.assertEqual(set(core_manifest['assets'].values()), {
+                f'https://github.com/owner/project/releases/download/{tag}/{name}' for name in core
+            })
+            for missing in core:
+                with self.subTest(missing=missing, apple=False), self.assertRaises(SystemExit):
+                    self.render(core - {missing}, tag, include_apple=False)
+
+            files = core | apple
+            manifest = self.render(files, tag, include_apple=True, is_draft=False)
             self.assertEqual(set(manifest['assets'].values()), {
                 f'https://github.com/owner/project/releases/download/{tag}/{name}' for name in files
             })
             self.assertTrue(manifest['pub_date'])
             for missing in files:
-                with self.subTest(missing=missing), self.assertRaises(SystemExit):
-                    self.render(files - {missing}, tag)
+                with self.subTest(missing=missing, apple=True), self.assertRaises(SystemExit):
+                    self.render(files - {missing}, tag, include_apple=True)
 
-    def test_four_successes_before_publication(self):
+    def test_required_jobs_before_publication(self):
         gate = JOBS['publish-update-manifest']
-        self.assertTrue({'build-windows','build-macos','build-ios','build-android'} <= set(gate['needs']))
+        self.assertTrue({'build-windows', 'build-macos', 'build-ios', 'build-android'} <= set(gate['needs']))
         self.assertNotIn('always()', gate.get('if', ''))
+        self.assertIn("needs.build-windows.result == 'success'", gate.get('if', ''))
+        self.assertIn("needs.build-android.result == 'success'", gate.get('if', ''))
+        self.assertIn("include_apple", JOBS['build-macos']['if'])
+        self.assertIn("include_apple", JOBS['build-ios']['if'])
         self.assertIn('--draft', commands('prepare-release'))
         self.assertIn('--draft=false', commands('publish-update-manifest'))
 

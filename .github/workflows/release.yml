@@ -22,6 +22,11 @@ on:
         description: 'Release tag name (leave empty to auto-use package.json version)'
         required: false
         default: ''
+      include_apple:
+        description: 'Also build and publish macOS and iOS packages'
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: release-${{ github.ref }}
@@ -41,16 +46,23 @@ jobs:
     outputs:
       tag: ${{ steps.get_tag.outputs.tag }}
       should_release: ${{ steps.check_release.outputs.should_release }}
+      include_apple: ${{ steps.get_tag.outputs.include_apple }}
     steps:
       - uses: actions/checkout@v4
       - name: Determine release tag
         id: get_tag
         env:
           REQUESTED: ${{ inputs.tag_name }}
+          INCLUDE_APPLE: ${{ inputs.include_apple }}
         run: |
           TAG="v$(node -p "require('./package.json').version")"
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           [[ -z "$REQUESTED" || "$REQUESTED" == "$TAG" ]]
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "$INCLUDE_APPLE" == "true" ]]; then
+            echo "include_apple=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "include_apple=false" >> "$GITHUB_OUTPUT"
+          fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "Resolved release tag: ${TAG}"
       - name: Create or verify GitHub Release
@@ -59,6 +71,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${{ steps.get_tag.outputs.tag }}"
+          INCLUDE_APPLE="${{ steps.get_tag.outputs.include_apple }}"
           if gh release view "$TAG" >/dev/null 2>&1; then
             STATE="$(gh release view "$TAG" --json isDraft,targetCommitish --jq '[.isDraft,.targetCommitish]|@tsv')"
             if [[ "$STATE" == "$(printf 'true\t%s' "$GITHUB_SHA")" ]]; then
@@ -68,6 +81,11 @@ jobs:
             if [[ "$STATE" == true$'\t'* ]]; then
               echo "Updating existing draft $TAG target to $GITHUB_SHA"
               gh release edit "$TAG" --target "$GITHUB_SHA" --draft
+              echo "should_release=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [[ "${{ github.event_name }}" == "workflow_dispatch" && "$INCLUDE_APPLE" == "true" && "$STATE" == false$'\t'* ]]; then
+              echo "Adding macOS/iOS assets to published release $TAG"
               echo "should_release=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
@@ -160,7 +178,7 @@ jobs:
 
   build-macos:
     needs: prepare-release
-    if: needs.prepare-release.outputs.should_release == 'true'
+    if: needs.prepare-release.outputs.should_release == 'true' && needs.prepare-release.outputs.include_apple == 'true'
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -229,7 +247,7 @@ jobs:
 
   build-ios:
     needs: [prepare-release, build-macos]
-    if: needs.prepare-release.outputs.should_release == 'true'
+    if: needs.prepare-release.outputs.should_release == 'true' && needs.prepare-release.outputs.include_apple == 'true'
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -358,6 +376,14 @@ jobs:
 
   publish-update-manifest:
     needs: [prepare-release, build-windows, build-macos, build-ios, build-android]
+    if: |
+      !cancelled() &&
+      needs.prepare-release.result == 'success' &&
+      needs.prepare-release.outputs.should_release == 'true' &&
+      needs.build-windows.result == 'success' &&
+      needs.build-android.result == 'success' &&
+      (needs.prepare-release.outputs.include_apple != 'true' ||
+       (needs.build-macos.result == 'success' && needs.build-ios.result == 'success'))
     runs-on: ubuntu-latest
     steps:
       - name: Generate and upload unified latest.json update manifest
@@ -365,18 +391,25 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare-release.outputs.tag }}
           REPO: ${{ github.repository }}
+          INCLUDE_APPLE: ${{ needs.prepare-release.outputs.include_apple }}
         run: |
           python3 - <<'EOF'
           import json, os, subprocess
           from datetime import datetime, timezone
           tag = os.environ["TAG"]
           repo = os.environ["REPO"]
+          include_apple = os.environ.get("INCLUDE_APPLE") == "true"
           raw = subprocess.check_output(["gh", "release", "view", tag, "-R", repo, "--json", "assets,body,publishedAt,isDraft,targetCommitish"], text=True)
           info = json.loads(raw)
-          if not info['isDraft'] or info['targetCommitish'] != os.environ['GITHUB_SHA']:
-              raise SystemExit('非当前提交草稿，停止发布')
+          if info['isDraft']:
+              if info['targetCommitish'] != os.environ['GITHUB_SHA']:
+                  raise SystemExit('非当前提交草稿，停止发布')
+          elif not include_apple:
+              raise SystemExit('非草稿版本，停止发布')
           files = {a['name'] for a in info['assets'] if a['size'] > 0 and a['state'] == 'uploaded'}
-          required = {f'wind-movie-{tag}-{suffix}' for suffix in ('windows-x64-portable.zip', 'windows-x64-setup.exe', 'macos.dmg', 'macos-app.zip', 'android.apk', 'ios-unsigned.ipa')}
+          required = {f'wind-movie-{tag}-{suffix}' for suffix in ('windows-x64-portable.zip', 'windows-x64-setup.exe', 'android.apk')}
+          if include_apple:
+              required |= {f'wind-movie-{tag}-{suffix}' for suffix in ('macos.dmg', 'macos-app.zip', 'ios-unsigned.ipa')}
           if required - files:
               raise SystemExit(f'缺少发布文件：{sorted(required-files)}')
           assets = {}
