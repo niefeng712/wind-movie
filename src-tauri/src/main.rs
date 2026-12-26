@@ -1247,6 +1247,52 @@ fn build_update_http_client_opts(
         .map_err(|e| format!("初始化更新客户端失败: {}", format_error_chain(&e)))
 }
 
+fn parse_certutil_sha256(stdout: &str) -> Option<String> {
+    for line in stdout.lines() {
+        let compact: String = line.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        if compact.len() == 64 && compact.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(compact.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Clone)]
+struct CachedUpdateAsset {
+    version: String,
+    filename: String,
+    url: String,
+    sha256: String,
+    cached_at: std::time::Instant,
+}
+
+#[cfg(target_os = "windows")]
+fn cached_update_asset_store() -> &'static std::sync::Mutex<Option<CachedUpdateAsset>> {
+    static CACHE: OnceLock<std::sync::Mutex<Option<CachedUpdateAsset>>> = OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(target_os = "windows")]
+fn save_cached_update_asset(asset: CachedUpdateAsset) {
+    if let Ok(mut slot) = cached_update_asset_store().lock() {
+        *slot = Some(asset);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn take_fresh_cached_update_asset(version: &str, filename: &str) -> Option<CachedUpdateAsset> {
+    let slot = cached_update_asset_store().lock().ok()?;
+    let cached = slot.as_ref()?;
+    if cached.cached_at.elapsed() < Duration::from_secs(600)
+        && cached.version == version
+        && cached.filename == filename
+    {
+        return Some(cached.clone());
+    }
+    None
+}
+
 const UPDATE_ROUTES: [(&str, bool, bool, bool); 4] = [
     ("系统代理", false, false, false),
     ("直连", true, false, false),
@@ -1264,9 +1310,9 @@ async fn fetch_latest_github_release(log_steps: bool) -> Result<serde_json::Valu
             *disable_proxy,
             *native_tls,
             *http1_only,
-            6,
+            5,
+            8,
             12,
-            18,
         ) {
             Ok(c) => c,
             Err(e) => {
@@ -1373,9 +1419,9 @@ async fn download_update_file(url: &reqwest::Url, dest: &std::path::Path) -> Res
             *disable_proxy,
             *native_tls,
             *http1_only,
-            8,
-            20,
-            90,
+            5,
+            10,
+            60,
         ) {
             Ok(c) => c,
             Err(e) => {
@@ -1440,6 +1486,14 @@ async fn download_update_file(url: &reqwest::Url, dest: &std::path::Path) -> Res
                     }
                     let elapsed = attempt_started.elapsed().as_secs_f64().max(0.05);
                     let speed_bps = (total as f64 / elapsed) as u64;
+                    if idx + 1 < UPDATE_ROUTES.len()
+                        && elapsed >= 4.0
+                        && total < 1_048_576
+                        && speed_bps < 40 * 1024
+                    {
+                        chunk_err = Some(format!("下载过慢({})", format_bytes(speed_bps)));
+                        break;
+                    }
                     let milestone = match total_len {
                         Some(len) if len > 0 => (((total.min(len) * 100) / len) / 20) as u8 * 20,
                         _ => ((total / (2 * 1024 * 1024)) * 20).min(100) as u8,
@@ -1528,9 +1582,30 @@ async fn download_update_file(url: &reqwest::Url, dest: &std::path::Path) -> Res
 }
 
 #[cfg(target_os = "windows")]
-fn verify_file_sha256(path: &std::path::Path, expected_hex: &str) -> Result<(), String> {
+fn verify_file_sha256(path: &std::path::Path, expected_hex: &str) -> Result<&'static str, String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    // Fast path: Windows built-in certutil.exe (~0.1s, avoids PowerShell cold start)
+    if let Ok(output) = std::process::Command::new("certutil.exe")
+        .args(["-hashfile"])
+        .arg(path)
+        .arg("SHA256")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout);
+            if let Some(actual) = parse_certutil_sha256(&text) {
+                if actual != expected_hex {
+                    return Err("更新包 SHA-256 校验不一致，已拒绝更新".to_string());
+                }
+                return Ok("certutil");
+            }
+        }
+    }
+
+    // Fallback: PowerShell Get-FileHash
     let output = std::process::Command::new("powershell.exe")
         .args([
             "-NoProfile",
@@ -1560,38 +1635,56 @@ fn verify_file_sha256(path: &std::path::Path, expected_hex: &str) -> Result<(), 
     if actual != expected_hex {
         return Err("更新包 SHA-256 校验不一致，已拒绝更新".to_string());
     }
-    Ok(())
+    Ok("powershell")
 }
 
 #[cfg(target_os = "windows")]
 fn extract_portable_exe(
     zip_path: &std::path::Path,
     stage_dir: &std::path::Path,
-) -> Result<std::path::PathBuf, String> {
+) -> Result<(std::path::PathBuf, &'static str), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let output = std::process::Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            "$ErrorActionPreference='Stop'; Expand-Archive -LiteralPath $env:WM_ZIP_PATH -DestinationPath $env:WM_STAGE_DIR -Force",
-        ])
-        .env("WM_ZIP_PATH", zip_path)
-        .env("WM_STAGE_DIR", stage_dir)
+    let exe_path = stage_dir.join("wind-movie.exe");
+    let mut method = "powershell";
+
+    // Fast path: Windows 10/11 built-in bsdtar (~0.15s vs 3-8s Expand-Archive)
+    let tar_ok = std::process::Command::new("tar.exe")
+        .arg("-xf")
+        .arg(zip_path)
+        .arg("-C")
+        .arg(stage_dir)
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map_err(|e| format!("解压便携更新包失败: {e}"))?;
-    if !output.status.success() {
-        let detail = sanitize_stderr(&output.stderr);
-        if detail.is_empty() {
-            return Err("解压便携更新包失败".to_string());
+        .map(|o| o.status.success() && exe_path.is_file())
+        .unwrap_or(false);
+
+    if tar_ok {
+        method = "tar";
+    } else {
+        let output = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                "$ErrorActionPreference='Stop'; Expand-Archive -LiteralPath $env:WM_ZIP_PATH -DestinationPath $env:WM_STAGE_DIR -Force",
+            ])
+            .env("WM_ZIP_PATH", zip_path)
+            .env("WM_STAGE_DIR", stage_dir)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("解压便携更新包失败: {e}"))?;
+        if !output.status.success() {
+            let detail = sanitize_stderr(&output.stderr);
+            if detail.is_empty() {
+                return Err("解压便携更新包失败".to_string());
+            }
+            return Err(format!("解压便携更新包失败：{detail}"));
         }
-        return Err(format!("解压便携更新包失败：{detail}"));
     }
-    let exe_path = stage_dir.join("wind-movie.exe");
+
     if !exe_path.is_file() {
         return Err("便携更新包中未找到 wind-movie.exe".to_string());
     }
@@ -1602,7 +1695,7 @@ fn extract_portable_exe(
     if &header != b"MZ" {
         return Err("新版本程序格式无效".to_string());
     }
-    Ok(exe_path)
+    Ok((exe_path, method))
 }
 
 #[cfg(target_os = "windows")]
@@ -1627,13 +1720,13 @@ function Write-Log($m) {
 }
 $backup = "$target.old"
 Write-Log "waiting for pid $pidNum to exit"
-for ($i = 0; $i -lt 100; $i++) {
+for ($i = 0; $i -lt 150; $i++) {
     if (-not (Get-Process -Id $pidNum -ErrorAction SilentlyContinue)) { break }
-    Start-Sleep -Milliseconds 200
+    Start-Sleep -Milliseconds 100
 }
-Start-Sleep -Milliseconds 300
+Start-Sleep -Milliseconds 100
 $replaced = $false
-for ($i = 0; $i -lt 30; $i++) {
+for ($i = 0; $i -lt 40; $i++) {
     try {
         if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue }
         if (Test-Path -LiteralPath $target) { Move-Item -LiteralPath $target -Destination $backup -Force }
@@ -1646,7 +1739,7 @@ for ($i = 0; $i -lt 30; $i++) {
         if (-not (Test-Path -LiteralPath $target) -and (Test-Path -LiteralPath $backup)) {
             Move-Item -LiteralPath $backup -Destination $target -Force -ErrorAction SilentlyContinue
         }
-        Start-Sleep -Milliseconds 300
+        Start-Sleep -Milliseconds 150
     }
 }
 if ($replaced) {
@@ -1708,11 +1801,11 @@ function Write-Log($m) {
     if ($logFile) { Add-Content -LiteralPath $logFile -Value ("[helper] " + $m) -Encoding UTF8 }
 }
 Write-Log "waiting for pid $pidNum to exit"
-for ($i = 0; $i -lt 100; $i++) {
+for ($i = 0; $i -lt 150; $i++) {
     if (-not (Get-Process -Id $pidNum -ErrorAction SilentlyContinue)) { break }
-    Start-Sleep -Milliseconds 200
+    Start-Sleep -Milliseconds 100
 }
-Start-Sleep -Milliseconds 300
+Start-Sleep -Milliseconds 100
 $proc = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru
 if ($proc) {
     Write-Log ("silent installer exit code: " + $proc.ExitCode)
@@ -1816,7 +1909,14 @@ async fn check_desktop_update(app: tauri::AppHandle) -> Result<Option<serde_json
             format!("wind-movie-v{latest}-windows-x64-portable.zip")
         };
         match find_release_asset(&release, &expected_name) {
-            Some((url, _)) if validate_windows_update_asset_url(url, tag, &expected_name).is_ok() => {
+            Some((url, digest)) if validate_windows_update_asset_url(url, tag, &expected_name).is_ok() => {
+                save_cached_update_asset(CachedUpdateAsset {
+                    version: latest.to_string(),
+                    filename: expected_name.clone(),
+                    url: url.to_string(),
+                    sha256: digest,
+                    cached_at: std::time::Instant::now(),
+                });
                 if nsis {
                     "silent-installer"
                 } else {
@@ -1904,27 +2004,41 @@ async fn apply_desktop_update(app: tauri::AppHandle, version: String) -> Result<
                 append_update_info_log("程序目录写入权限正常");
             }
 
-            log_update_step("checking", 6, "正在获取官方最新 Release 与 SHA-256 校验信息…");
-            let release = fetch_latest_github_release(true).await?;
-            let tag = release
-                .get("tag_name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            let latest = tag.trim_start_matches(['v', 'V']);
-            if latest != target_ver {
-                return Err("最新版本已变化，请重新检查更新".to_string());
-            }
-
             let expected_name = if nsis {
-                format!("wind-movie-v{latest}-windows-x64-setup.exe")
+                format!("wind-movie-v{target_ver}-windows-x64-setup.exe")
             } else {
-                format!("wind-movie-v{latest}-windows-x64-portable.zip")
+                format!("wind-movie-v{target_ver}-windows-x64-portable.zip")
             };
-            let (raw_url, expected_sha256) = find_release_asset(&release, &expected_name)
-                .ok_or_else(|| "当前版本缺少可用的更新包或官方 SHA-256 校验信息".to_string())?;
-            let url = validate_windows_update_asset_url(raw_url, tag, &expected_name)?;
-            log_update_step("checking", 8, format!("已锁定官方更新包：{expected_name}"));
+
+            let (url, expected_sha256) = if let Some(cached) =
+                take_fresh_cached_update_asset(&target_ver, &expected_name)
+            {
+                let validated = validate_windows_update_asset_url(
+                    &cached.url,
+                    &format!("v{target_ver}"),
+                    &expected_name,
+                )?;
+                log_update_step("checking", 8, format!("复用已校验的官方更新信息：{expected_name}"));
+                (validated, cached.sha256)
+            } else {
+                log_update_step("checking", 6, "正在获取官方最新 Release 与 SHA-256 校验信息…");
+                let release = fetch_latest_github_release(true).await?;
+                let tag = release
+                    .get("tag_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let latest = tag.trim_start_matches(['v', 'V']);
+                if latest != target_ver {
+                    return Err("最新版本已变化，请重新检查更新".to_string());
+                }
+
+                let (raw_url, expected_sha256) = find_release_asset(&release, &expected_name)
+                    .ok_or_else(|| "当前版本缺少可用的更新包或官方 SHA-256 校验信息".to_string())?;
+                let url = validate_windows_update_asset_url(raw_url, tag, &expected_name)?;
+                log_update_step("checking", 8, format!("已锁定官方更新包：{expected_name}"));
+                (url, expected_sha256)
+            };
 
             let stamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1944,11 +2058,18 @@ async fn apply_desktop_update(app: tauri::AppHandle, version: String) -> Result<
             }
 
             log_update_step("verifying", 85, "正在校验更新包 SHA-256…");
-            if let Err(err) = verify_file_sha256(&pkg_path, &expected_sha256) {
-                let _ = std::fs::remove_dir_all(&tmp_dir);
-                return Err(err);
-            }
-            append_update_info_log("SHA-256 官方校验通过");
+            let verify_started = std::time::Instant::now();
+            let verify_method = match verify_file_sha256(&pkg_path, &expected_sha256) {
+                Ok(m) => m,
+                Err(err) => {
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    return Err(err);
+                }
+            };
+            append_update_info_log(format!(
+                "SHA-256 官方校验通过（{verify_method}，{:.2} 秒）",
+                verify_started.elapsed().as_secs_f64()
+            ));
 
             if nsis {
                 log_update_step("applying", 96, "正在启动后台静默安装进程…");
@@ -1958,19 +2079,23 @@ async fn apply_desktop_update(app: tauri::AppHandle, version: String) -> Result<
                 }
             } else {
                 log_update_step("extracting", 92, "正在解压便携更新包并检查程序格式…");
+                let extract_started = std::time::Instant::now();
                 let stage_dir = tmp_dir.join("extracted");
                 if let Err(e) = std::fs::create_dir_all(&stage_dir) {
                     let _ = std::fs::remove_dir_all(&tmp_dir);
                     return Err(format!("创建解压目录失败: {e}"));
                 }
-                let new_exe = match extract_portable_exe(&pkg_path, &stage_dir) {
+                let (new_exe, extract_method) = match extract_portable_exe(&pkg_path, &stage_dir) {
                     Ok(p) => p,
                     Err(err) => {
                         let _ = std::fs::remove_dir_all(&tmp_dir);
                         return Err(err);
                     }
                 };
-                append_update_info_log("新版本 wind-movie.exe 格式校验通过 (MZ)");
+                append_update_info_log(format!(
+                    "解压并校验 MZ 完成（{extract_method}，{:.2} 秒）",
+                    extract_started.elapsed().as_secs_f64()
+                ));
                 log_update_step("applying", 97, "正在启动后台替换进程并准备重启…");
                 if let Err(err) = spawn_portable_replace_helper(&tmp_dir, &new_exe, &exe_path) {
                     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -2097,5 +2222,15 @@ mod updater_tests {
         assert_eq!(download_percent(50, Some(100)), 45);
         assert_eq!(download_percent(100, Some(100)), 80);
         assert!(download_percent(5 * 1024 * 1024, None) >= 30);
+    }
+
+    #[test]
+    fn parses_certutil_sha256_in_any_locale() {
+        let hex = "c80abb3c2b2dfd5cf1a61e925c94d144160ec8d323787d6ab9190e9ed7c8bf0f";
+        let zh = format!("C:\\temp\\pkg.zip 的 SHA256 哈希:\n{hex}\nCertUtil: -hashfile 命令成功完成。\n");
+        let en = format!("SHA256 hash of C:\\temp\\pkg.zip:\n{}\nCertUtil: -hashfile command completed successfully.\n", hex.to_ascii_uppercase());
+        assert_eq!(parse_certutil_sha256(&zh).as_deref(), Some(hex));
+        assert_eq!(parse_certutil_sha256(&en).as_deref(), Some(hex));
+        assert_eq!(parse_certutil_sha256("invalid output"), None);
     }
 }

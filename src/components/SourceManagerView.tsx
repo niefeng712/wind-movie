@@ -78,10 +78,12 @@ export function SourceManagerView({
   const isDesktopApp = useMemo(() => isTauriRuntime(), []);
 
   // In-app update check state
-  const CURRENT_VERSION = '3.0.10';
+  const CURRENT_VERSION = '3.1.0';
   const [pendingBackup, setPendingBackup] = useState<BackupPayload | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateElapsedSec, setUpdateElapsedSec] = useState(0);
+  const updateStartedAtRef = useRef<number | null>(null);
   const [updateProgress, setUpdateProgress] = useState<DesktopUpdateProgress | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
   const [copiedUpdateLog, setCopiedUpdateLog] = useState(false);
@@ -195,6 +197,8 @@ export function SourceManagerView({
     setInstallingUpdate(true);
     setUpdateError(null);
     setCopiedUpdateLog(false);
+    setUpdateElapsedSec(0);
+    updateStartedAtRef.current = Date.now();
     setUpdateProgress({
       stage: 'preparing',
       percent: 2,
@@ -208,6 +212,9 @@ export function SourceManagerView({
     });
 
     const pullProgress = async () => {
+      if (updateStartedAtRef.current !== null) {
+        setUpdateElapsedSec(Math.floor((Date.now() - updateStartedAtRef.current) / 1000));
+      }
       try {
         const snapshot = await desktopUpdate<DesktopUpdateProgress>('get_desktop_update_progress');
         if (snapshot && typeof snapshot.percent === 'number') {
@@ -1138,6 +1145,7 @@ export function SourceManagerView({
                         {updateProgress.message || '正在处理更新…'}
                       </span>
                       <span className="shrink-0 font-mono font-semibold text-accent tabular-nums">
+                        {updateElapsedSec > 0 ? `已用 ${updateElapsedSec}s · ` : ''}
                         {Math.max(0, Math.min(100, Math.round(updateProgress.percent)))}%
                       </span>
                     </div>
