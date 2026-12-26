@@ -78,7 +78,7 @@ export function SourceManagerView({
   const isDesktopApp = useMemo(() => isTauriRuntime(), []);
 
   // In-app update check state
-  const CURRENT_VERSION = '3.1.2';
+  const CURRENT_VERSION = '3.1.3';
   const [pendingBackup, setPendingBackup] = useState<BackupPayload | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);

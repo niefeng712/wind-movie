@@ -69,7 +69,7 @@ fn proxy_client(refresh: bool) -> Result<reqwest::Client, String> {
             }
         }
     }
-    let client = build_client_with_options(false, 9, 5, false, false)?;
+    let client = build_client_with_options(false, 5, 3, false, false)?;
     *slot = Some((std::time::Instant::now(), client.clone()));
     Ok(client)
 }
@@ -77,8 +77,116 @@ fn proxy_client(refresh: bool) -> Result<reqwest::Client, String> {
 fn direct_client() -> Result<reqwest::Client, String> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     CLIENT
-        .get_or_init(|| build_client_with_options(true, 9, 5, false, false))
+        .get_or_init(|| build_client_with_options(true, 5, 3, false, false))
         .clone()
+}
+
+fn native_tls_proxy_client() -> Result<reqwest::Client, String> {
+    static CLIENT: std::sync::Mutex<Option<(std::time::Instant, reqwest::Client)>> =
+        std::sync::Mutex::new(None);
+    let mut slot = CLIENT.lock().map_err(|_| "请求客户端不可用".to_string())?;
+    if let Some((created_at, client)) = slot.as_ref() {
+        if created_at.elapsed() < Duration::from_secs(3) {
+            return Ok(client.clone());
+        }
+    }
+    let client = build_client_with_options(false, 5, 3, true, true)?;
+    *slot = Some((std::time::Instant::now(), client.clone()));
+    Ok(client)
+}
+
+fn native_tls_direct_client() -> Result<reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| build_client_with_options(true, 5, 3, true, true))
+        .clone()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FetchRoute {
+    ProxyRustls,
+    DirectNativeTls,
+    DirectRustls,
+    ProxyNativeTls,
+}
+
+impl FetchRoute {
+    fn label(self) -> &'static str {
+        match self {
+            FetchRoute::ProxyRustls => "代理",
+            FetchRoute::DirectNativeTls => "系统TLS直连",
+            FetchRoute::DirectRustls => "直连",
+            FetchRoute::ProxyNativeTls => "系统TLS代理",
+        }
+    }
+
+    fn send_referer(self) -> bool {
+        matches!(self, FetchRoute::ProxyRustls | FetchRoute::DirectRustls)
+    }
+
+    fn client(self) -> Result<reqwest::Client, String> {
+        match self {
+            FetchRoute::ProxyRustls => proxy_client(false),
+            FetchRoute::DirectNativeTls => native_tls_direct_client(),
+            FetchRoute::DirectRustls => direct_client(),
+            FetchRoute::ProxyNativeTls => native_tls_proxy_client(),
+        }
+    }
+}
+
+fn ordered_fetch_routes(preferred: Option<FetchRoute>) -> Vec<FetchRoute> {
+    // Try system-proxy rustls first (fast when proxy is ON or modern direct CDN),
+    // then immediately try direct OS native TLS + HTTP/1.1 (solves proxy-OFF TLS/H2 blocks).
+    const DEFAULT: [FetchRoute; 4] = [
+        FetchRoute::ProxyRustls,
+        FetchRoute::DirectNativeTls,
+        FetchRoute::DirectRustls,
+        FetchRoute::ProxyNativeTls,
+    ];
+    let mut order = Vec::with_capacity(4);
+    if let Some(first) = preferred {
+        order.push(first);
+    }
+    for route in DEFAULT {
+        if !order.contains(&route) {
+            order.push(route);
+        }
+    }
+    order
+}
+
+fn host_route_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, FetchRoute)>>
+{
+    static CACHE: OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, FetchRoute)>>,
+    > = OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn get_cached_route(host: &str) -> Option<FetchRoute> {
+    let map = host_route_cache().lock().ok()?;
+    let (saved_at, route) = map.get(host)?;
+    if saved_at.elapsed() < Duration::from_secs(180) {
+        Some(*route)
+    } else {
+        None
+    }
+}
+
+fn set_cached_route(host: &str, route: FetchRoute) {
+    if let Ok(mut map) = host_route_cache().lock() {
+        if map.len() >= 64 {
+            map.clear();
+        }
+        map.insert(host.to_string(), (std::time::Instant::now(), route));
+    }
+}
+
+fn clear_cached_route(host: &str) {
+    if let Ok(mut map) = host_route_cache().lock() {
+        map.remove(host);
+    }
 }
 
 fn media_proxy_client(refresh: bool) -> Result<reqwest::Client, String> {
@@ -204,73 +312,43 @@ async fn native_fetch_text(url: String) -> Result<String, String> {
         return Err("仅支持 http 或 https 协议".to_string());
     }
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(16);
+    let host = reqwest::Url::parse(trimmed)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
+    let preferred = host.as_deref().and_then(get_cached_route);
+    let routes = ordered_fetch_routes(preferred);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(22);
     let mut attempts: Vec<String> = Vec::with_capacity(4);
     let mut last_http: Option<String> = None;
 
-    // 1. Fresh system proxy + rustls + HTTP/2
-    if let Ok(client) = proxy_client(false) {
-        match send_get(&client, trimmed, true).await {
-            Ok(text) => return Ok(text),
+    for route in routes {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        let client = match route.client() {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        match send_get(&client, trimmed, route.send_referer()).await {
+            Ok(text) => {
+                if let Some(ref h) = host {
+                    set_cached_route(h, route);
+                }
+                return Ok(text);
+            }
             Err((retryable, err)) => {
+                if preferred == Some(route) {
+                    if let Some(ref h) = host {
+                        clear_cached_route(h);
+                    }
+                }
                 if err.starts_with("HTTP ") {
                     last_http = Some(err.clone());
                 }
-                attempts.push(format!("代理:{err}"));
+                attempts.push(format!("{}:{err}", route.label()));
                 if !retryable {
                     return Err(attempts.join("；"));
-                }
-            }
-        }
-    }
-
-    // 2. Direct (.no_proxy()) + rustls + HTTP/2
-    if std::time::Instant::now() < deadline {
-        if let Ok(client) = direct_client() {
-            match send_get(&client, trimmed, true).await {
-                Ok(text) => return Ok(text),
-                Err((retryable, err)) => {
-                    if err.starts_with("HTTP ") {
-                        last_http = Some(err.clone());
-                    }
-                    attempts.push(format!("直连:{err}"));
-                    if !retryable {
-                        return Err(attempts.join("；"));
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Fresh system proxy + OS native TLS (Windows Schannel / macOS SecureTransport) + HTTP/1.1 + no Referer
-    let remain = deadline.saturating_duration_since(std::time::Instant::now());
-    if remain > Duration::from_secs(2) {
-        let secs = remain.as_secs().clamp(3, 5);
-        if let Ok(client) = build_client_with_options(false, secs, secs.min(3), true, true) {
-            match send_get(&client, trimmed, false).await {
-                Ok(text) => return Ok(text),
-                Err((_, err)) => {
-                    if err.starts_with("HTTP ") {
-                        last_http = Some(err.clone());
-                    }
-                    attempts.push(format!("系统TLS代理:{err}"));
-                }
-            }
-        }
-    }
-
-    // 4. Direct + OS native TLS + HTTP/1.1 + no Referer
-    let remain = deadline.saturating_duration_since(std::time::Instant::now());
-    if remain > Duration::from_secs(2) {
-        let secs = remain.as_secs().clamp(3, 5);
-        if let Ok(client) = build_client_with_options(true, secs, secs.min(3), true, true) {
-            match send_get(&client, trimmed, false).await {
-                Ok(text) => return Ok(text),
-                Err((_, err)) => {
-                    if err.starts_with("HTTP ") {
-                        last_http = Some(err.clone());
-                    }
-                    attempts.push(format!("系统TLS直连:{err}"));
                 }
             }
         }

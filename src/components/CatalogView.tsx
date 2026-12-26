@@ -450,8 +450,20 @@ export function CatalogView({
       }
 
       if (res.categories.length > 0) latestCategories = res.categories;
+      if (res.sourceTotals.length > 0) {
+        const merged = new Map<string, SourceTotalBreakdown>();
+        latestSourceTotals.forEach((st) => merged.set(st.id, st));
+        res.sourceTotals.forEach((st) => {
+          const prev = merged.get(st.id);
+          if (!prev || st.total > prev.total) {
+            merged.set(st.id, st);
+          }
+        });
+        latestSourceTotals = Array.from(merged.values());
+        const mergedSum = latestSourceTotals.reduce((acc, st) => acc + st.total, 0);
+        if (mergedSum > 0) latestTotal = Math.max(latestTotal, mergedSum);
+      }
       if (res.total > 0) latestTotal = Math.max(latestTotal, res.total);
-      if (res.sourceTotals.length > 0) latestSourceTotals = res.sourceTotals;
       if (res.pageCount > 0) latestPageCount = Math.max(latestPageCount, res.pageCount);
       matchedChannel = res.matchedChannelByTypeId;
       matchedGenre = res.matchedGenreByTypeId;
@@ -940,18 +952,25 @@ export function CatalogView({
     return map;
   }, [history]);
 
+  const connectedSourceTotals = useMemo(
+    () => sourceTotals.filter((s) => s.total > 0),
+    [sourceTotals]
+  );
+
   const sourceBreakdownText =
-    isHomeAggregate && sourceTotals.length > 1
-      ? sourceTotals
-        .filter((s) => s.total > 0)
+    isHomeAggregate && connectedSourceTotals.length > 0
+      ? connectedSourceTotals
         .map((s) => `${s.name} ${s.total.toLocaleString()}`)
         .join(' + ')
       : '';
 
   const subtitleLabel = isHomeAggregate
     ? shouldUseRemote
-      ? `已汇总 ${macCmsSources.map((s) => s.name).join('、')} 真实数据${sourceBreakdownText ? `（${sourceBreakdownText}）` : ''
-      }`
+      ? connectedSourceTotals.length > 0
+        ? connectedSourceTotals.length < macCmsSources.length
+          ? `已连接 ${sourceBreakdownText}（共 ${macCmsSources.length} 个启用源）`
+          : `已汇总 ${sourceBreakdownText}`
+        : `正在连接 ${macCmsSources.map((s) => s.name).join('、')}…`
       : '尚未导入并启用苹果CMS源，当前展示内置演示影片'
     : `当前数据源：${activeRemoteSource?.name || ''}`;
 
@@ -1156,10 +1175,10 @@ export function CatalogView({
 
       {!loading && !error && failedSources.length > 0 && isHomeAggregate && (
         <div className="mt-5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/5 px-4 py-2.5 text-xs text-ink-muted">
-          <div className="flex min-w-0 items-center gap-2">
-            <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-500" aria-hidden="true" />
-            <span className="truncate">
-              部分源暂不可用，已跳过并展示其余源：{failedSources.map((fs) => `${fs.name}（${fs.error}）`).join('、')}
+          <div className="flex min-w-0 items-start gap-2">
+            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" aria-hidden="true" />
+            <span className="break-words">
+              未连接（{failedSources.length}）：{failedSources.map((fs) => `${fs.name}（${fs.error}）`).join('、')}
             </span>
           </div>
           <button
