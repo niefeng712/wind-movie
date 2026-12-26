@@ -866,6 +866,12 @@ export interface SourceTotalBreakdown {
   total: number;
 }
 
+export interface FailedSourceInfo {
+  id: string;
+  name: string;
+  error: string;
+}
+
 export interface AggregatedCatalogResult {
   items: MediaItem[];
   categories: { id: string; name: string }[];
@@ -873,6 +879,7 @@ export interface AggregatedCatalogResult {
   pageCount: number;
   total: number;
   sourceTotals: SourceTotalBreakdown[];
+  failedSources?: FailedSourceInfo[];
   matchedByTypeId: boolean;
   matchedChannelByTypeId: boolean;
   matchedGenreByTypeId: boolean;
@@ -947,7 +954,14 @@ export async function fetchAggregatedMacCmsCatalog(
   macCmsSources: VodSource[],
   page = 1,
   signal?: AbortSignal,
-  filterOptions?: { channel?: string; genre?: string; onFirstItems?: (items: MediaItem[]) => void }
+  filterOptions?: {
+    channel?: string;
+    genre?: string;
+    onFirstItems?: (
+      items: MediaItem[],
+      meta?: { total: number; pageCount: number; sourceTotals: SourceTotalBreakdown[] }
+    ) => void;
+  }
 ): Promise<AggregatedCatalogResult> {
   if (macCmsSources.length === 0) {
     return {
@@ -1011,7 +1025,12 @@ export async function fetchAggregatedMacCmsCatalog(
       // Preview the first non-empty front page without waiting for slower sources or page 2.
       requests.push(onFirstItems ? firstPage.then((result) => {
         if (onFirstItems && result.items.length && !signal?.aborted) {
-          onFirstItems(dedupeMediaItems(result.items));
+          onFirstItems(dedupeMediaItems(result.items), {
+            total: result.total,
+            pageCount: Math.max(1, Math.ceil(result.pageCount / 2)),
+            sourceTotals:
+              result.total > 0 ? [{ id: src.id, name: src.name, total: result.total }] : [],
+          });
           onFirstItems = undefined;
         }
         return result;
@@ -1027,10 +1046,14 @@ export async function fetchAggregatedMacCmsCatalog(
   const seenIds = new Set<string>();
   const items: MediaItem[] = [];
   const categoryMap = new Map<string, string>();
+  const sourceStatus = new Map<string, { name: string; ok: boolean; error?: string }>();
   let firstError: string | null = null;
 
-  settled.forEach((res) => {
+  settled.forEach((res, idx) => {
+    const meta = metas[idx];
+    const st = sourceStatus.get(meta.sourceId) || { name: meta.sourceName, ok: false };
     if (res.status === 'fulfilled') {
+      st.ok = true;
       res.value.items.forEach((item) => {
         if (!seenIds.has(item.id)) {
           seenIds.add(item.id);
@@ -1040,14 +1063,24 @@ export async function fetchAggregatedMacCmsCatalog(
       res.value.categories.forEach((c) => {
         if (!categoryMap.has(c.name)) categoryMap.set(c.name, c.id);
       });
-    } else if (!firstError) {
-      firstError = res.reason instanceof Error ? res.reason.message : '远端源加载失败';
+    } else {
+      const msg = res.reason instanceof Error ? res.reason.message : '远端源加载失败';
+      if (!st.error) st.error = msg;
+      if (!firstError) firstError = msg;
     }
+    sourceStatus.set(meta.sourceId, st);
   });
 
   if (items.length === 0 && firstError) {
     throw new Error(firstError);
   }
+
+  const failedSources: FailedSourceInfo[] = [];
+  sourceStatus.forEach((st, id) => {
+    if (!st.ok) {
+      failedSources.push({ id, name: st.name, error: st.error || '连接失败' });
+    }
+  });
 
   const { totalSum, sourceTotals, maxPageCount } = summarizePerSourceTotals(settled, metas);
   const dedupedItems = dedupeMediaItems(items);
@@ -1059,6 +1092,7 @@ export async function fetchAggregatedMacCmsCatalog(
     pageCount: matchedByTypeId ? maxPageCount : Math.max(1, Math.ceil(maxPageCount / 2)),
     total: totalSum || dedupedItems.length,
     sourceTotals,
+    failedSources: failedSources.length > 0 ? failedSources : undefined,
     matchedByTypeId,
     matchedChannelByTypeId: matchedByTypeId && allMatchedChannel,
     matchedGenreByTypeId: matchedByTypeId && allMatchedGenre,

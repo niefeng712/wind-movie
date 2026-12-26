@@ -23,6 +23,7 @@ import {
   matchesCatalogFilters,
   normalizeMediaTitle,
   scanCatalogWithFilters,
+  type FailedSourceInfo,
   type SourceTotalBreakdown,
 } from '../services/vodAdapter';
 import type { MediaItem, VodSource, WatchHistoryItem } from '../types/movie';
@@ -247,9 +248,11 @@ export function CatalogView({
   const aggHighestEmittedPageRef = useRef(0);
   const aggLastMatchedChannelRef = useRef(false);
   const aggLastMatchedGenreRef = useRef(false);
+  const failedSourceIdsRef = useRef<Set<string>>(new Set());
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [failedSources, setFailedSources] = useState<FailedSourceInfo[]>([]);
   const [refreshTick, setRefreshTick] = useState(0);
 
   const syncCachedPages = () => {
@@ -329,10 +332,15 @@ export function CatalogView({
   const fetchStandardPage = async (
     targetPage: number,
     signal: AbortSignal,
-    onFirstItems?: (items: MediaItem[]) => void
+    onFirstItems?: (
+      items: MediaItem[],
+      meta?: { total: number; pageCount: number; sourceTotals: SourceTotalBreakdown[] }
+    ) => void
   ) => {
     if (isHomeAggregate) {
-      return fetchAggregatedMacCmsCatalog(macCmsSources, targetPage, signal, {
+      const candidates = macCmsSources.filter((s) => !failedSourceIdsRef.current.has(s.id));
+      const sourcesToQuery = candidates.length > 0 ? candidates : macCmsSources;
+      return fetchAggregatedMacCmsCatalog(sourcesToQuery, targetPage, signal, {
         channel,
         genre,
         onFirstItems,
@@ -361,6 +369,7 @@ export function CatalogView({
           total: res.total,
         },
       ],
+      failedSources: undefined,
       matchedByTypeId: Boolean(remoteTypeId),
       matchedChannelByTypeId: Boolean(remoteTypeId),
       matchedGenreByTypeId: false,
@@ -374,7 +383,10 @@ export function CatalogView({
   const fetchBufferedAggregatePage = async (
     targetPage: number,
     signal: AbortSignal,
-    onFirstItems?: (items: MediaItem[]) => void
+    onFirstItems?: (
+      items: MediaItem[],
+      meta?: { total: number; pageCount: number; sourceTotals: SourceTotalBreakdown[] }
+    ) => void
   ) => {
     const isSequentialNext = targetPage === aggHighestEmittedPageRef.current + 1;
 
@@ -397,6 +409,7 @@ export function CatalogView({
     let latestPageCount = 1;
     let matchedChannel = aggLastMatchedChannelRef.current;
     let matchedGenre = aggLastMatchedGenreRef.current;
+    const roundFailed = new Map<string, FailedSourceInfo>();
     let fetchedAny = false;
 
     let rounds = 0;
@@ -428,6 +441,13 @@ export function CatalogView({
       fetchedAny = true;
       rounds += 1;
       nextBatchPage += 1;
+
+      if (res.failedSources && res.failedSources.length > 0) {
+        res.failedSources.forEach((fs) => {
+          roundFailed.set(fs.id, fs);
+          failedSourceIdsRef.current.add(fs.id);
+        });
+      }
 
       if (res.categories.length > 0) latestCategories = res.categories;
       if (res.total > 0) latestTotal = Math.max(latestTotal, res.total);
@@ -487,6 +507,7 @@ export function CatalogView({
       pageCount: latestPageCount,
       total: latestTotal,
       sourceTotals: latestSourceTotals,
+      failedSources: roundFailed.size > 0 ? Array.from(roundFailed.values()) : undefined,
       matchedChannelByTypeId: matchedChannel,
       matchedGenreByTypeId: matchedGenre,
       fetchedAny,
@@ -512,6 +533,8 @@ export function CatalogView({
       aggHighestEmittedPageRef.current = 0;
       aggLastMatchedChannelRef.current = false;
       aggLastMatchedGenreRef.current = false;
+      failedSourceIdsRef.current.clear();
+      setFailedSources([]);
       setCachedPages([]);
       setScannedPages(0);
       setScanExhausted(false);
@@ -619,9 +642,20 @@ export function CatalogView({
 
     const onFirstItems =
       isHomeAggregate && channel === '全部' && genre === '全部'
-        ? (preview: MediaItem[]) => {
-            if (!controller.signal.aborted && preview.length > 0) {
-              setRemoteItems(preview);
+        ? (
+            preview: MediaItem[],
+            meta?: { total: number; pageCount: number; sourceTotals: SourceTotalBreakdown[] }
+          ) => {
+            if (controller.signal.aborted || preview.length === 0) return;
+            setRemoteItems(preview);
+            if (meta && meta.total > 0) {
+              setRemoteTotal((prev) => Math.max(prev, meta.total));
+            }
+            if (meta && meta.pageCount > 1) {
+              setPageCount((prev) => Math.max(prev, meta.pageCount));
+            }
+            if (meta && meta.sourceTotals.length > 0) {
+              setSourceTotals((prev) => (prev.length > 0 ? prev : meta.sourceTotals));
             }
           }
         : undefined;
@@ -659,6 +693,16 @@ export function CatalogView({
           setRemoteTotal(finalItems.length);
         }
         if (res.sourceTotals.length > 0) setSourceTotals(res.sourceTotals);
+        if (res.failedSources && res.failedSources.length > 0) {
+          setFailedSources((prev) => {
+            const merged = new Map<string, FailedSourceInfo>();
+            prev.forEach((p) => merged.set(p.id, p));
+            res.failedSources!.forEach((fs) => merged.set(fs.id, fs));
+            return Array.from(merged.values());
+          });
+        } else if (page === 1) {
+          setFailedSources([]);
+        }
         if (res.pageCount > 1 || page === 1) setPageCount(res.pageCount);
       })
       .catch((err) => {
@@ -929,6 +973,11 @@ export function CatalogView({
     if (loading && displayedItems.length === 0 && !isDeepFilterActive) {
       return '正在连接导入源…';
     }
+    if (loading && displayedItems.length > 0 && !isDeepFilterActive) {
+      return remoteTotal > displayedItems.length
+        ? `正在汇总其余源（已先显示 ${displayedItems.length} 部 · 当前已知共 ${remoteTotal.toLocaleString()} 部）…`
+        : `正在汇总其余导入源（已先显示 ${displayedItems.length} 部）…`;
+    }
     if (isDeepFilterActive) {
       if (loading) {
         return `正在深度检索第 ${page} 页（已扫描 ${Math.max(1, scannedPages)} 页 · 当前命中 ${displayedItems.length} 部）${remoteTotal > 0 ? ` · 资源库共 ${remoteTotal.toLocaleString()} 部` : ''
@@ -1095,6 +1144,37 @@ export function CatalogView({
           <span>
             正在从资源库深度检索匹配影片（已扫描 {Math.max(1, scannedPages)} 页，当前命中 {displayedItems.length} 部）...
           </span>
+        </div>
+      )}
+
+      {loading && !isDeepFilterActive && displayedItems.length > 0 && (
+        <div className="mt-5 flex items-center gap-2 rounded-xl border border-hairline bg-surface px-4 py-2.5 text-xs text-ink-muted">
+          <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" aria-hidden="true" />
+          <span>正在连接并汇总其余导入源，已先展示当前可用片单…</span>
+        </div>
+      )}
+
+      {!loading && !error && failedSources.length > 0 && isHomeAggregate && (
+        <div className="mt-5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/5 px-4 py-2.5 text-xs text-ink-muted">
+          <div className="flex min-w-0 items-center gap-2">
+            <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-500" aria-hidden="true" />
+            <span className="truncate">
+              部分源暂不可用，已跳过并展示其余源：{failedSources.map((fs) => `${fs.name}（${fs.error}）`).join('、')}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              failedSourceIdsRef.current.clear();
+              setFailedSources([]);
+              clearCatalogPageCache();
+              setRefreshTick((t) => t + 1);
+            }}
+            className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-hairline bg-surface px-2.5 py-1 text-[11px] font-medium text-ink hover:bg-surface-hover"
+          >
+            <RefreshCw className="h-3 w-3" aria-hidden="true" />
+            <span>重新检测全部源</span>
+          </button>
         </div>
       )}
 

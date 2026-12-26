@@ -204,7 +204,7 @@ async fn native_fetch_text(url: String) -> Result<String, String> {
         return Err("仅支持 http 或 https 协议".to_string());
     }
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(24);
+    let deadline = std::time::Instant::now() + Duration::from_secs(16);
     let mut attempts: Vec<String> = Vec::with_capacity(4);
     let mut last_http: Option<String> = None;
 
@@ -245,8 +245,8 @@ async fn native_fetch_text(url: String) -> Result<String, String> {
     // 3. Fresh system proxy + OS native TLS (Windows Schannel / macOS SecureTransport) + HTTP/1.1 + no Referer
     let remain = deadline.saturating_duration_since(std::time::Instant::now());
     if remain > Duration::from_secs(2) {
-        let secs = remain.as_secs().clamp(3, 7);
-        if let Ok(client) = build_client_with_options(false, secs, secs.min(4), true, true) {
+        let secs = remain.as_secs().clamp(3, 5);
+        if let Ok(client) = build_client_with_options(false, secs, secs.min(3), true, true) {
             match send_get(&client, trimmed, false).await {
                 Ok(text) => return Ok(text),
                 Err((_, err)) => {
@@ -262,8 +262,8 @@ async fn native_fetch_text(url: String) -> Result<String, String> {
     // 4. Direct + OS native TLS + HTTP/1.1 + no Referer
     let remain = deadline.saturating_duration_since(std::time::Instant::now());
     if remain > Duration::from_secs(2) {
-        let secs = remain.as_secs().clamp(3, 7);
-        if let Ok(client) = build_client_with_options(true, secs, secs.min(4), true, true) {
+        let secs = remain.as_secs().clamp(3, 5);
+        if let Ok(client) = build_client_with_options(true, secs, secs.min(3), true, true) {
             match send_get(&client, trimmed, false).await {
                 Ok(text) => return Ok(text),
                 Err((_, err)) => {
