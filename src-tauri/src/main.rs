@@ -82,17 +82,20 @@ fn direct_client() -> Result<reqwest::Client, String> {
 }
 
 fn media_proxy_client(refresh: bool) -> Result<reqwest::Client, String> {
-    // reqwest reads system proxy settings at construction. Refresh at playback
-    // start, not on every segment. Clones share a pool and hold no mutex on I/O.
-    static CLIENT: std::sync::Mutex<Option<reqwest::Client>> = std::sync::Mutex::new(None);
+    // Re-read system proxy settings on a short TTL (and immediately on retry)
+    // so toggling proxy ON/OFF takes effect during playback without restarting.
+    static CLIENT: std::sync::Mutex<Option<(std::time::Instant, reqwest::Client)>> =
+        std::sync::Mutex::new(None);
     let mut slot = CLIENT.lock().map_err(|_| "媒体客户端不可用".to_string())?;
     if !refresh {
-        if let Some(client) = slot.as_ref() {
-            return Ok(client.clone());
+        if let Some((created_at, client)) = slot.as_ref() {
+            if created_at.elapsed() < Duration::from_secs(3) {
+                return Ok(client.clone());
+            }
         }
     }
     let client = build_client(false, 25)?;
-    *slot = Some(client.clone());
+    *slot = Some((std::time::Instant::now(), client.clone()));
     Ok(client)
 }
 
@@ -434,9 +437,11 @@ async fn send_media_get(
         .header("Accept", "*/*")
         .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
 
-    // Reserve time for both attempts inside the player's 18s playlist deadline.
+    // Reserve time for fallback attempts inside the player's deadline.
     if auto_playlist {
         req = req.timeout(Duration::from_secs(8));
+    } else {
+        req = req.timeout(Duration::from_secs(12));
     }
     if let Some(referer) = origin_referer(target) {
         req = req.header("Referer", referer);
@@ -483,17 +488,22 @@ async fn send_media_get(
 mod media_tests {
     use super::*;
     #[test]
-    fn only_auto_playlists_retry_http_errors_once() {
-        assert!(retry_playlist(403, true, true));
-        assert!(retry_playlist(404, true, true));
-        for status in [200, 206, 401, 410, 429, 500] {
-            assert!(!retry_playlist(status, true, true));
+    fn auto_playlists_and_segments_retry_retryable_http_errors() {
+        assert!(retry_media_status(403, true));
+        assert!(retry_media_status(404, true));
+        assert!(retry_media_status(429, true));
+        assert!(retry_media_status(503, true));
+        assert!(retry_media_status(522, true));
+        for status in [200, 206, 401, 410] {
+            assert!(!retry_media_status(status, true));
         }
-        assert!(!retry_playlist(404, false, true));
-        assert!(!retry_playlist(404, true, false));
+        assert!(!retry_media_status(404, false));
         assert!(!valid_playlist(200, b"<html>not a playlist</html>"));
         assert!(!valid_playlist(404, b"#EXTM3U\n"));
         assert!(valid_playlist(200, b"#EXTM3U\n#EXTINF:1,\na.ts"));
+        assert!(!valid_segment(200, b"<html>error</html>"));
+        assert!(valid_segment(200, b"TSDATA"));
+        assert!(valid_segment(206, b"PARTIAL"));
     }
 
     #[test]
@@ -516,6 +526,7 @@ mod media_tests {
     fn playlist_fallback_selects_a_working_route_or_preserves_the_first_error() {
         use MediaRoute::*;
         let hls = b"#EXTM3U\n#EXTINF:1,\nseg.ts\n".as_slice();
+        let seg = b"TSSEGMENTBYTES".as_slice();
         let html = b"<html>error</html>".as_slice();
         for (route, playlist, status, fallback, expected, calls) in [
             (Auto, true, 200, None, (200, System), vec![false]),
@@ -524,8 +535,8 @@ mod media_tests {
             (System, true, 404, Some((200, html)), (404, System), vec![false, true]),
             (Auto, true, 403, Some((404, html)), (403, System), vec![false, true]),
             (Auto, true, 404, None, (404, System), vec![false, true]),
-            (Auto, true, 429, None, (429, System), vec![false]),
-            (System, false, 404, None, (404, System), vec![false]),
+            (System, false, 404, Some((200, seg)), (200, Direct), vec![false, true]),
+            (System, false, 403, Some((200, html)), (403, System), vec![false, true]),
             (Direct, false, 206, None, (206, Direct), vec![true]),
             (Default, true, 404, None, (404, Default), vec![false]),
             (Default, true, 502, Some((200, hls)), (200, Default), vec![false, true]),
@@ -534,7 +545,8 @@ mod media_tests {
             let get = |direct| {
                 seen.push(direct);
                 let reply = if seen.len() == 1 {
-                    Some((status, if status == 200 { hls } else { html }))
+                    let ok_body = if playlist { hls } else { seg };
+                    Some((status, if matches!(status, 200 | 206) { ok_body } else { html }))
                 } else {
                     fallback
                 };
@@ -596,14 +608,26 @@ impl MediaRoute {
     }
 }
 
-fn retry_playlist(status: u16, auto: bool, playlist: bool) -> bool {
-    auto && playlist && matches!(status, 403 | 404)
+fn retry_media_status(status: u16, auto: bool) -> bool {
+    auto && is_retryable_status(status)
 }
 
 fn valid_playlist(status: u16, body: &[u8]) -> bool {
     matches!(status, 200 | 206) && std::str::from_utf8(body).ok().is_some_and(|text| {
         text.trim_start_matches('\u{feff}').trim_start().lines().next() == Some("#EXTM3U")
     })
+}
+
+fn valid_segment(status: u16, body: &[u8]) -> bool {
+    if !matches!(status, 200 | 206) || body.is_empty() {
+        return false;
+    }
+    if let Ok(text) = std::str::from_utf8(&body[..body.len().min(64)]) {
+        if text.trim_start_matches('\u{feff}').trim_start().starts_with('<') {
+            return false;
+        }
+    }
+    true
 }
 
 // A route hint belongs to one playlist tree, never to a global host cache.
@@ -620,10 +644,18 @@ where
     let preferred = if direct { MediaRoute::Direct } else { MediaRoute::System };
     let other = if direct { MediaRoute::System } else { MediaRoute::Direct };
     match get(direct).await {
-        Ok(first) if retry_playlist(first.status_code, auto, playlist) => {
+        Ok(first) if retry_media_status(first.status_code, auto) => {
             // Never replace a meaningful HTTP error with a gateway error or an HTML page.
             match get(!direct).await {
-                Ok(next) if valid_playlist(next.status_code, &next.body) => Ok((next, other)),
+                Ok(next)
+                    if if playlist {
+                        valid_playlist(next.status_code, &next.body)
+                    } else {
+                        valid_segment(next.status_code, &next.body)
+                    } =>
+                {
+                    Ok((next, other))
+                }
                 _ => Ok((first, preferred)),
             }
         }
@@ -642,14 +674,18 @@ async fn fetch_media(
     let playlist = route == MediaRoute::Auto || target.split(['?', '#']).next()
         .is_some_and(|path| path.to_ascii_lowercase().ends_with(".m3u8"));
     let auto_playlist = route != MediaRoute::Default && playlist;
-    fetch_with_fallback(route, playlist, |direct| async move {
-        let client = if direct {
-            media_direct_client()?.clone()
-        } else {
-            let refresh = matches!(route, MediaRoute::Auto | MediaRoute::Direct);
-            media_proxy_client(refresh)?
-        };
-        send_media_get(&client, target, range_header, auto_playlist).await
+    let mut attempt: u8 = 0;
+    fetch_with_fallback(route, playlist, |direct| {
+        let refresh = attempt > 0;
+        attempt = attempt.saturating_add(1);
+        async move {
+            let client = if direct {
+                media_direct_client()?.clone()
+            } else {
+                media_proxy_client(refresh)?
+            };
+            send_media_get(&client, target, range_header, auto_playlist).await
+        }
     }).await
 }
 

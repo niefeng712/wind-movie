@@ -48,6 +48,7 @@ interface PlayerViewProps {
   initialLineId?: string;
   initialEpisodeId?: string;
   initialResumeTime?: number;
+  switchNotice?: string;
   isBookmarked: boolean;
   skipConfig: SkipConfig;
   settings: AppSettings;
@@ -72,6 +73,7 @@ export function PlayerView({
   initialLineId,
   initialEpisodeId,
   initialResumeTime,
+  switchNotice,
   isBookmarked,
   skipConfig,
   settings,
@@ -88,7 +90,11 @@ export function PlayerView({
   const hlsRef = useRef<Hls | null>(null);
   const retryCountRef = useRef(0);
   const triedModeFallbackRef = useRef(false);
+  const autoSkippedEpRef = useRef<string | null>(null);
   const hideControlsTimerRef = useRef<number | null>(null);
+  const [activeSwitchNotice, setActiveSwitchNotice] = useState<string | null>(
+    switchNotice || null
+  );
 
   const [lineId, setLineId] = useState(initialLineId || item.lines[0]?.id || '');
   const [episodeId, setEpisodeId] = useState(
@@ -245,7 +251,11 @@ export function PlayerView({
     const next = activeLine.episodes[currentEpIndex + 1];
     if (next) {
       persistProgress();
+      setCurrentTime(0);
+      setDuration(0);
+      setBufferedEnd(0);
       setEpisodeId(next.id);
+      setActiveSwitchNotice(null);
       showToast(`即将播放：${next.name}`);
     } else {
       showToast('已经是最后一集');
@@ -256,15 +266,26 @@ export function PlayerView({
   useEffect(() => {
     setLineId(initialLineId || item.lines[0]?.id || '');
     setEpisodeId(initialEpisodeId || item.lines[0]?.episodes[0]?.id || '');
+    setCurrentTime(0);
+    setDuration(0);
+    setBufferedEnd(0);
     setStreamError(null);
+    setActiveSwitchNotice(switchNotice || null);
     triedModeFallbackRef.current = false;
+    autoSkippedEpRef.current = null;
     setUseProxyStream(Boolean(!packagedApp && item.isRemote && settings.preferProxyForRemote));
-  }, [item.id, initialLineId, initialEpisodeId, item.lines, item.isRemote, settings.preferProxyForRemote, packagedApp]);
+  }, [item.id, initialLineId, initialEpisodeId, switchNotice, item.lines, item.isRemote, settings.preferProxyForRemote, packagedApp]);
 
-  // Reset one-time auto-fallback guard when switching episode
+  // Reset playback state and one-time guards when switching episode
   useEffect(() => {
     triedModeFallbackRef.current = false;
-  }, [activeEpisode?.id]);
+    setCurrentTime(0);
+    setDuration(0);
+    setBufferedEnd(0);
+    if (autoSkippedEpRef.current && autoSkippedEpRef.current !== `${item.id}::${activeEpisode?.id || ''}`) {
+      autoSkippedEpRef.current = null;
+    }
+  }, [item.id, activeEpisode?.id]);
 
   // Discover matching items across ALL enabled MacCMS sources (reuses 5-min cache)
   useEffect(() => {
@@ -498,21 +519,35 @@ export function PlayerView({
     return () => window.clearInterval(timer);
   }, [isPlaying, persistProgress]);
 
-  // Auto skip outro trigger
+  // Auto skip outro trigger (single-fire per episode, validated against live video element)
   useEffect(() => {
     const outro = skipConfig.outroSeconds || settings.defaultSkipOutro || 0;
+    const video = videoRef.current;
+    const epKey = activeEpisode ? `${item.id}::${activeEpisode.id}` : '';
     if (
-      settings.autoNextEpisode &&
-      outro > 0 &&
-      duration > 60 &&
-      currentTime > 0 &&
-      duration - currentTime <= outro &&
-      activeLine &&
-      currentEpIndex < activeLine.episodes.length - 1
+      !epKey ||
+      autoSkippedEpRef.current === epKey ||
+      !settings.autoNextEpisode ||
+      outro <= 0 ||
+      !video ||
+      video.readyState < 2 ||
+      !Number.isFinite(video.duration) ||
+      video.duration <= 60 ||
+      video.currentTime <= 5 ||
+      duration <= 60 ||
+      currentTime <= 5 ||
+      video.duration - video.currentTime > outro ||
+      !activeLine ||
+      currentEpIndex < 0 ||
+      currentEpIndex >= activeLine.episodes.length - 1
     ) {
-      handleNextEpisode();
+      return;
     }
+    autoSkippedEpRef.current = epKey;
+    handleNextEpisode();
   }, [
+    item.id,
+    activeEpisode,
     currentTime,
     duration,
     skipConfig.outroSeconds,
@@ -778,6 +813,22 @@ export function PlayerView({
         </div>
       </div>
 
+      {activeSwitchNotice && (
+        <div
+          role="status"
+          className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-700 dark:text-amber-300"
+        >
+          <span>{activeSwitchNotice}</span>
+          <button
+            type="button"
+            onClick={() => setActiveSwitchNotice(null)}
+            className="shrink-0 cursor-pointer rounded px-2 py-0.5 text-[11px] font-medium hover:bg-amber-500/20"
+          >
+            知道了
+          </button>
+        </div>
+      )}
+
       {/* Shortcuts overlay bar */}
       {showShortcuts && (
         <div className="mb-4 flex flex-wrap items-center gap-x-5 gap-y-2 rounded-xl border border-hairline bg-surface px-4 py-3 text-xs text-ink-muted">
@@ -815,6 +866,9 @@ export function PlayerView({
               onPlaying={() => setIsBuffering(false)}
               onCanPlay={() => setIsBuffering(false)}
               onEnded={() => {
+                const epKey = activeEpisode ? `${item.id}::${activeEpisode.id}` : '';
+                if (epKey && autoSkippedEpRef.current === epKey) return;
+                if (epKey) autoSkippedEpRef.current = epKey;
                 persistProgress(duration, duration);
                 if (settings.autoNextEpisode) handleNextEpisode();
               }}

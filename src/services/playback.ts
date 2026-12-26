@@ -1,11 +1,10 @@
 // 普通视频交给系统按需读取，避免本机 HLS 转发器缓存整个文件。
-export function clientMediaUrl(raw: string, hls: boolean, base: string | null | undefined, sourceUrl?: string): string {
+export function clientMediaUrl(raw: string, hls: boolean, base: string | null | undefined, _sourceUrl?: string): string {
     if (!hls || !/^https?:\/\//i.test(raw)) return raw;
     if (base === undefined) return '';
     if (!base) return raw;
-    // 只给非凡源的本机转发请求加标记，不能修改上游签名地址。
-    const autoRoute = /^https?:\/\/cj\.ffzyapi\.com\/api\.php\/provide\/vod(?:[/?]|$)/i.test(sourceUrl?.trim() ?? '');
-    return `${base}/media?${autoRoute ? 'route=auto&' : ''}url=${encodeURIComponent(raw)}`;
+    // 所有导入的 HLS 入口均走本机自动网络选择，保留上游完整播放地址与签名参数。
+    return `${base}/media?route=auto&url=${encodeURIComponent(raw)}`;
 }
 
 export function preferNativeHls(mobile: boolean, support: CanPlayTypeResult): boolean {
@@ -24,4 +23,52 @@ export function mediaDiagnostic(status: number, fragment: boolean, details: unkn
     const source = marker === 'local' ? '本机转发' : marker === 'upstream' ? '上游响应'
         : marker === 'transport' ? '网络连接' : '来源未确认';
     return `${source} · ${fragment ? '视频分片' : '播放列表'} · HTTP ${status}`;
+}
+
+export interface SwitchLineCandidate {
+    id: string;
+    format: string;
+    episodes: { id: string; name: string }[];
+}
+
+export function resolveSwitchSourceEpisode(
+    lines: SwitchLineCandidate[],
+    preferredEpisodeIndex: number,
+    resumeTimeSec: number
+): {
+    lineId?: string;
+    episodeId?: string;
+    resumeTime: number;
+    switchNotice?: string;
+} {
+    const safeIdx = Math.max(0, preferredEpisodeIndex);
+    const preferredLine =
+        lines.find((l) => l.format === 'hls' && l.episodes.length > safeIdx) ||
+        lines.find((l) => l.episodes.length > safeIdx) ||
+        lines.find((l) => l.format === 'hls') ||
+        lines[0];
+
+    if (!preferredLine || preferredLine.episodes.length === 0) {
+        return {
+            lineId: preferredLine?.id,
+            episodeId: undefined,
+            resumeTime: 0,
+            switchNotice: '目标片源暂无可用剧集，请重新选择其他片源。',
+        };
+    }
+
+    if (preferredLine.episodes.length > safeIdx) {
+        return {
+            lineId: preferredLine.id,
+            episodeId: preferredLine.episodes[safeIdx].id,
+            resumeTime: resumeTimeSec > 5 ? resumeTimeSec : 0,
+        };
+    }
+
+    return {
+        lineId: preferredLine.id,
+        episodeId: preferredLine.episodes[0].id,
+        resumeTime: 0,
+        switchNotice: `目标片源仅收录 ${preferredLine.episodes.length} 集，未找到第 ${safeIdx + 1} 集，已重置播放进度，请在下方手动选择剧集。`,
+    };
 }

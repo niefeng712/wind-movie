@@ -40,6 +40,7 @@ import {
   fetchAggregatedMacCmsCatalog,
   isRealMacCmsSource,
 } from './services/vodAdapter';
+import { resolveSwitchSourceEpisode } from './services/playback';
 import type {
   AppSettings,
   AppView,
@@ -57,6 +58,7 @@ interface ActivePlayback {
   lineId?: string;
   episodeId?: string;
   resumeTime?: number;
+  switchNotice?: string;
 }
 
 export default function App() {
@@ -220,24 +222,17 @@ export default function App() {
 
   const handleSwitchSourceItem = useCallback(
     (nextItem: MediaItem, preferredEpisodeIndex: number, resumeTimeSec: number) => {
-      // Prefer an HLS line that covers the current episode index, falling back to first playable line
-      const preferredLine =
-        nextItem.lines.find(
-          (l) => l.format === 'hls' && l.episodes.length > preferredEpisodeIndex
-        ) ||
-        nextItem.lines.find((l) => l.format === 'hls') ||
-        nextItem.lines[0];
-
-      const epIdx = preferredLine
-        ? Math.min(Math.max(0, preferredEpisodeIndex), preferredLine.episodes.length - 1)
-        : 0;
-      const targetEpisode = preferredLine?.episodes[epIdx];
-
+      const resolved = resolveSwitchSourceEpisode(
+        nextItem.lines,
+        preferredEpisodeIndex,
+        resumeTimeSec
+      );
       setPlayback({
         item: nextItem,
-        lineId: preferredLine?.id,
-        episodeId: targetEpisode?.id,
-        resumeTime: resumeTimeSec > 5 ? resumeTimeSec : 0,
+        lineId: resolved.lineId,
+        episodeId: resolved.episodeId,
+        resumeTime: resolved.resumeTime,
+        switchNotice: resolved.switchNotice,
       });
     },
     []
@@ -329,7 +324,7 @@ export default function App() {
 
   const handleRestoreBackup = useCallback((payload: BackupPayload) => {
     setSources(payload.sources);
-    if (Array.isArray(payload.genres) && payload.genres.length > 0) {
+    if (Array.isArray(payload.genres)) {
       setGenres(payload.genres);
     }
     setBookmarks(payload.bookmarks);
@@ -683,6 +678,7 @@ export default function App() {
             initialLineId={playback.lineId}
             initialEpisodeId={playback.episodeId}
             initialResumeTime={playback.resumeTime}
+            switchNotice={playback.switchNotice}
             isBookmarked={bookmarkMap.has(playback.item.id)}
             skipConfig={
               skipConfigs[playback.item.id] || {

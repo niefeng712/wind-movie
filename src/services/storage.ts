@@ -19,6 +19,8 @@ const STORAGE_KEYS = {
   genres: 'wind_movie_genres_v1',
 } as const;
 
+export const AUTO_BACKUP_STORAGE_KEY = 'wind_movie_auto_backup_v1';
+
 function safeRead<T>(key: string, fallback: T): T {
   try {
     const raw = window.localStorage.getItem(key);
@@ -105,7 +107,7 @@ export function saveDanmaku(notes: DanmakuNote[]): void {
 
 export function loadGenres(): string[] {
   const saved = safeRead<string[] | null>(STORAGE_KEYS.genres, null);
-  if (!saved || !Array.isArray(saved) || saved.length === 0) {
+  if (!Array.isArray(saved)) {
     return DEFAULT_GENRES;
   }
   return saved.filter((g) => typeof g === 'string' && g.trim().length > 0);
@@ -142,24 +144,93 @@ export function exportBackupJson(): string {
   return JSON.stringify(payload, null, 2);
 }
 
+export function saveAutoBackupSnapshot(): string {
+  const snapshot = exportBackupJson();
+  try {
+    window.localStorage.setItem(AUTO_BACKUP_STORAGE_KEY, snapshot);
+  } catch {
+    // Ignore quota errors gracefully
+  }
+  return snapshot;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isValidVodSource(value: unknown): value is VodSource {
+  if (!isPlainObject(value)) return false;
+  return (
+    typeof value.id === 'string' &&
+    value.id.trim().length > 0 &&
+    typeof value.name === 'string' &&
+    typeof value.type === 'string' &&
+    typeof value.url === 'string' &&
+    typeof value.enabled === 'boolean'
+  );
+}
+
+function isValidBookmarkItem(value: unknown): value is BookmarkItem {
+  if (!isPlainObject(value)) return false;
+  return typeof value.mediaId === 'string' && typeof value.title === 'string';
+}
+
+function isValidHistoryItem(value: unknown): value is WatchHistoryItem {
+  if (!isPlainObject(value)) return false;
+  return typeof value.mediaId === 'string' && typeof value.title === 'string';
+}
+
 export function parseBackupJson(raw: string): BackupPayload {
-  const parsed = JSON.parse(raw) as Partial<BackupPayload>;
-  if (!parsed || typeof parsed !== 'object') {
+  const parsed: unknown = JSON.parse(raw);
+  if (!isPlainObject(parsed)) {
     throw new Error('备份文件格式无效');
   }
-  if (parsed.app !== 'wind-movie' && !Array.isArray(parsed.sources)) {
+  if (parsed.app !== 'wind-movie') {
     throw new Error('未识别到 wind-movie 备份数据');
   }
+  if (
+    !Array.isArray(parsed.sources) ||
+    !Array.isArray(parsed.bookmarks) ||
+    !Array.isArray(parsed.history)
+  ) {
+    throw new Error('备份文件不完整（缺少 sources、bookmarks 或 history），已拒绝恢复');
+  }
+  if (!parsed.sources.every(isValidVodSource)) {
+    throw new Error('备份文件中的数据源格式无效，已拒绝恢复');
+  }
+  if (!parsed.bookmarks.every(isValidBookmarkItem)) {
+    throw new Error('备份文件中的收藏记录格式无效，已拒绝恢复');
+  }
+  if (!parsed.history.every(isValidHistoryItem)) {
+    throw new Error('备份文件中的观看历史格式无效，已拒绝恢复');
+  }
+  if (parsed.settings !== undefined && !isPlainObject(parsed.settings)) {
+    throw new Error('备份文件中的设置项格式无效，已拒绝恢复');
+  }
+  if (parsed.skipConfigs !== undefined && !isPlainObject(parsed.skipConfigs)) {
+    throw new Error('备份文件中的片头片尾规则格式无效，已拒绝恢复');
+  }
+  if (
+    parsed.genres !== undefined &&
+    (!Array.isArray(parsed.genres) || !parsed.genres.every((g) => typeof g === 'string'))
+  ) {
+    throw new Error('备份文件中的分类列表格式无效，已拒绝恢复');
+  }
+
   return {
     app: 'wind-movie',
     version: typeof parsed.version === 'number' ? parsed.version : 3,
-    exportedAt: parsed.exportedAt || new Date().toISOString(),
-    sources: Array.isArray(parsed.sources) ? parsed.sources : DEFAULT_SOURCES,
-    bookmarks: Array.isArray(parsed.bookmarks) ? parsed.bookmarks : [],
-    history: Array.isArray(parsed.history) ? parsed.history : [],
-    settings: { ...DEFAULT_SETTINGS, ...(parsed.settings || {}) },
-    skipConfigs: parsed.skipConfigs && typeof parsed.skipConfigs === 'object' ? parsed.skipConfigs : {},
-    genres: Array.isArray(parsed.genres) && parsed.genres.length > 0 ? parsed.genres : DEFAULT_GENRES,
+    exportedAt: typeof parsed.exportedAt === 'string' && parsed.exportedAt
+      ? parsed.exportedAt
+      : new Date().toISOString(),
+    sources: parsed.sources,
+    bookmarks: parsed.bookmarks,
+    history: parsed.history,
+    settings: { ...DEFAULT_SETTINGS, ...((parsed.settings as Partial<AppSettings>) || {}) },
+    skipConfigs: (parsed.skipConfigs as Record<string, SkipConfig>) || {},
+    genres: parsed.genres !== undefined
+      ? parsed.genres.filter((g) => g.trim().length > 0)
+      : undefined,
   };
 }
 

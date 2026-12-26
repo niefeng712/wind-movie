@@ -1,19 +1,40 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { probeVodSource, fetchRemoteCatalog, fetchAndParseSourceImportUrl } from '../src/services/vodAdapter';
-import { clientMediaUrl, preferNativeHls } from '../src/services/playback';
+import { clientMediaUrl, preferNativeHls, resolveSwitchSourceEpisode } from '../src/services/playback';
 
-test('仅非凡的桌面 HLS 入口选择自动网络，保留签名和原有播放路径', () => {
+test('所有导入的 HLS 入口均自动选择网络并保留签名参数', () => {
     const base = 'http://127.0.0.1:12000';
-    const api = 'https://cj.ffzyapi.com/api.php/provide/vod/at/json/';
     const raw = 'https://demo.invalid/master.m3u8?k=a%2Bb&route=foo';
-    const url = new URL(clientMediaUrl(raw, true, base, api));
-    assert.equal(url.searchParams.get('route'), 'auto');
-    assert.equal(url.searchParams.get('url'), raw);
-    assert.equal(clientMediaUrl(raw, true, base, 'https://cj.ffzyapi.com.example.org/'),
-        clientMediaUrl(raw, true, base));
-    assert.equal(clientMediaUrl(raw, true, null, api), raw);
-    assert.equal(clientMediaUrl(raw, false, base, api), raw);
+    for (const api of [
+        'https://cj.ffzyapi.com/api.php/provide/vod/at/json/',
+        'https://other.example.org/api.php/provide/vod/',
+        undefined,
+    ]) {
+        const url = new URL(clientMediaUrl(raw, true, base, api));
+        assert.equal(url.searchParams.get('route'), 'auto');
+        assert.equal(url.searchParams.get('url'), raw);
+    }
+    assert.equal(clientMediaUrl(raw, true, null), raw);
+    assert.equal(clientMediaUrl(raw, false, base), raw);
+});
+
+test('换源优先匹配集数，缺集时不错误延续播放进度并提示用户选择', () => {
+    const shortLines = [
+        { id: 'l1', format: 'hls', episodes: [{ id: 'e1', name: '第1集' }, { id: 'e2', name: '第2集' }] },
+    ];
+    const miss = resolveSwitchSourceEpisode(shortLines, 9, 600);
+    assert.equal(miss.episodeId, 'e1');
+    assert.equal(miss.resumeTime, 0);
+    assert.match(miss.switchNotice || '', /仅收录 2 集.*第 10 集/);
+
+    const fullLines = [
+        { id: 'l2', format: 'hls', episodes: Array.from({ length: 12 }, (_, i) => ({ id: `e${i + 1}`, name: `第${i + 1}集` })) },
+    ];
+    const hit = resolveSwitchSourceEpisode(fullLines, 9, 600);
+    assert.equal(hit.episodeId, 'e10');
+    assert.equal(hit.resumeTime, 600);
+    assert.equal(hit.switchNotice, undefined);
 });
 
 test('桌面 HLS 保留查询参数，普通视频直接交给系统流式播放', () => {

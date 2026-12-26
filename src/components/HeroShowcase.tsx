@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Bookmark, BookmarkCheck, Info, Play } from 'lucide-react';
 import { HERO_BANNER_IMAGE } from '../data/catalog';
 import type { MediaItem } from '../types/movie';
@@ -24,10 +24,15 @@ export function HeroShowcase({
 }: HeroShowcaseProps) {
   const [heroImgError, setHeroImgError] = useState(false);
   const current = featuredItems[activeIndex] || featuredItems[0];
+  const backdrop = current?.backdropUrl || HERO_BANNER_IMAGE;
+
+  useEffect(() => {
+    setHeroImgError(false);
+  }, [current?.id, backdrop]);
+
   if (!current) return null;
 
   const bookmarked = isBookmarked(current.id);
-  const backdrop = current.backdropUrl || HERO_BANNER_IMAGE;
 
   return (
     <section className="relative overflow-hidden border-b border-hairline bg-[#08090c]">

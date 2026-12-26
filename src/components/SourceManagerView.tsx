@@ -15,6 +15,7 @@ import {
   clearAllLocalData,
   exportBackupJson,
   parseBackupJson,
+  saveAutoBackupSnapshot,
   type BackupPayload,
 } from '../services/storage';
 import {
@@ -38,7 +39,7 @@ interface SourceManagerViewProps {
   sources: VodSource[];
   genres: string[];
   settings: AppSettings;
-  onUpdateSources: (sources: VodSource[]) => void;
+  onUpdateSources: (updater: VodSource[] | ((prev: VodSource[]) => VodSource[])) => void;
   onUpdateGenres: (genres: string[]) => void;
   onUpdateSettings: (settings: AppSettings) => void;
   onRestoreBackup: (payload: BackupPayload) => void;
@@ -72,7 +73,8 @@ export function SourceManagerView({
   const isDesktopApp = useMemo(() => isTauriRuntime(), []);
 
   // In-app update check state
-  const CURRENT_VERSION = '3.0.8';
+  const CURRENT_VERSION = '3.0.9';
+  const [pendingBackup, setPendingBackup] = useState<BackupPayload | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<{
@@ -209,8 +211,8 @@ export function SourceManagerView({
   const handleProbeOne = async (source: VodSource) => {
     setProbingId(source.id);
     const result = await probeVodSource(source);
-    onUpdateSources(
-      sources.map((s) => (s.id === source.id ? { ...s, lastProbe: result } : s))
+    onUpdateSources((prev) =>
+      prev.map((s) => (s.id === source.id ? { ...s, lastProbe: result } : s))
     );
     setProbingId(null);
     if (result.ok) {
@@ -222,12 +224,13 @@ export function SourceManagerView({
 
   const handleProbeAll = async () => {
     setProbingAll(true);
-    const updated = [...sources];
-    for (let i = 0; i < updated.length; i++) {
-      if (!updated[i].enabled) continue;
-      updated[i] = { ...updated[i], lastProbe: await probeVodSource(updated[i]) };
+    const targets = sources.filter((s) => s.enabled);
+    for (const target of targets) {
+      const result = await probeVodSource(target);
+      onUpdateSources((prev) =>
+        prev.map((s) => (s.id === target.id ? { ...s, lastProbe: result } : s))
+      );
     }
-    onUpdateSources(updated);
     setProbingAll(false);
     flash('ok', '已完成全部已启用源的连通性测速');
   };
@@ -356,13 +359,21 @@ export function SourceManagerView({
     reader.onload = () => {
       try {
         const payload = parseBackupJson(String(reader.result || ''));
-        onRestoreBackup(payload);
-        flash('ok', '备份已成功恢复');
+        setPendingBackup(payload);
       } catch (err) {
+        setPendingBackup(null);
         flash('err', err instanceof Error ? err.message : '备份恢复失败');
       }
     };
     reader.readAsText(file);
+  };
+
+  const handleConfirmRestoreBackup = () => {
+    if (!pendingBackup) return;
+    saveAutoBackupSnapshot();
+    onRestoreBackup(pendingBackup);
+    setPendingBackup(null);
+    flash('ok', '已自动保留恢复前快照，并成功恢复备份');
   };
 
   return (
@@ -930,6 +941,34 @@ export function SourceManagerView({
               <span>重置本地数据</span>
             </button>
           </div>
+
+          {pendingBackup && (
+            <div className="mt-4 rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 text-xs">
+              <p className="font-semibold text-amber-700 dark:text-amber-300">
+                确认恢复备份数据？恢复前将自动保存一份当前数据快照到本地。
+              </p>
+              <p className="mt-1.5 text-ink-muted tabular-nums">
+                数据源 {pendingBackup.sources.length} 个 · 收藏 {pendingBackup.bookmarks.length} 条 · 观看历史 {pendingBackup.history.length} 条
+                {pendingBackup.genres !== undefined ? ` · 分类 ${pendingBackup.genres.length} 项` : ''}
+              </p>
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleConfirmRestoreBackup}
+                  className="cursor-pointer rounded-lg bg-accent px-3.5 py-1.5 font-semibold text-accent-ink hover:opacity-90"
+                >
+                  确认恢复
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPendingBackup(null)}
+                  className="cursor-pointer rounded-lg border border-hairline bg-canvas px-3.5 py-1.5 text-ink hover:bg-surface-hover"
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          )}
         </section>
       </div>
       {/* Version & In-App Update Card */}
