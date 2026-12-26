@@ -20,8 +20,10 @@ export function mediaDiagnostic(status: number, fragment: boolean, details: unkn
     } catch {
         marker = null;
     }
-    const source = marker === 'local' ? '本机转发' : marker === 'upstream' ? '上游响应'
-        : marker === 'transport' ? '网络连接' : '来源未确认';
+    const source = marker === 'geo-blocked' ? '地区限制（仅限中国大陆网络，请关闭代理或将该域名设为直连/换其他片源）'
+        : marker === 'local' ? '本机转发'
+            : marker === 'upstream' ? '上游响应'
+                : marker === 'transport' ? '网络连接' : '来源未确认';
     return `${source} · ${fragment ? '视频分片' : '播放列表'} · HTTP ${status}`;
 }
 

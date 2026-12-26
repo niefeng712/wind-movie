@@ -58,7 +58,7 @@ const LANG_OPTIONS = ['全部', '国语', '粤语', '英语', '日语', '韩语'
 const PREFETCH_AHEAD_STANDARD = 2;
 const PREFETCH_AHEAD_DEEP = 1;
 const PREFETCH_DELAY_MS = 320;
-const MAX_AGG_FILL_ROUNDS = 4;
+const MAX_AGG_FILL_ROUNDS = 2;
 
 function getMediaDedupeKey(item: MediaItem): string {
   const normTitle = normalizeMediaTitle(item.title);
@@ -294,7 +294,7 @@ export function CatalogView({
     () =>
       JSON.stringify({
         selectedSourceId,
-        sourceIds: activeSourcesForQuery.map((s) => s.id),
+        sourceKeys: activeSourcesForQuery.map((s) => `${s.id}|${s.url}|${s.useProxy}`),
         channel,
         genre,
         region,
@@ -326,11 +326,16 @@ export function CatalogView({
       : 40
     : 40;
 
-  const fetchStandardPage = async (targetPage: number, signal: AbortSignal) => {
+  const fetchStandardPage = async (
+    targetPage: number,
+    signal: AbortSignal,
+    onFirstItems?: (items: MediaItem[]) => void
+  ) => {
     if (isHomeAggregate) {
       return fetchAggregatedMacCmsCatalog(macCmsSources, targetPage, signal, {
         channel,
         genre,
+        onFirstItems,
       });
     }
 
@@ -366,7 +371,11 @@ export function CatalogView({
    * Pulls enough upstream aggregate batches to emit an exact full page (e.g. 80 unique items)
    * after cross-source deduplication, storing overflow items for the next page.
    */
-  const fetchBufferedAggregatePage = async (targetPage: number, signal: AbortSignal) => {
+  const fetchBufferedAggregatePage = async (
+    targetPage: number,
+    signal: AbortSignal,
+    onFirstItems?: (items: MediaItem[]) => void
+  ) => {
     const isSequentialNext = targetPage === aggHighestEmittedPageRef.current + 1;
 
     // Non-sequential jump (e.g. user jumps directly to page 50): start a fresh buffer at that page
@@ -397,7 +406,23 @@ export function CatalogView({
       rounds < MAX_AGG_FILL_ROUNDS
     ) {
       if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
-      const res = await fetchStandardPage(nextBatchPage, signal);
+      let res: Awaited<ReturnType<typeof fetchStandardPage>>;
+      try {
+        res = await fetchStandardPage(
+          nextBatchPage,
+          signal,
+          rounds === 0 && workingBuffer.length === 0 ? onFirstItems : undefined
+        );
+      } catch (err) {
+        if (signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+          throw err;
+        }
+        // Keep already-collected items if a later refill round fails (e.g. proxy toggle / rate limit)
+        if (workingBuffer.length > 0 || fetchedAny) {
+          break;
+        }
+        throw err;
+      }
       if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
 
       fetchedAny = true;
@@ -425,6 +450,7 @@ export function CatalogView({
           )
           : res.items;
 
+      const beforeLen = workingBuffer.length;
       filteredBatch.forEach((item) => {
         const key = getMediaDedupeKey(item);
         if (!workingSeen.has(key)) {
@@ -433,7 +459,11 @@ export function CatalogView({
         }
       });
 
-      if (res.items.length === 0 || nextBatchPage > res.pageCount) {
+      if (
+        res.items.length === 0 ||
+        nextBatchPage > res.pageCount ||
+        (filteredBatch.length > 0 && workingBuffer.length === beforeLen)
+      ) {
         exhausted = true;
       }
     }
@@ -587,9 +617,18 @@ export function CatalogView({
     setScanExhausted(false);
     setServerFiltered(false);
 
+    const onFirstItems =
+      isHomeAggregate && channel === '全部' && genre === '全部'
+        ? (preview: MediaItem[]) => {
+            if (!controller.signal.aborted && preview.length > 0) {
+              setRemoteItems(preview);
+            }
+          }
+        : undefined;
+
     const standardTask = useBufferedAggregate
-      ? fetchBufferedAggregatePage(page, controller.signal)
-      : fetchStandardPage(page, controller.signal).then((res) => ({
+      ? fetchBufferedAggregatePage(page, controller.signal, onFirstItems)
+      : fetchStandardPage(page, controller.signal, onFirstItems).then((res) => ({
         ...res,
         fetchedAny: true,
       }));
@@ -626,6 +665,10 @@ export function CatalogView({
         if (controller.signal.aborted) return;
         setError(err instanceof Error ? err.message : '读取苹果CMS源失败');
         setRemoteItems([]);
+        if (page === 1) {
+          setRemoteTotal(0);
+          setSourceTotals([]);
+        }
         setMatchedChannelByTypeId(false);
         setMatchedGenreByTypeId(false);
       })
@@ -879,6 +922,12 @@ export function CatalogView({
   const renderCountSummary = () => {
     if (!shouldUseRemote) {
       return `${displayedItems.length} 部匹配影片`;
+    }
+    if (error) {
+      return '连接导入源失败';
+    }
+    if (loading && displayedItems.length === 0 && !isDeepFilterActive) {
+      return '正在连接导入源…';
     }
     if (isDeepFilterActive) {
       if (loading) {

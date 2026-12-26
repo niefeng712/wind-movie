@@ -578,6 +578,14 @@ mod media_tests {
             assert_eq!(extract_query_param(query, "url").as_deref(), Some(expected));
         }
     }
+
+    #[test]
+    fn detects_geo_blocked_upstream_responses() {
+        assert!(is_geo_blocked_response(404, "请使用中国大陆网络访问，海外无法访问".as_bytes()));
+        assert!(is_geo_blocked_response(403, b"<h1>403 Forbidden</h1><p>The region has been denied.</p>"));
+        assert!(!is_geo_blocked_response(404, b"Not Found"));
+        assert!(!is_geo_blocked_response(200, "请使用中国大陆网络访问".as_bytes()));
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -628,6 +636,20 @@ fn valid_segment(status: u16, body: &[u8]) -> bool {
         }
     }
     true
+}
+
+fn is_geo_blocked_response(status: u16, body: &[u8]) -> bool {
+    if !matches!(status, 403 | 404) || body.is_empty() {
+        return false;
+    }
+    let slice = &body[..body.len().min(4096)];
+    let text = String::from_utf8_lossy(slice);
+    let lower = text.to_ascii_lowercase();
+    text.contains("请使用中国大陆")
+        || text.contains("海外无法访问")
+        || lower.contains("region has been denied")
+        || lower.contains("not available in your region")
+        || lower.contains("not available in your country")
 }
 
 // A route hint belongs to one playlist tree, never to a global host cache.
@@ -870,6 +892,11 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
                 }
             }
 
+            let origin = if is_geo_blocked_response(res.status_code, &res.body) {
+                "geo-blocked"
+            } else {
+                "upstream"
+            };
             write_marked_response(
                 &mut stream,
                 res.status_code,
@@ -877,7 +904,7 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
                 &res.content_type,
                 res.content_range.as_deref(),
                 &res.body,
-                "upstream",
+                origin,
             );
         }
         Err(_) => {
