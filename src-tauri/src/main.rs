@@ -69,7 +69,7 @@ fn proxy_client(refresh: bool) -> Result<reqwest::Client, String> {
             }
         }
     }
-    let client = build_client_with_options(false, 5, 3, false, false)?;
+    let client = build_client_with_options(false, 6, 4, false, false)?;
     *slot = Some((std::time::Instant::now(), client.clone()));
     Ok(client)
 }
@@ -77,7 +77,7 @@ fn proxy_client(refresh: bool) -> Result<reqwest::Client, String> {
 fn direct_client() -> Result<reqwest::Client, String> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     CLIENT
-        .get_or_init(|| build_client_with_options(true, 5, 3, false, false))
+        .get_or_init(|| build_client_with_options(true, 6, 4, false, false))
         .clone()
 }
 
@@ -90,7 +90,7 @@ fn native_tls_proxy_client() -> Result<reqwest::Client, String> {
             return Ok(client.clone());
         }
     }
-    let client = build_client_with_options(false, 5, 3, true, true)?;
+    let client = build_client_with_options(false, 6, 4, true, true)?;
     *slot = Some((std::time::Instant::now(), client.clone()));
     Ok(client)
 }
@@ -98,7 +98,7 @@ fn native_tls_proxy_client() -> Result<reqwest::Client, String> {
 fn native_tls_direct_client() -> Result<reqwest::Client, String> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     CLIENT
-        .get_or_init(|| build_client_with_options(true, 5, 3, true, true))
+        .get_or_init(|| build_client_with_options(true, 6, 4, true, true))
         .clone()
 }
 
@@ -318,7 +318,9 @@ async fn native_fetch_text(url: String) -> Result<String, String> {
     let preferred = host.as_deref().and_then(get_cached_route);
     let routes = ordered_fetch_routes(preferred);
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(22);
+    let deadline = std::time::Instant::now() + Duration::from_secs(24);
+    let started_at = std::time::Instant::now();
+    let host_label = host.as_deref().unwrap_or("unknown");
     let mut attempts: Vec<String> = Vec::with_capacity(4);
     let mut last_http: Option<String> = None;
 
@@ -335,6 +337,11 @@ async fn native_fetch_text(url: String) -> Result<String, String> {
                 if let Some(ref h) = host {
                     set_cached_route(h, route);
                 }
+                append_app_log(&format!(
+                    "[源请求] {host_label} -> {} OK ({}ms)",
+                    route.label(),
+                    started_at.elapsed().as_millis()
+                ));
                 return Ok(text);
             }
             Err((retryable, err)) => {
@@ -348,16 +355,26 @@ async fn native_fetch_text(url: String) -> Result<String, String> {
                 }
                 attempts.push(format!("{}:{err}", route.label()));
                 if !retryable {
-                    return Err(attempts.join("；"));
+                    let detail = attempts.join("；");
+                    append_app_log(&format!(
+                        "[源请求] {host_label} -> FAIL ({}ms) {detail}",
+                        started_at.elapsed().as_millis()
+                    ));
+                    return Err(detail);
                 }
             }
         }
     }
 
     if attempts.is_empty() {
+        append_app_log(&format!("[源请求] {host_label} -> FAIL 请求客户端初始化失败"));
         return Err("请求客户端初始化失败".to_string());
     }
     let detail = attempts.join("；");
+    append_app_log(&format!(
+        "[源请求] {host_label} -> FAIL ({}ms) {detail}",
+        started_at.elapsed().as_millis()
+    ));
     if let Some(http) = last_http {
         if attempts.iter().all(|a| a.contains(&http)) {
             return Err(http);
@@ -1174,8 +1191,104 @@ impl UpdateProgress {
     }
 }
 
+fn resolve_writable_log_path(file_name: &str) -> std::path::PathBuf {
+    if let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+    {
+        let candidate = exe_dir.join(file_name);
+        if std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&candidate)
+            .is_ok()
+        {
+            return candidate;
+        }
+    }
+    std::env::temp_dir().join(file_name)
+}
+
+fn app_log_file_path() -> &'static std::path::PathBuf {
+    static PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| resolve_writable_log_path("wind-movie.log"))
+}
+
 fn update_log_file_path() -> std::path::PathBuf {
-    std::env::temp_dir().join("wind-movie-update.log")
+    static PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| resolve_writable_log_path("wind-movie-update.log"))
+        .clone()
+}
+
+fn format_log_timestamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    let hh = sod / 3600;
+    let mm = (sod % 3600) / 60;
+    let ss = sod % 60;
+    format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}Z")
+}
+
+fn app_log_store() -> &'static std::sync::Mutex<Vec<String>> {
+    static STORE: OnceLock<std::sync::Mutex<Vec<String>>> = OnceLock::new();
+    STORE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn append_app_log(msg: &str) {
+    let line = format!("[{}] {msg}", format_log_timestamp());
+    if let Ok(mut buf) = app_log_store().lock() {
+        if buf.len() >= 150 {
+            let drain_count = buf.len() + 1 - 150;
+            buf.drain(0..drain_count);
+        }
+        buf.push(line.clone());
+    }
+    let path = app_log_file_path();
+    let too_large = std::fs::metadata(path)
+        .map(|m| m.len() > 512 * 1024)
+        .unwrap_or(false);
+    if too_large {
+        let _ = std::fs::write(path, "=== wind-movie log rotated ===\n");
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+fn read_tail_lines(path: &std::path::Path, max_lines: usize) -> Vec<String> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines: Vec<String> = text
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+    if lines.len() > max_lines {
+        let drop_count = lines.len() - max_lines;
+        lines.drain(0..drop_count);
+    }
+    lines
 }
 
 fn append_update_log_file(line: &str) {
@@ -1220,6 +1333,7 @@ fn download_percent(downloaded: u64, total: Option<u64>) -> u8 {
 fn reset_update_progress(stage: &'static str, message: &str) {
     let path = update_log_file_path();
     let _ = std::fs::write(&path, format!("=== wind-movie update log (v{}) ===\n", env!("CARGO_PKG_VERSION")));
+    append_app_log(&format!("[更新] {message}"));
     if let Ok(mut state) = update_progress_store().lock() {
         state.stage = stage;
         state.percent = 2;
@@ -1273,6 +1387,7 @@ fn set_update_download_metrics(
 }
 
 fn fail_update_progress(err: &str) {
+    append_app_log(&format!("[更新] FAIL {err}"));
     if let Ok(mut state) = update_progress_store().lock() {
         state.stage = "error";
         state.speed_bps = 0;
@@ -1320,6 +1435,35 @@ fn get_desktop_update_progress() -> serde_json::Value {
             "logFile": null,
         }),
     }
+}
+
+#[tauri::command]
+fn get_app_logs() -> serde_json::Value {
+    let app_path = app_log_file_path();
+    let update_path = update_log_file_path();
+    let mut app_lines = read_tail_lines(app_path, 150);
+    if app_lines.is_empty() {
+        if let Ok(buf) = app_log_store().lock() {
+            app_lines = buf.clone();
+        }
+    }
+    let update_lines = read_tail_lines(&update_path, 120);
+    serde_json::json!({
+        "logFile": app_path.to_string_lossy(),
+        "lines": app_lines,
+        "updateLogFile": update_path.to_string_lossy(),
+        "updateLines": update_lines,
+    })
+}
+
+#[tauri::command]
+fn clear_app_logs() -> Result<(), String> {
+    if let Ok(mut buf) = app_log_store().lock() {
+        buf.clear();
+    }
+    let path = app_log_file_path();
+    std::fs::write(path, "").map_err(|e| format!("清空日志失败: {e}"))?;
+    Ok(())
 }
 
 fn build_update_http_client_opts(
@@ -2258,6 +2402,11 @@ fn open_external_url(url: String) -> Result<(), String> {
 }
 
 fn main() {
+    append_app_log(&format!(
+        "应用启动 v{} (日志: {})",
+        env!("CARGO_PKG_VERSION"),
+        app_log_file_path().display()
+    ));
     start_local_media_proxy();
     tauri::Builder::default()
         .plugin(
@@ -2271,6 +2420,8 @@ fn main() {
             check_desktop_update,
             apply_desktop_update,
             get_desktop_update_progress,
+            get_app_logs,
+            clear_app_logs,
             open_external_url
         ])
         .run(tauri::generate_context!())

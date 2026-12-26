@@ -318,14 +318,20 @@ async function readClientText(url: string, signal?: AbortSignal): Promise<string
         if (nativeErr instanceof DOMException && nativeErr.name === 'AbortError') {
           throw nativeErr;
         }
-        // Fallback: try Chromium WebView2 fetch directly (uses OS WinHTTP/PAC/TLS stack
-        // and succeeds when APIs allow CORS or Cloudflare blocks Rust TLS fingerprints).
+        // Fallback: try Chromium WebView2 fetch briefly (3.5s cap) in case WinHTTP/PAC
+        // or Cloudflare TLS fingerprint succeeds where Rust failed.
         try {
-          const fallbackReq = fetch(url, { signal: controller.signal }).then(async (res) => {
-            if (!res.ok) return '';
-            return res.text();
+          let fbTimer: ReturnType<typeof setTimeout> | undefined;
+          const fbTimeout = new Promise<never>((_, reject) => {
+            fbTimer = setTimeout(() => reject(new Error('webview-timeout')), 3500);
           });
-          const fallbackText = await Promise.race([fallbackReq, stopped]);
+          const fallbackReq = fetch(url, { signal: controller.signal })
+            .then(async (res) => {
+              if (!res.ok) return '';
+              return res.text();
+            })
+            .finally(() => clearTimeout(fbTimer));
+          const fallbackText = await Promise.race([fallbackReq, fbTimeout, stopped]);
           if (fallbackText.trim() && !/^\s*</.test(fallbackText)) {
             return fallbackText;
           }
@@ -585,8 +591,8 @@ export async function fetchRemoteCatalog(
     total,
   };
   if (cacheKey && result.items.length && generation === catalogGeneration && !signal?.aborted) {
-    catalogPages.set(cacheKey, { expires: Date.now() + 60_000, page: result });
-    if (catalogPages.size > 48) catalogPages.delete(catalogPages.keys().next().value!);
+    catalogPages.set(cacheKey, { expires: Date.now() + 180_000, page: result });
+    if (catalogPages.size > 96) catalogPages.delete(catalogPages.keys().next().value!);
   }
   return result;
 }
@@ -961,6 +967,7 @@ export async function fetchAggregatedMacCmsCatalog(
       items: MediaItem[],
       meta?: { total: number; pageCount: number; sourceTotals: SourceTotalBreakdown[] }
     ) => void;
+    onPartialResult?: (partial: AggregatedCatalogResult) => void;
   }
 ): Promise<AggregatedCatalogResult> {
   if (macCmsSources.length === 0) {
@@ -986,6 +993,97 @@ export async function fetchAggregatedMacCmsCatalog(
   let matchedByTypeId = false;
   let allMatchedChannel = channel !== '全部';
   let allMatchedGenre = genre !== '全部';
+  // When 3+ sources are enabled on home feed, fetch 1 page per source (already 60–80+ items)
+  // so slow direct connections aren't saturated by 2x parallel requests.
+  const pagesPerSource = !needsCategoryLookup && macCmsSources.length >= 3 ? 1 : 2;
+
+  const buildSnapshot = (
+    settledList: (PromiseSettledResult<RemoteCatalogPage> | null)[],
+    includePendingFailed: boolean
+  ): { result: AggregatedCatalogResult; firstError: string | null } => {
+    const seenIds = new Set<string>();
+    const items: MediaItem[] = [];
+    const categoryMap = new Map<string, string>();
+    const sourceStatus = new Map<string, { name: string; ok: boolean; error?: string }>();
+    const presentSettled: PromiseSettledResult<RemoteCatalogPage>[] = [];
+    const presentMetas: TaggedRequestMeta[] = [];
+    let firstError: string | null = null;
+
+    settledList.forEach((res, idx) => {
+      if (!res) return;
+      const meta = metas[idx];
+      presentSettled.push(res);
+      presentMetas.push(meta);
+      const st = sourceStatus.get(meta.sourceId) || { name: meta.sourceName, ok: false };
+      if (res.status === 'fulfilled') {
+        st.ok = true;
+        res.value.items.forEach((item) => {
+          if (!seenIds.has(item.id)) {
+            seenIds.add(item.id);
+            items.push(item);
+          }
+        });
+        res.value.categories.forEach((c) => {
+          if (!categoryMap.has(c.name)) categoryMap.set(c.name, c.id);
+        });
+      } else {
+        const msg = res.reason instanceof Error ? res.reason.message : '远端源加载失败';
+        if (!st.error) st.error = msg;
+        if (!firstError) firstError = msg;
+      }
+      sourceStatus.set(meta.sourceId, st);
+    });
+
+    const failedSources: FailedSourceInfo[] = [];
+    if (includePendingFailed) {
+      sourceStatus.forEach((st, id) => {
+        if (!st.ok) {
+          failedSources.push({ id, name: st.name, error: st.error || '连接失败' });
+        }
+      });
+    } else {
+      // During progressive streaming, report a source as failed once ALL its requests settled with error
+      const totalReqsPerSource = new Map<string, number>();
+      const settledReqsPerSource = new Map<string, number>();
+      metas.forEach((m, idx) => {
+        totalReqsPerSource.set(m.sourceId, (totalReqsPerSource.get(m.sourceId) || 0) + 1);
+        if (settledList[idx]) {
+          settledReqsPerSource.set(m.sourceId, (settledReqsPerSource.get(m.sourceId) || 0) + 1);
+        }
+      });
+      sourceStatus.forEach((st, id) => {
+        if (!st.ok && settledReqsPerSource.get(id) === totalReqsPerSource.get(id)) {
+          failedSources.push({ id, name: st.name, error: st.error || '连接失败' });
+        }
+      });
+    }
+
+    const { totalSum, sourceTotals, maxPageCount } = summarizePerSourceTotals(
+      presentSettled,
+      presentMetas
+    );
+    const dedupedItems = dedupeMediaItems(items);
+    const pageCount =
+      matchedByTypeId || pagesPerSource === 1
+        ? maxPageCount
+        : Math.max(1, Math.ceil(maxPageCount / 2));
+
+    return {
+      firstError,
+      result: {
+        items: dedupedItems,
+        categories: Array.from(categoryMap.entries()).map(([name, id]) => ({ id, name })),
+        page,
+        pageCount,
+        total: totalSum || dedupedItems.length,
+        sourceTotals,
+        failedSources: failedSources.length > 0 ? failedSources : undefined,
+        matchedByTypeId,
+        matchedChannelByTypeId: matchedByTypeId && allMatchedChannel,
+        matchedGenreByTypeId: matchedByTypeId && allMatchedGenre,
+      },
+    };
+  };
 
   if (needsCategoryLookup) {
     const catLists = await Promise.all(
@@ -1016,18 +1114,19 @@ export async function fetchAggregatedMacCmsCatalog(
   } else {
     allMatchedChannel = false;
     allMatchedGenre = false;
-    // Home feed: pull 2 consecutive pages per source in parallel (~40 items per source)
     let onFirstItems = filterOptions?.onFirstItems;
     macCmsSources.forEach((src) => {
-      const p1 = (page - 1) * 2 + 1;
-      const p2 = p1 + 1;
+      const p1 = pagesPerSource === 1 ? page : (page - 1) * 2 + 1;
       const firstPage = fetchRemoteCatalog(src, { page: p1 }, signal);
       // Preview the first non-empty front page without waiting for slower sources or page 2.
       requests.push(onFirstItems ? firstPage.then((result) => {
         if (onFirstItems && result.items.length && !signal?.aborted) {
           onFirstItems(dedupeMediaItems(result.items), {
             total: result.total,
-            pageCount: Math.max(1, Math.ceil(result.pageCount / 2)),
+            pageCount:
+              pagesPerSource === 1
+                ? Math.max(1, result.pageCount)
+                : Math.max(1, Math.ceil(result.pageCount / 2)),
             sourceTotals:
               result.total > 0 ? [{ id: src.id, name: src.name, total: result.total }] : [],
           });
@@ -1036,67 +1135,53 @@ export async function fetchAggregatedMacCmsCatalog(
         return result;
       }) : firstPage);
       metas.push({ sourceId: src.id, sourceName: src.name });
-      requests.push(fetchRemoteCatalog(src, { page: p2 }, signal));
-      metas.push({ sourceId: src.id, sourceName: src.name });
+      if (pagesPerSource === 2) {
+        requests.push(fetchRemoteCatalog(src, { page: p1 + 1 }, signal));
+        metas.push({ sourceId: src.id, sourceName: src.name });
+      }
     });
   }
 
-  const settled = await Promise.allSettled(requests);
+  const onPartialResult = filterOptions?.onPartialResult;
+  const liveSettled: (PromiseSettledResult<RemoteCatalogPage> | null)[] = Array(
+    requests.length
+  ).fill(null);
 
-  const seenIds = new Set<string>();
-  const items: MediaItem[] = [];
-  const categoryMap = new Map<string, string>();
-  const sourceStatus = new Map<string, { name: string; ok: boolean; error?: string }>();
-  let firstError: string | null = null;
+  const trackedRequests = onPartialResult
+    ? requests.map((req, idx) =>
+        req.then(
+          (value) => {
+            liveSettled[idx] = { status: 'fulfilled', value };
+            if (!signal?.aborted) {
+              const { result } = buildSnapshot(liveSettled, false);
+              if (result.items.length > 0 || (result.failedSources && result.failedSources.length > 0)) {
+                onPartialResult(result);
+              }
+            }
+            return value;
+          },
+          (reason) => {
+            liveSettled[idx] = { status: 'rejected', reason };
+            if (!signal?.aborted) {
+              const { result } = buildSnapshot(liveSettled, false);
+              if (result.items.length > 0 || (result.failedSources && result.failedSources.length > 0)) {
+                onPartialResult(result);
+              }
+            }
+            throw reason;
+          }
+        )
+      )
+    : requests;
 
-  settled.forEach((res, idx) => {
-    const meta = metas[idx];
-    const st = sourceStatus.get(meta.sourceId) || { name: meta.sourceName, ok: false };
-    if (res.status === 'fulfilled') {
-      st.ok = true;
-      res.value.items.forEach((item) => {
-        if (!seenIds.has(item.id)) {
-          seenIds.add(item.id);
-          items.push(item);
-        }
-      });
-      res.value.categories.forEach((c) => {
-        if (!categoryMap.has(c.name)) categoryMap.set(c.name, c.id);
-      });
-    } else {
-      const msg = res.reason instanceof Error ? res.reason.message : '远端源加载失败';
-      if (!st.error) st.error = msg;
-      if (!firstError) firstError = msg;
-    }
-    sourceStatus.set(meta.sourceId, st);
-  });
+  const settled = await Promise.allSettled(trackedRequests);
+  const { result, firstError } = buildSnapshot(settled, true);
 
-  if (items.length === 0 && firstError) {
+  if (result.items.length === 0 && firstError) {
     throw new Error(firstError);
   }
 
-  const failedSources: FailedSourceInfo[] = [];
-  sourceStatus.forEach((st, id) => {
-    if (!st.ok) {
-      failedSources.push({ id, name: st.name, error: st.error || '连接失败' });
-    }
-  });
-
-  const { totalSum, sourceTotals, maxPageCount } = summarizePerSourceTotals(settled, metas);
-  const dedupedItems = dedupeMediaItems(items);
-
-  return {
-    items: dedupedItems,
-    categories: Array.from(categoryMap.entries()).map(([name, id]) => ({ id, name })),
-    page,
-    pageCount: matchedByTypeId ? maxPageCount : Math.max(1, Math.ceil(maxPageCount / 2)),
-    total: totalSum || dedupedItems.length,
-    sourceTotals,
-    failedSources: failedSources.length > 0 ? failedSources : undefined,
-    matchedByTypeId,
-    matchedChannelByTypeId: matchedByTypeId && allMatchedChannel,
-    matchedGenreByTypeId: matchedByTypeId && allMatchedGenre,
-  };
+  return result;
 }
 
 /**

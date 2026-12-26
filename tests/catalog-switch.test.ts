@@ -88,3 +88,51 @@ test('部分源失败时先返回可用源总数与页数，并准确标记 fail
     assert.equal(res.failedSources?.[0].name, '失效源');
 });
 
+test('3个及以上源时每源仅拉1页并按完成顺序流式回调 onPartialResult', async t => {
+    const mk = (id: string, name: string) => ({
+        id, name, type: 'maccms' as const, enabled: true,
+        url: `https://${id}.invalid/api.php/provide/vod/`, priority: 1, useProxy: false,
+    });
+    const sources = [mk('s1', '源1'), mk('s2', '源2'), mk('s3', '源3')];
+    let calls = 0;
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((r) => { releaseSlow = r; });
+
+    const old = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    Object.defineProperty(globalThis, 'window', {
+        configurable: true, value: {
+            __TAURI_INTERNALS__: {
+                invoke: async (_: string, { url }: { url: string }) => {
+                    calls++;
+                    const host = new URL(url).hostname;
+                    if (host === 's3.invalid') await slowGate;
+                    if (host === 's2.invalid') await new Promise((r) => setTimeout(r, 20));
+                    return JSON.stringify({
+                        list: [{ vod_id: host, vod_name: `${host}片`, vod_play_from: 'hls', vod_play_url: 'https://ok.invalid/a.m3u8' }],
+                        page: 1,
+                        pagecount: 500,
+                        total: 10000,
+                    });
+                },
+            },
+        },
+    });
+    t.after(() => { if (old) Object.defineProperty(globalThis, 'window', old); else Reflect.deleteProperty(globalThis, 'window'); });
+
+    const totalsSeen: number[] = [];
+    const task = vod.fetchAggregatedMacCmsCatalog(sources, 1, new AbortController().signal, {
+        onPartialResult: (partial) => totalsSeen.push(partial.total),
+    });
+
+    await new Promise((r) => setTimeout(r, 60));
+    assert.ok(totalsSeen.includes(10000), '快源应先回调');
+    assert.ok(totalsSeen.includes(20000), '中速源到达后应立刻叠加，不等最慢源');
+    releaseSlow();
+
+    const finalRes = await task;
+    assert.equal(calls, 3);
+    assert.equal(finalRes.total, 30000);
+    assert.equal(finalRes.pageCount, 500);
+});
+
+

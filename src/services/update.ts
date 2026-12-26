@@ -84,6 +84,13 @@ export function formatUpdateSpeed(bps: number): string {
     return `${formatUpdateBytes(bps)}/s`;
 }
 
+export interface DesktopAppLogs {
+    logFile: string;
+    lines: string[];
+    updateLogFile: string;
+    updateLines: string[];
+}
+
 export function desktopUpdate<T>(
     command: 'check_desktop_update' | 'apply_desktop_update' | 'get_desktop_update_progress',
     version?: string,
@@ -94,4 +101,22 @@ export function desktopUpdate<T>(
         }
     };
     return bridge.__TAURI_INTERNALS__.invoke<T>(command, version ? { version } : {});
+}
+
+export function getDesktopAppLogs() {
+    const bridge = window as unknown as {
+        __TAURI_INTERNALS__: {
+            invoke<R>(cmd: string, args?: Record<string, unknown>): Promise<R>;
+        }
+    };
+    return bridge.__TAURI_INTERNALS__.invoke<DesktopAppLogs>('get_app_logs');
+}
+
+export function clearDesktopAppLogs() {
+    const bridge = window as unknown as {
+        __TAURI_INTERNALS__: {
+            invoke<R>(cmd: string, args?: Record<string, unknown>): Promise<R>;
+        }
+    };
+    return bridge.__TAURI_INTERNALS__.invoke<void>('clear_app_logs');
 }

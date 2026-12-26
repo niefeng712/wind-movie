@@ -8,6 +8,7 @@ import {
   Download,
   Moon,
   Plus,
+  RefreshCw,
   Sun,
   Trash2,
   Upload,
@@ -29,11 +30,14 @@ import {
   tauriOpenExternalUrl,
 } from '../services/vodAdapter';
 import {
+  clearDesktopAppLogs,
   desktopUpdate,
   formatUpdateBytes,
   formatUpdateSpeed,
+  getDesktopAppLogs,
   getDesktopUpdateLabels,
   selectMobileAsset,
+  type DesktopAppLogs,
   type DesktopUpdateInfo,
   type DesktopUpdateMode,
   type DesktopUpdateProgress,
@@ -78,7 +82,7 @@ export function SourceManagerView({
   const isDesktopApp = useMemo(() => isTauriRuntime(), []);
 
   // In-app update check state
-  const CURRENT_VERSION = '3.1.3';
+  const CURRENT_VERSION = '3.1.5';
   const [pendingBackup, setPendingBackup] = useState<BackupPayload | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
@@ -89,6 +93,11 @@ export function SourceManagerView({
   const [copiedUpdateLog, setCopiedUpdateLog] = useState(false);
   const updatePollRef = useRef<number | null>(null);
   const updateLogBoxRef = useRef<HTMLDivElement>(null);
+  const [appLogs, setAppLogs] = useState<DesktopAppLogs | null>(null);
+  const [appLogTab, setAppLogTab] = useState<'app' | 'update'>('app');
+  const [loadingAppLogs, setLoadingAppLogs] = useState(false);
+  const [appLogFeedback, setAppLogFeedback] = useState<string | null>(null);
+  const appLogBoxRef = useRef<HTMLDivElement>(null);
   const [updateInfo, setUpdateInfo] = useState<{
     status: 'latest' | 'available' | 'error';
     latestVersion?: string;
@@ -98,6 +107,45 @@ export function SourceManagerView({
     mode?: DesktopUpdateMode;
     error?: string;
   } | null>(null);
+
+  const loadAppLogs = async () => {
+    if (!isDesktopApp) return;
+    setLoadingAppLogs(true);
+    try {
+      const data = await getDesktopAppLogs();
+      setAppLogs(data);
+    } catch {
+      setAppLogFeedback('读取日志失败');
+    } finally {
+      setLoadingAppLogs(false);
+    }
+  };
+
+  const handleCopyAppLogs = async () => {
+    const lines = appLogTab === 'app' ? appLogs?.lines ?? [] : appLogs?.updateLines ?? [];
+    if (lines.length === 0) return;
+    try {
+      await navigator.clipboard.writeText(lines.join('\n'));
+      setAppLogFeedback('已复制日志');
+      window.setTimeout(() => setAppLogFeedback(null), 2000);
+    } catch {
+      setAppLogFeedback('复制失败');
+      window.setTimeout(() => setAppLogFeedback(null), 2000);
+    }
+  };
+
+  const handleClearAppLogs = async () => {
+    if (!isDesktopApp) return;
+    try {
+      await clearDesktopAppLogs();
+      await loadAppLogs();
+      setAppLogFeedback('已清空运行日志');
+      window.setTimeout(() => setAppLogFeedback(null), 2000);
+    } catch {
+      setAppLogFeedback('清空失败');
+      window.setTimeout(() => setAppLogFeedback(null), 2000);
+    }
+  };
 
   const stopUpdatePolling = () => {
     if (updatePollRef.current !== null) {
@@ -111,6 +159,19 @@ export function SourceManagerView({
       stopUpdatePolling();
     };
   }, []);
+
+  useEffect(() => {
+    if (isDesktopApp) {
+      void loadAppLogs();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isDesktopApp]);
+
+  useEffect(() => {
+    if (appLogBoxRef.current) {
+      appLogBoxRef.current.scrollTop = appLogBoxRef.current.scrollHeight;
+    }
+  }, [appLogs, appLogTab]);
 
   useEffect(() => {
     if (updateLogBoxRef.current) {
@@ -1232,6 +1293,126 @@ export function SourceManagerView({
           Windows 版支持后台自动更新并重启（便携版直接替换程序文件，安装版静默覆盖），不弹出安装向导；更新包会先通过 GitHub 官方 SHA-256 校验。macOS 请下载安装包手动更新，Android 需系统确认且签名一致，iOS 需重新签名安装。请勿卸载旧版，以免丢失本地数据。
         </p>
       </section>
+
+      {isDesktopApp && (
+        <section className="rounded-2xl border border-hairline bg-surface p-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-medium text-ink">运行与更新日志</h2>
+              <p className="mt-0.5 text-xs text-ink-muted">
+                日志保存在客户端同目录（若目录只读则自动回退到系统临时目录），仅记录域名、通道与耗时，不记录接口密钥。
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void loadAppLogs()}
+                disabled={loadingAppLogs}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-hairline bg-canvas px-3 py-1.5 text-xs text-ink-muted hover:text-ink disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loadingAppLogs ? 'animate-spin' : ''}`} aria-hidden="true" />
+                <span>刷新</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCopyAppLogs()}
+                disabled={
+                  (appLogTab === 'app' ? appLogs?.lines.length ?? 0 : appLogs?.updateLines.length ?? 0) === 0
+                }
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-hairline bg-canvas px-3 py-1.5 text-xs text-ink-muted hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>复制日志</span>
+              </button>
+              {appLogTab === 'app' && (
+                <button
+                  type="button"
+                  onClick={() => void handleClearAppLogs()}
+                  disabled={(appLogs?.lines.length ?? 0) === 0}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-hairline bg-canvas px-3 py-1.5 text-xs text-ink-muted hover:text-rose-600 disabled:cursor-not-allowed disabled:opacity-50 dark:hover:text-rose-400"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>清空</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+            <div className="inline-flex rounded-lg border border-hairline bg-canvas p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => setAppLogTab('app')}
+                className={`cursor-pointer rounded-md px-3 py-1 transition-colors ${
+                  appLogTab === 'app'
+                    ? 'bg-surface font-medium text-ink'
+                    : 'text-ink-muted hover:text-ink'
+                }`}
+              >
+                运行日志 ({appLogs?.lines.length ?? 0})
+              </button>
+              <button
+                type="button"
+                onClick={() => setAppLogTab('update')}
+                className={`cursor-pointer rounded-md px-3 py-1 transition-colors ${
+                  appLogTab === 'update'
+                    ? 'bg-surface font-medium text-ink'
+                    : 'text-ink-muted hover:text-ink'
+                }`}
+              >
+                更新日志 ({appLogs?.updateLines.length ?? 0})
+              </button>
+            </div>
+            {appLogFeedback && (
+              <span className="text-xs text-emerald-600 dark:text-emerald-400">{appLogFeedback}</span>
+            )}
+          </div>
+
+          <div
+            ref={appLogBoxRef}
+            className="mt-3 max-h-64 overflow-y-auto rounded-lg border border-hairline bg-canvas p-3 font-mono text-[11px] leading-relaxed text-ink-muted"
+          >
+            {(() => {
+              const lines = appLogTab === 'app' ? appLogs?.lines ?? [] : appLogs?.updateLines ?? [];
+              if (lines.length === 0) {
+                return (
+                  <p className="text-ink-subtle">
+                    {appLogTab === 'app' ? '暂无运行日志' : '暂无更新日志（执行客户端更新后生成）'}
+                  </p>
+                );
+              }
+              return lines.map((line, i) => {
+                const isErr = line.includes('FAIL') || line.includes('失败');
+                const isOk = !isErr && line.includes(' OK ');
+                return (
+                  <p
+                    key={`${appLogTab}-${i}-${line.slice(0, 12)}`}
+                    className={
+                      isErr
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : isOk
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : ''
+                    }
+                  >
+                    {line}
+                  </p>
+                );
+              });
+            })()}
+          </div>
+
+          {(() => {
+            const path = appLogTab === 'app' ? appLogs?.logFile : appLogs?.updateLogFile;
+            if (!path) return null;
+            return (
+              <p className="mt-2 truncate font-mono text-[10px] text-ink-subtle" title={path}>
+                文件路径：{path}
+              </p>
+            );
+          })()}
+        </section>
+      )}
     </div>
   );
 }

@@ -23,6 +23,7 @@ import {
   matchesCatalogFilters,
   normalizeMediaTitle,
   scanCatalogWithFilters,
+  type AggregatedCatalogResult,
   type FailedSourceInfo,
   type SourceTotalBreakdown,
 } from '../services/vodAdapter';
@@ -72,6 +73,16 @@ interface CachedPageEntry {
   items: MediaItem[];
   matchedChannelByTypeId: boolean;
   matchedGenreByTypeId: boolean;
+}
+
+interface QueryCacheSnapshot {
+  pages: Map<number, CachedPageEntry>;
+  total: number;
+  pageCount: number;
+  sourceTotals: SourceTotalBreakdown[];
+  failedSources: FailedSourceInfo[];
+  categories: { id: string; name: string }[];
+  failedSourceIds: Set<string>;
 }
 
 type PageToken = number | 'ellipsis-left' | 'ellipsis-right';
@@ -233,6 +244,7 @@ export function CatalogView({
   const [serverFiltered, setServerFiltered] = useState(false);
 
   const pageCacheRef = useRef<Map<number, CachedPageEntry>>(new Map());
+  const queryCacheRef = useRef<Map<string, QueryCacheSnapshot>>(new Map());
   const cacheKeyRef = useRef('');
   const foregroundAbortRef = useRef<AbortController | null>(null);
   const prefetchAbortRef = useRef<AbortController | null>(null);
@@ -249,6 +261,7 @@ export function CatalogView({
   const aggLastMatchedChannelRef = useRef(false);
   const aggLastMatchedGenreRef = useRef(false);
   const failedSourceIdsRef = useRef<Set<string>>(new Set());
+  const streamTotalsRef = useRef<Map<string, SourceTotalBreakdown>>(new Map());
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -335,7 +348,8 @@ export function CatalogView({
     onFirstItems?: (
       items: MediaItem[],
       meta?: { total: number; pageCount: number; sourceTotals: SourceTotalBreakdown[] }
-    ) => void
+    ) => void,
+    onPartialResult?: (partial: AggregatedCatalogResult) => void
   ) => {
     if (isHomeAggregate) {
       const candidates = macCmsSources.filter((s) => !failedSourceIdsRef.current.has(s.id));
@@ -344,6 +358,7 @@ export function CatalogView({
         channel,
         genre,
         onFirstItems,
+        onPartialResult,
       });
     }
 
@@ -386,7 +401,8 @@ export function CatalogView({
     onFirstItems?: (
       items: MediaItem[],
       meta?: { total: number; pageCount: number; sourceTotals: SourceTotalBreakdown[] }
-    ) => void
+    ) => void,
+    onPartialResult?: (partial: AggregatedCatalogResult) => void
   ) => {
     const isSequentialNext = targetPage === aggHighestEmittedPageRef.current + 1;
 
@@ -424,7 +440,8 @@ export function CatalogView({
         res = await fetchStandardPage(
           nextBatchPage,
           signal,
-          rounds === 0 && workingBuffer.length === 0 ? onFirstItems : undefined
+          rounds === 0 && workingBuffer.length === 0 ? onFirstItems : undefined,
+          rounds === 0 && workingBuffer.length === 0 ? onPartialResult : undefined
         );
       } catch (err) {
         if (signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
@@ -533,8 +550,44 @@ export function CatalogView({
     setPrefetchingPage(null);
 
     if (cacheKeyRef.current !== queryKey) {
+      // Save current query snapshot before switching so returning to it is instant
+      if (cacheKeyRef.current && pageCacheRef.current.size > 0) {
+        const existingSnap = queryCacheRef.current.get(cacheKeyRef.current);
+        queryCacheRef.current.set(cacheKeyRef.current, {
+          pages: new Map(pageCacheRef.current),
+          total: remoteTotal,
+          pageCount,
+          sourceTotals,
+          failedSources,
+          categories: remoteCategories.length > 0 ? remoteCategories : (existingSnap?.categories || []),
+          failedSourceIds: new Set(failedSourceIdsRef.current),
+        });
+        if (queryCacheRef.current.size > 12) {
+          queryCacheRef.current.delete(queryCacheRef.current.keys().next().value!);
+        }
+      }
+
       cacheKeyRef.current = queryKey;
-      pageCacheRef.current.clear();
+      const restored = queryCacheRef.current.get(queryKey);
+      if (restored) {
+        pageCacheRef.current = new Map(restored.pages);
+        failedSourceIdsRef.current = new Set(restored.failedSourceIds);
+        setFailedSources(restored.failedSources);
+        setRemoteTotal(restored.total);
+        setPageCount(restored.pageCount);
+        setSourceTotals(restored.sourceTotals);
+        if (restored.categories.length > 0) setRemoteCategories(restored.categories);
+        syncCachedPages();
+      } else {
+        pageCacheRef.current = new Map();
+        failedSourceIdsRef.current.clear();
+        setFailedSources([]);
+        setRemoteTotal(0);
+        setPageCount(1);
+        setSourceTotals([]);
+        setCachedPages([]);
+      }
+
       deepSeenIdsRef.current.clear();
       deepNextScanPageRef.current = 1;
       deepExhaustedRef.current = false;
@@ -545,9 +598,6 @@ export function CatalogView({
       aggHighestEmittedPageRef.current = 0;
       aggLastMatchedChannelRef.current = false;
       aggLastMatchedGenreRef.current = false;
-      failedSourceIdsRef.current.clear();
-      setFailedSources([]);
-      setCachedPages([]);
       setScannedPages(0);
       setScanExhausted(false);
       setServerFiltered(false);
@@ -672,9 +722,46 @@ export function CatalogView({
           }
         : undefined;
 
+    streamTotalsRef.current.clear();
+
+    const onPartialResult =
+      isHomeAggregate && channel === '全部' && genre === '全部'
+        ? (partial: AggregatedCatalogResult) => {
+            if (controller.signal.aborted) return;
+            if (partial.items.length > 0) {
+              setRemoteItems(partial.items);
+            }
+            if (partial.categories.length > 0) {
+              setRemoteCategories(partial.categories);
+            }
+            if (partial.sourceTotals.length > 0) {
+              partial.sourceTotals.forEach((st) => {
+                const existing = streamTotalsRef.current.get(st.id);
+                if (!existing || st.total > existing.total) {
+                  streamTotalsRef.current.set(st.id, st);
+                }
+              });
+              const next = Array.from(streamTotalsRef.current.values());
+              setSourceTotals(next);
+              const sum = next.reduce((acc, st) => acc + st.total, 0);
+              if (sum > 0) {
+                setRemoteTotal((prevTotal) => (page === 1 ? sum : Math.max(prevTotal, sum)));
+              }
+            } else if (partial.total > 0) {
+              setRemoteTotal((prev) => Math.max(prev, partial.total));
+            }
+            if (partial.pageCount > 1) {
+              setPageCount((prev) => Math.max(prev, partial.pageCount));
+            }
+            if (partial.failedSources && partial.failedSources.length > 0) {
+              setFailedSources(partial.failedSources);
+            }
+          }
+        : undefined;
+
     const standardTask = useBufferedAggregate
-      ? fetchBufferedAggregatePage(page, controller.signal, onFirstItems)
-      : fetchStandardPage(page, controller.signal, onFirstItems).then((res) => ({
+      ? fetchBufferedAggregatePage(page, controller.signal, onFirstItems, onPartialResult)
+      : fetchStandardPage(page, controller.signal, onFirstItems, onPartialResult).then((res) => ({
         ...res,
         fetchedAny: true,
       }));
@@ -1186,6 +1273,7 @@ export function CatalogView({
             onClick={() => {
               failedSourceIdsRef.current.clear();
               setFailedSources([]);
+              queryCacheRef.current.clear();
               clearCatalogPageCache();
               setRefreshTick((t) => t + 1);
             }}
@@ -1217,7 +1305,13 @@ export function CatalogView({
           <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
             <button
               type="button"
-              onClick={() => { clearCatalogPageCache(); setRefreshTick((t) => t + 1); }}
+              onClick={() => {
+                failedSourceIdsRef.current.clear();
+                setFailedSources([]);
+                queryCacheRef.current.clear();
+                clearCatalogPageCache();
+                setRefreshTick((t) => t + 1);
+              }}
               className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-accent px-4 py-2 text-xs font-semibold text-accent-ink"
             >
               <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
