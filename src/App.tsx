@@ -216,6 +216,7 @@ export default function App() {
         setPreviousView(view);
       }
       setDetailItem(null);
+      setSearchOpen(false);
       setPlayback({
         item,
         lineId: targetLineId,
@@ -682,8 +683,11 @@ export default function App() {
           />
         )}
 
-        {view === 'player' && playback && (
+        {playback && (
+          <div hidden={view !== 'player'}>
           <PlayerView
+            key={JSON.stringify([playback.item.id, playback.lineId, playback.episodeId])}
+            shortcutsEnabled={view === 'player' && !searchOpen && !detailItem}
             item={playback.item}
             sources={sources}
             initialLineId={playback.lineId}
@@ -706,6 +710,15 @@ export default function App() {
             onAddDanmaku={handleAddDanmaku}
             onSwitchSourceItem={handleSwitchSourceItem}
           />
+          </div>
+        )}
+        {playback && view !== 'player' && (
+          <div className="fixed bottom-4 right-4 z-30 flex max-w-[90vw] items-center gap-3 rounded-xl border border-hairline bg-surface px-4 py-3 text-sm shadow-lg">
+            <button className="truncate text-accent" onClick={() => { setPreviousView(view); navigate('player'); }}>
+              返回播放 · {playback.item.title}
+            </button>
+            <button className="shrink-0" onClick={() => setPlayback(null)}>停止</button>
+          </div>
         )}
       </main>
 

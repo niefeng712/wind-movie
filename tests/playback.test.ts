@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { probeVodSource, fetchRemoteCatalog, fetchAndParseSourceImportUrl } from '../src/services/vodAdapter';
-import { clientMediaUrl, preferNativeHls, resolveSwitchSourceEpisode } from '../src/services/playback';
+import { bufferedAhead, refillTarget, clientMediaUrl, preferNativeHls, resolveSwitchSourceEpisode } from '../src/services/playback';
 
 test('所有导入的 HLS 入口均自动选择网络并保留签名参数', () => {
     const base = 'http://127.0.0.1:12000';
@@ -135,4 +135,18 @@ test('仅直连保留线路设置，备用接口只接收查询字段，刷新�
   assert.equal(calls[2].hostname, 'mirror.invalid');
   assert.equal(calls[2].searchParams.get('ids'), '7');
   assert.equal(await refreshEpisodeUrl(provider, item, '线路', '第二集', signal), undefined);
+});
+
+test('卡顿恢复只计算播放位置连续缓冲，跳过远端区间', () => {
+  const ranges = { length: 2, start: (i: number) => [1, 50][i], end: (i: number) => [10, 100][i] };
+  assert.equal(bufferedAhead(ranges, 8), 2);
+  assert.equal(bufferedAhead(ranges, 30), 0);
+  assert.equal(bufferedAhead(ranges, 50), 50);
+});
+
+test('加速播放多缓冲，片尾不要求额外分片', () => {
+  assert.equal(refillTarget(100, 1), 6);
+  assert.equal(refillTarget(100, 2), 12);
+  assert.equal(refillTarget(3, 1), 2.75);
+  assert.equal(refillTarget(0.1, 1), 0);
 });

@@ -204,14 +204,14 @@ fn clear_cached_route(host: &str) {
 }
 
 fn media_proxy_client(refresh: bool) -> Result<reqwest::Client, String> {
-    // Re-read system proxy settings on a short TTL (and immediately on retry)
+    // Reuse pooled media connections for a minute (and immediately on retry)
     // so toggling proxy ON/OFF takes effect during playback without restarting.
     static CLIENT: std::sync::Mutex<Option<(std::time::Instant, reqwest::Client)>> =
         std::sync::Mutex::new(None);
     let mut slot = CLIENT.lock().map_err(|_| "媒体客户端不可用".to_string())?;
     if !refresh {
         if let Some((created_at, client)) = slot.as_ref() {
-            if created_at.elapsed() < Duration::from_secs(3) {
+            if created_at.elapsed() < Duration::from_secs(60) {
                 return Ok(client.clone());
             }
         }

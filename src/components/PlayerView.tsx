@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Hls from 'hls.js';
-import { clientMediaUrl, mediaDiagnostic, preferNativeHls } from '../services/playback';
+import { bufferedAhead, refillTarget, clientMediaUrl, mediaDiagnostic, preferNativeHls } from '../services/playback';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -44,6 +44,7 @@ import type {
 } from '../types/movie';
 
 interface PlayerViewProps {
+  shortcutsEnabled: boolean;
   item: MediaItem;
   sources: VodSource[];
   initialLineId?: string;
@@ -69,6 +70,7 @@ interface PlayerViewProps {
 const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3];
 
 export function PlayerView({
+  shortcutsEnabled,
   item,
   sources,
   initialLineId,
@@ -382,14 +384,42 @@ export function PlayerView({
       });
     };
 
+    // Let HLS keep fetching during a stall. Explicit play, seek and teardown
+    // cancel the pending restart so it cannot start another episode.
+    let refill: number | undefined;
+    const cancelRefill = () => {
+      window.clearInterval(refill);
+      refill = undefined;
+    };
+    const onStall = () => {
+      if (!hlsRef.current || video.paused || video.seeking || video.ended ||
+          !Number.isFinite(video.duration) || video.played.length === 0 ||
+          video.duration - video.currentTime < 1 || refill !== undefined) return;
+      const started = performance.now();
+      video.pause();
+      setIsBuffering(true);
+      refill = window.setInterval(() => {
+        const ahead = bufferedAhead(video.buffered, video.currentTime);
+        if (ahead < refillTarget(video.duration - video.currentTime, video.playbackRate)
+            && performance.now() - started < 8000) return;
+        cancelRefill();
+        if (!video.error && !video.ended) video.play().catch(() => setIsBuffering(false));
+      }, 250);
+    };
+    video.addEventListener('waiting', onStall);
+    video.addEventListener('play', cancelRefill);
+    video.addEventListener('seeking', cancelRefill);
+
     const nativeHls = preferNativeHls(packagedApp && !isDesktopApp, video.canPlayType('application/vnd.apple.mpegurl'));
     if (isHls && !nativeHls && Hls.isSupported()) {
       const autoRoute = localMediaProxyBase && effectiveUrl.startsWith(`${localMediaProxyBase}/media?route=auto&`);
       const hls = new Hls({
         enableWorker: true,
         lowLatencyMode: false,
-        backBufferLength: 90,
-        maxBufferLength: 30,
+        backBufferLength: 30,
+        maxBufferLength: isDesktopApp ? 90 : 45,
+        maxMaxBufferLength: isDesktopApp ? 150 : 90,
+        capLevelToPlayerSize: true,
         manifestLoadingTimeOut: autoRoute ? 18000 : 10000,
         ...(autoRoute ? { levelLoadingTimeOut: 18000 } : {}),
         manifestLoadingMaxRetry: 1,
@@ -416,7 +446,8 @@ export function PlayerView({
           }))
           .filter((l, idx, arr) => arr.findIndex((x) => x.label === l.label) === idx);
         setLevels(parsedLevels);
-        applyInitialSeek();
+        if (video.readyState >= 1) applyInitialSeek();
+        else video.addEventListener('loadedmetadata', applyInitialSeek, { once: true });
       });
 
       hls.on(Hls.Events.ERROR, (_evt, data) => {
@@ -517,16 +548,19 @@ export function PlayerView({
 
     return () => {
       persistProgress(video.currentTime, video.duration);
+      cancelRefill();
+      video.removeEventListener('waiting', onStall);
+      video.removeEventListener('play', cancelRefill);
+      video.removeEventListener('seeking', cancelRefill);
       refresh.abort();
       video.removeEventListener('loadedmetadata', applyInitialSeek);
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
-      } else if (packagedApp) {
-        video.pause();
-        video.removeAttribute('src');
-        video.load();
       }
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
     };
   }, [
     effectiveUrl,
@@ -669,6 +703,7 @@ export function PlayerView({
 
   // Keyboard shortcuts
   useEffect(() => {
+    if (!shortcutsEnabled) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (
@@ -732,6 +767,7 @@ export function PlayerView({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    shortcutsEnabled,
     togglePlay,
     seekBy,
     toggleMute,

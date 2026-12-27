@@ -74,3 +74,18 @@ export function resolveSwitchSourceEpisode(
         switchNotice: `目标片源仅收录 ${preferredLine.episodes.length} 集，未找到第 ${safeIdx + 1} 集，已重置播放进度，请在下方手动选择剧集。`,
     };
 }
+
+// Count only the contiguous range at the playhead. A later range after a seek
+// does not make the current fragment playable.
+export function bufferedAhead(ranges: TimeRanges, time: number): number {
+    for (let i = 0; i < ranges.length; i++) {
+        if (ranges.start(i) <= time + 0.05 && ranges.end(i) > time) {
+            return ranges.end(i) - time;
+        }
+    }
+    return 0;
+}
+
+export function refillTarget(remaining: number, rate: number) {
+    return Math.min(12, 6 * Math.max(1, rate), Math.max(0, remaining - 0.25));
+}
