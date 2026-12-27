@@ -164,3 +164,39 @@ test('短时缓存失效域名避免重复卡顿，清理缓存后立即重试',
     await assert.rejects(() => vod.fetchRemoteCatalog(dead, { page: 1 }));
     assert.equal(calls, 2);
 });
+
+test('失败冷却仅作用于同一源的普通片库，搜索、换线路及恢复后可重试', async t => {
+  const old = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const calls: string[] = [];
+  let down = true;
+  const source = { id: 'a', name: 'A', type: 'maccms' as const, enabled: true, priority: 1,
+    url: 'https://a.invalid/api.php/provide/vod/', useProxy: true };
+  const all = [source, ...['b', 'c'].map(id => ({...source, id, name:id, url:'https://' + id + '.invalid/'}))];
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  Object.defineProperty(globalThis, 'window', { configurable:true, value:{ __TAURI_INTERNALS__:{
+    invoke: async (_:string, {url, apiRoute}:{url:string; apiRoute:string}) => {
+      const u = new URL(url);
+      calls.push([u.host, u.searchParams.get('pg'), apiRoute].join(':'));
+      if (down && u.host !== 'a.invalid') throw new Error('系统默认:超时');
+      return JSON.stringify({ list:[{vod_id:1,vod_name:u.host}], pagecount:40, total:800 });
+    }
+  }}});
+  t.after(() => {
+    vod.clearCatalogPageCache();
+    if (old) Object.defineProperty(globalThis, 'window', old);
+    else Reflect.deleteProperty(globalThis, 'window');
+  });
+  vod.clearCatalogPageCache();
+  assert.equal((await vod.fetchAggregatedMacCmsCatalog(all,1)).failedSources?.length,2);
+  calls.length=0;
+  await vod.fetchAggregatedMacCmsCatalog(all,2);
+  assert.deepEqual(calls,['a.invalid:2:auto']);
+  down=false;
+  await vod.fetchRemoteCatalog(all[1], {keyword:'test'});
+  await vod.fetchRemoteCatalog({...all[2], apiRoute:'direct'}, {page:1});
+  assert.deepEqual(calls.slice(1),['b.invalid:1:auto','c.invalid:1:direct']);
+  now+=15001;
+  assert.equal((await vod.fetchAggregatedMacCmsCatalog(all,3)).sourceTotals.length,3);
+  assert.ok(calls.includes('c.invalid:3:auto'));
+});

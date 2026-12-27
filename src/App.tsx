@@ -611,6 +611,7 @@ export default function App() {
         {(hasVisitedCatalog || view === 'catalog') && (
           <div className={view === 'catalog' ? '' : 'hidden'}>
             <CatalogView
+              active={view === 'catalog'}
               sources={sources}
               genres={genres}
               history={history}

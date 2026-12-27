@@ -188,7 +188,7 @@ export function isPackagedRuntime(): boolean {
   return isTauriRuntime() || isCapacitorRuntime();
 }
 
-async function tauriNativeGetText(url: string): Promise<string> {
+async function tauriNativeGetText(url: string, apiRoute: VodSource['apiRoute']): Promise<string> {
   const w = window as unknown as {
     __TAURI__?: {
       core?: {
@@ -200,10 +200,10 @@ async function tauriNativeGetText(url: string): Promise<string> {
     };
   };
   if (typeof w.__TAURI__?.core?.invoke === 'function') {
-    return w.__TAURI__.core.invoke<string>('native_fetch_text', { url });
+    return w.__TAURI__.core.invoke<string>('native_fetch_text', { url, apiRoute });
   }
   if (typeof w.__TAURI_INTERNALS__?.invoke === 'function') {
-    return w.__TAURI_INTERNALS__.invoke<string>('native_fetch_text', { url });
+    return w.__TAURI_INTERNALS__.invoke<string>('native_fetch_text', { url, apiRoute });
   }
   throw new Error('桌面端原生请求通道未就绪');
 }
@@ -293,7 +293,7 @@ function redactDiagnostic(raw: string): string {
     .slice(0, 180);
 }
 
-async function readClientText(url: string, signal?: AbortSignal): Promise<string> {
+async function readClientText(url: string, signal?: AbortSignal, apiRoute: VodSource['apiRoute'] = 'auto'): Promise<string> {
   if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -313,7 +313,7 @@ async function readClientText(url: string, signal?: AbortSignal): Promise<string
     let text: string;
     if (isTauriRuntime()) {
       try {
-        text = await Promise.race([tauriNativeGetText(url), stopped]);
+        text = await Promise.race([tauriNativeGetText(url, apiRoute), stopped]);
       } catch (nativeErr) {
         if (nativeErr instanceof DOMException && nativeErr.name === 'AbortError') {
           throw nativeErr;
@@ -326,7 +326,7 @@ async function readClientText(url: string, signal?: AbortSignal): Promise<string
             .split('；')
             .filter(Boolean)
             .every((part) => /:超时(\(\d+ms\))?$/.test(part));
-        if (!allTimedOut) {
+        if (!allTimedOut && apiRoute === 'auto') {
           // Fallback: try Chromium WebView2 fetch briefly (2.5s cap) in case WinHTTP/PAC
           // or Cloudflare TLS fingerprint succeeds where Rust failed.
           try {
@@ -393,7 +393,7 @@ async function fetchJsonViaSource(
   targetUrl: string,
   signal?: AbortSignal
 ): Promise<MacCmsApiPayload> {
-  if (isPackagedRuntime()) return parseMacCmsJsonText(await readClientText(targetUrl, signal));
+  if (isPackagedRuntime()) return parseMacCmsJsonText(await readClientText(targetUrl, signal, source.apiRoute));
 
   const proxyUrl = `/api/proxy/vod?url=${encodeURIComponent(targetUrl)}`;
 
@@ -450,7 +450,7 @@ export async function probeVodSource(source: VodSource): Promise<ProbeResult> {
 
     // Packaged desktop/mobile apps probe directly without hitting non-existent /api/probe
     if (isPackagedRuntime()) {
-      const text = await readClientText(testUrl);
+      const text = await readClientText(testUrl, undefined, source.apiRoute);
       const latencyMs = Math.round(performance.now() - start);
       const trimmed = text.replace(/^\uFEFF/, '').trim();
       let detectedFormat: ProbeResult['detectedFormat'] = 'unknown';
@@ -472,6 +472,7 @@ export async function probeVodSource(source: VodSource): Promise<ProbeResult> {
       if (source.type === 'maccms' && detectedFormat !== 'maccms-json') {
         throw new Error('接口未返回 MacCMS 片单');
       }
+      clearSourceFailure(source);
       return {
         ok: true,
         status: 200,
@@ -499,22 +500,25 @@ export async function probeVodSource(source: VodSource): Promise<ProbeResult> {
   }
 }
 
-// 仅在内存中短时复用成功片单及失败域名，离开片库后仍可命中；刷新后旧请求不能重新填充缓存。
+// 仅在内存中短时复用成功片单及失败片库请求，离开片库后仍可命中；刷新后旧请求不能重新填充缓存。
 const catalogPages = new Map<string, { expires: number; page: RemoteCatalogPage }>();
-const recentFailedHosts = new Map<string, { expires: number; message: string }>();
+const catalogFailures = new Map<string, { expires: number; message: string }>();
 let catalogGeneration = 0;
 export function clearCatalogPageCache() {
   catalogGeneration++;
   catalogPages.clear();
-  recentFailedHosts.clear();
+  catalogFailures.clear();
+  sourceCategoryCache.clear();
+  sourceUnfilteredTotalCache.clear();
+  sourceFilterSupportCache.clear();
 }
 
-function getSourceHostKey(url: string): string | null {
-  try {
-    return new URL(url).hostname.toLowerCase();
-  } catch {
-    return null;
-  }
+function sourceNetworkKey(source: VodSource): string {
+  return JSON.stringify([source.id, source.url, source.useProxy, source.apiRoute ?? 'auto']);
+}
+
+export function clearSourceFailure(source: VodSource) {
+  catalogFailures.delete(sourceNetworkKey(source));
 }
 
 export async function fetchRemoteCatalog(
@@ -522,6 +526,7 @@ export async function fetchRemoteCatalog(
   options: {
     page?: number;
     typeId?: string;
+    fresh?: boolean;
     keyword?: string;
     year?: string;
     area?: string;
@@ -566,36 +571,38 @@ export async function fetchRemoteCatalog(
   if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
   const targetUrl = buildVodApiUrl(source.url, params);
   const cacheKey = !options.keyword && isPackagedRuntime()
-    ? JSON.stringify([source.id, source.name, source.useProxy, targetUrl]) : '';
+    ? JSON.stringify([sourceNetworkKey(source), source.name, targetUrl]) : '';
   const generation = catalogGeneration;
   if (cacheKey) {
     const hit = catalogPages.get(cacheKey);
-    if (hit && hit.expires > Date.now()) return hit.page;
+    if (!options.fresh && hit && hit.expires > Date.now()) return hit.page;
     catalogPages.delete(cacheKey);
   }
-  const hostKey = isPackagedRuntime() ? getSourceHostKey(targetUrl) : null;
-  if (hostKey) {
-    const failed = recentFailedHosts.get(hostKey);
+  // Only throttle repeated unfiltered feed requests. Searches and filters are independent.
+  const feedKey = cacheKey && !options.typeId && !options.area && !options.year && !options.lang
+    ? sourceNetworkKey(source) : null;
+  if (feedKey && !options.fresh) {
+    const failed = catalogFailures.get(feedKey);
     if (failed && failed.expires > Date.now()) {
       throw new Error(failed.message);
     }
-    recentFailedHosts.delete(hostKey);
+    catalogFailures.delete(feedKey);
   }
   let payload: MacCmsApiPayload;
   try {
     payload = await fetchJsonViaSource(source, targetUrl, signal);
-    if (hostKey) recentFailedHosts.delete(hostKey);
+    if (generation === catalogGeneration && !signal?.aborted) clearSourceFailure(source);
   } catch (err) {
     if (
-      hostKey &&
+      feedKey &&
       generation === catalogGeneration &&
       !(err instanceof DOMException && err.name === 'AbortError') &&
       !signal?.aborted
     ) {
       const message = err instanceof Error ? err.message : '源连接失败';
-      recentFailedHosts.set(hostKey, { expires: Date.now() + 60_000, message });
-      if (recentFailedHosts.size > 64) {
-        recentFailedHosts.delete(recentFailedHosts.keys().next().value!);
+      catalogFailures.set(feedKey, { expires: Date.now() + 15_000, message });
+      if (catalogFailures.size > 64) {
+        catalogFailures.delete(catalogFailures.keys().next().value!);
       }
     }
     throw err;

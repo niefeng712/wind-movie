@@ -79,3 +79,29 @@ for (const platform of ['windows', 'macos', 'android', 'ios']) {
         assert.ok(urls.length >= 5 && urls.every(url => url.startsWith(source.url)));
     });
 }
+
+import { probePlayback } from '../src/services/mediaProbe';
+
+test('安卓播放检测跟随相对地址并区分分片失败和接口成功', async t => {
+  const old = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', {configurable:true, value:{
+    location:new URL('https://localhost'), Capacitor:{ isNativePlatform:() => true }
+  }});
+  t.after(() => {
+    if (old) Object.defineProperty(globalThis,'window',old);
+    else Reflect.deleteProperty(globalThis,'window');
+  });
+  let status = 403;
+  t.mock.method(globalThis,'fetch',async (url:string) => {
+    if (url.includes('/api.php/')) return new Response(JSON.stringify({list:[{
+      vod_id:1, vod_name:'样本', vod_play_url:'https://media.invalid/master.m3u8'
+    }]}));
+    if (url.endsWith('master.m3u8')) return new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nv/index.m3u8');
+    if (url.endsWith('v/index.m3u8')) return new Response('#EXTM3U\n#EXTINF:6,\nseg.ts?sig=demo');
+    assert.equal(url,'https://media.invalid/v/seg.ts?sig=demo');
+    return new Response('TS bytes',{status});
+  });
+  assert.match(await probePlayback(source), /分片.*403/);
+  status=200;
+  assert.match(await probePlayback(source), /首个分片可读取/);
+});

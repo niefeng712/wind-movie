@@ -384,7 +384,7 @@ export function PlayerView({
         manifestLoadingTimeOut: autoRoute ? 18000 : 10000,
         ...(autoRoute ? { levelLoadingTimeOut: 18000 } : {}),
         manifestLoadingMaxRetry: 1,
-        fragLoadingTimeOut: 12000,
+        fragLoadingTimeOut: autoRoute ? 26000 : 18000,
         fragLoadingMaxRetry: 2,
         ...(settings.blockAds !== false
           ? {

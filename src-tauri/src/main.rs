@@ -73,19 +73,19 @@ fn invalidate_proxy_client() {
 }
 
 fn proxy_client(refresh: bool) -> Result<reqwest::Client, String> {
-    // Follow system proxy when ON and go direct when OFF with a warm 30s pool;
+    // Follow system proxy when ON and go direct when OFF with a warm 5s pool;
     // invalidated immediately on connect-refused/timeout so proxy toggles recover right away.
     let mut slot = proxy_client_slot()
         .lock()
         .map_err(|_| "请求客户端不可用".to_string())?;
     if !refresh {
         if let Some((created_at, client)) = slot.as_ref() {
-            if created_at.elapsed() < Duration::from_secs(30) {
+            if created_at.elapsed() < Duration::from_secs(5) {
                 return Ok(client.clone());
             }
         }
     }
-    let client = build_client_with_options(false, 10, 6, false, true, false)?;
+    let client = build_client_with_options(false, 14, 10, false, true, false)?;
     *slot = Some((std::time::Instant::now(), client.clone()));
     Ok(client)
 }
@@ -93,14 +93,14 @@ fn proxy_client(refresh: bool) -> Result<reqwest::Client, String> {
 fn direct_ipv4_client() -> Result<reqwest::Client, String> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     CLIENT
-        .get_or_init(|| build_client_with_options(true, 10, 6, false, true, true))
+        .get_or_init(|| build_client_with_options(true, 14, 10, false, true, true))
         .clone()
 }
 
 fn native_tls_direct_client() -> Result<reqwest::Client, String> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     CLIENT
-        .get_or_init(|| build_client_with_options(true, 10, 6, true, true, false))
+        .get_or_init(|| build_client_with_options(true, 14, 10, true, true, false))
         .clone()
 }
 
@@ -136,7 +136,7 @@ impl FetchRoute {
 }
 
 fn ordered_fetch_routes(preferred: Option<FetchRoute>) -> Vec<FetchRoute> {
-    // 1. System default (proxy when ON, direct when OFF) — 12s/12s HTTP/1.1 no-Referer
+    // 1. System default (proxy when ON, direct when OFF) — 10s connect / 14s total HTTP/1.1 no-Referer
     // 2. Direct OS native TLS (Schannel) HTTP/1.1 — bypasses stale proxy & rustls blocks
     // 3. Direct IPv4-only rustls HTTP/1.1 — bypasses broken IPv6 AAAA on direct broadband
     const DEFAULT: [FetchRoute; 3] = [
@@ -154,6 +154,14 @@ fn ordered_fetch_routes(preferred: Option<FetchRoute>) -> Vec<FetchRoute> {
         }
     }
     order
+}
+
+fn api_routes(mode: &str, preferred: Option<FetchRoute>) -> Vec<FetchRoute> {
+    match mode {
+        "direct" => vec![FetchRoute::DirectNativeTls, FetchRoute::DirectIpv4Rustls],
+        "system" => vec![FetchRoute::SystemDefault],
+        _ => ordered_fetch_routes(preferred),
+    }
 }
 
 fn host_route_cache(
@@ -283,9 +291,11 @@ async fn send_get(
     client: &reqwest::Client,
     target: &str,
     send_referer: bool,
+    remaining: Duration,
 ) -> Result<String, (bool, String)> {
     let mut req = client
         .get(target)
+        .timeout(remaining.min(Duration::from_secs(14)))
         .header("Accept", "application/json, text/plain, */*")
         .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
 
@@ -323,7 +333,7 @@ async fn send_get(
 }
 
 #[tauri::command]
-async fn native_fetch_text(url: String) -> Result<String, String> {
+async fn native_fetch_text(url: String, api_route: Option<String>) -> Result<String, String> {
     let trimmed = url.trim();
     if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
         return Err("仅支持 http 或 https 协议".to_string());
@@ -333,9 +343,11 @@ async fn native_fetch_text(url: String) -> Result<String, String> {
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
     let preferred = host.as_deref().and_then(get_cached_route);
-    let routes = ordered_fetch_routes(preferred);
+    let mode = api_route.as_deref().unwrap_or("auto");
+    let routes = api_routes(mode, preferred);
+    let preferred = if mode == "auto" { preferred } else { None };
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let deadline = std::time::Instant::now() + Duration::from_secs(34);
     let started_at = std::time::Instant::now();
     let host_label = host.as_deref().unwrap_or("unknown");
     let mut attempts: Vec<String> = Vec::with_capacity(3);
@@ -351,10 +363,11 @@ async fn native_fetch_text(url: String) -> Result<String, String> {
             Err(_) => continue,
         };
         let route_started = std::time::Instant::now();
-        match send_get(&client, trimmed, route.send_referer()).await {
+        let remaining = deadline.saturating_duration_since(route_started);
+        match send_get(&client, trimmed, route.send_referer(), remaining).await {
             Ok(text) => {
                 if let Some(ref h) = host {
-                    set_cached_route(h, route);
+                    if mode == "auto" { set_cached_route(h, route); }
                 }
                 append_app_log(&format!(
                     "[源请求] {host_label} -> {} OK ({}ms)",
@@ -407,6 +420,8 @@ async fn native_fetch_text(url: String) -> Result<String, String> {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    log_network_snapshot();
     if attempts.is_empty() {
         append_app_log(&format!("[源请求] {host_label} -> FAIL 请求客户端初始化失败"));
         return Err("请求客户端初始化失败".to_string());
@@ -623,6 +638,14 @@ async fn send_media_get(
 #[cfg(test)]
 mod media_tests {
     use super::*;
+    #[test]
+    fn explicit_api_routes_ignore_cached_preferences() {
+        use FetchRoute::*;
+        assert_eq!(api_routes("direct", Some(SystemDefault)), vec![DirectNativeTls, DirectIpv4Rustls]);
+        assert_eq!(api_routes("system", Some(DirectNativeTls)), vec![SystemDefault]);
+        assert_eq!(api_routes("auto", Some(DirectIpv4Rustls))[0], DirectIpv4Rustls);
+    }
+
     #[test]
     fn auto_playlists_and_segments_retry_retryable_http_errors() {
         assert!(retry_media_status(403, true));
@@ -992,12 +1015,22 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
         }
     }
 
+    let started = std::time::Instant::now();
     let result = tauri::async_runtime::block_on(fetch_media(
         &target_url,
         range_header.as_deref(),
         MediaRoute::from_query(query),
     ));
 
+    // Log the host and stage only. Media paths and query parameters can contain signatures.
+    let stage = if target_url.split('?').next().unwrap_or("").to_ascii_lowercase().ends_with(".m3u8")
+        || MediaRoute::from_query(query) == MediaRoute::Auto { "播放列表" } else { "分片或密钥" };
+    let log_media = |outcome: &str| {
+        if let Ok(url) = reqwest::Url::parse(&target_url) {
+            append_app_log(&format!("[媒体] {} {stage} {outcome} ({}ms)",
+                url.host_str().unwrap_or("unknown"), started.elapsed().as_millis()));
+        }
+    };
     match result {
         Ok((res, route)) => {
             let trimmed_text = std::str::from_utf8(&res.body)
@@ -1014,6 +1047,7 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
 
             if is_m3u8 {
                 if let Some(text) = trimmed_text {
+                    log_media(&format!("{route:?} HTTP {}", res.status_code));
                     let prefix = route.child_prefix(&proxy_base);
                     let rewritten = rewrite_m3u8_playlist(text, &res.final_url, &prefix);
                     write_http_response(
@@ -1033,6 +1067,9 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
             } else {
                 "upstream"
             };
+            if !matches!(res.status_code, 200 | 206) || lower_ct.contains("text/html") {
+                log_media(&format!("{route:?} {origin} HTTP {}", res.status_code));
+            }
             write_marked_response(
                 &mut stream,
                 res.status_code,
@@ -1044,6 +1081,7 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
             );
         }
         Err(_) => {
+            log_media("连接失败");
             write_marked_response(
                 &mut stream,
                 502,
@@ -1290,6 +1328,9 @@ fn app_log_store() -> &'static std::sync::Mutex<Vec<String>> {
 }
 
 fn append_app_log(msg: &str) {
+    // Concurrent sources must not interleave writes to the same line.
+    static LOG_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _writer = LOG_WRITE.lock().ok();
     let line = format!("[{}] {msg}", format_log_timestamp());
     if let Ok(mut buf) = app_log_store().lock() {
         if buf.len() >= 150 {
@@ -2442,6 +2483,42 @@ fn open_external_url(url: String) -> Result<(), String> {
     }
 }
 
+// Record a best-effort snapshot on startup and after a failed API request.
+// Do not collect proxy addresses, interface names or media URLs.
+#[cfg(target_os = "windows")]
+fn log_network_snapshot() {
+    use std::os::windows::process::CommandExt;
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let Ok(mut last) = LAST.lock() else { return };
+    if last.is_some_and(|at| at.elapsed() < Duration::from_secs(30)) { return; }
+    *last = Some(std::time::Instant::now());
+    std::thread::spawn(|| {
+        let Some(root) = std::env::var_os("SystemRoot") else { return };
+        let ps = std::path::PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let result = std::process::Command::new(ps)
+            .args(["-NoProfile", "-NonInteractive", "-Command", r#"
+                $ErrorActionPreference='Stop'
+                $p=(Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings').ProxyEnable
+                $t=@([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object {
+                    $_.OperationalStatus -eq 'Up' -and $_.Name -match 'throne.*tun'
+                }).Count
+                Write-Output ("{0},{1}" -f [int]($p -eq 1),[int]($t -gt 0))
+            "#])
+            .creation_flags(0x0800_0000)
+            .output();
+        let flags = result.ok().filter(|r| r.status.success())
+            .map(|r| String::from_utf8_lossy(&r.stdout).trim().to_owned());
+        let snapshot = match flags.as_deref() {
+            Some("0,0") => "系统手动代理关，未检测到活动 Throne TUN",
+            Some("0,1") => "系统手动代理关，Throne TUN 开",
+            Some("1,0") => "系统手动代理开，未检测到活动 Throne TUN",
+            Some("1,1") => "系统手动代理开，Throne TUN 开",
+            _ => "状态未知",
+        };
+        append_app_log(&format!("[网络] {snapshot}"));
+    });
+}
+
 fn has_proxy_env_var() -> bool {
     ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]
         .iter()
@@ -2455,6 +2532,8 @@ fn main() {
         if has_proxy_env_var() { "有" } else { "无" },
         app_log_file_path().display()
     ));
+    #[cfg(target_os = "windows")]
+    log_network_snapshot();
     start_local_media_proxy();
     tauri::Builder::default()
         .plugin(

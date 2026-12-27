@@ -17,6 +17,7 @@ import {
 import {
   dedupeMediaItems,
   clearCatalogPageCache,
+  clearSourceFailure,
   fetchAggregatedMacCmsCatalog,
   fetchRemoteCatalog,
   isRealMacCmsSource,
@@ -36,6 +37,7 @@ interface CatalogViewProps {
   history: WatchHistoryItem[];
   onPlay: (item: MediaItem) => void;
   onOpenDetail: (item: MediaItem) => void;
+  active?: boolean;
   onGoSources?: () => void;
 }
 
@@ -80,9 +82,7 @@ interface QueryCacheSnapshot {
   total: number;
   pageCount: number;
   sourceTotals: SourceTotalBreakdown[];
-  failedSources: FailedSourceInfo[];
   categories: { id: string; name: string }[];
-  failedSourceIds: Set<string>;
 }
 
 type PageToken = number | 'ellipsis-left' | 'ellipsis-right';
@@ -170,6 +170,7 @@ export function CatalogView({
   history,
   onPlay,
   onOpenDetail,
+  active = true,
   onGoSources,
 }: CatalogViewProps) {
   const macCmsSources = useMemo(
@@ -260,7 +261,6 @@ export function CatalogView({
   const aggHighestEmittedPageRef = useRef(0);
   const aggLastMatchedChannelRef = useRef(false);
   const aggLastMatchedGenreRef = useRef(false);
-  const failedSourceIdsRef = useRef<Set<string>>(new Set());
   const streamTotalsRef = useRef<Map<string, SourceTotalBreakdown>>(new Map());
 
   const [loading, setLoading] = useState(false);
@@ -310,7 +310,7 @@ export function CatalogView({
     () =>
       JSON.stringify({
         selectedSourceId,
-        sourceKeys: activeSourcesForQuery.map((s) => `${s.id}|${s.url}|${s.useProxy}`),
+        sourceKeys: activeSourcesForQuery.map((s) => `${s.id}|${s.url}|${s.useProxy}|${s.apiRoute ?? 'auto'}`),
         channel,
         genre,
         region,
@@ -352,9 +352,8 @@ export function CatalogView({
     onPartialResult?: (partial: AggregatedCatalogResult) => void
   ) => {
     if (isHomeAggregate) {
-      const candidates = macCmsSources.filter((s) => !failedSourceIdsRef.current.has(s.id));
-      const sourcesToQuery = candidates.length > 0 ? candidates : macCmsSources;
-      return fetchAggregatedMacCmsCatalog(sourcesToQuery, targetPage, signal, {
+      // Keep the page stride stable even while individual sources are cooling down.
+      return fetchAggregatedMacCmsCatalog(macCmsSources, targetPage, signal, {
         channel,
         genre,
         onFirstItems,
@@ -462,10 +461,10 @@ export function CatalogView({
       if (res.failedSources && res.failedSources.length > 0) {
         res.failedSources.forEach((fs) => {
           roundFailed.set(fs.id, fs);
-          failedSourceIdsRef.current.add(fs.id);
         });
       }
 
+      res.sourceTotals.forEach(({ id }) => roundFailed.delete(id));
       if (res.categories.length > 0) latestCategories = res.categories;
       if (res.sourceTotals.length > 0) {
         const merged = new Map<string, SourceTotalBreakdown>();
@@ -543,6 +542,62 @@ export function CatalogView({
     };
   };
 
+  // Recheck only failed feeds. Keep showing the working catalog until a feed recovers.
+  const retryStep = useRef(0);
+  const wasActive = useRef(active);
+  useEffect(() => {
+    const returning = active && !wasActive.current;
+    wasActive.current = active;
+    if (!active || !shouldUseRemote || loading) return;
+    if (!error && !failedSources.length) {
+      retryStep.current = 0;
+      return;
+    }
+    const failed = new Set(failedSources.map(f => f.id));
+    const targets = activeSourcesForQuery.filter(s => error || failed.has(s.id));
+    if (!targets.length) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    let running = false;
+    const schedule = () => {
+      clearTimeout(timer);
+      timer = setTimeout(retry, [15000, 30000, 60000][retryStep.current]);
+    };
+    async function retry() {
+      if (running || controller.signal.aborted) return;
+      clearTimeout(timer);
+      if (document.hidden || navigator.onLine === false) {
+        schedule();
+        return;
+      }
+      running = true;
+      retryStep.current = Math.min(2, retryStep.current + 1);
+      const checks = await Promise.allSettled(targets.map(source => {
+        clearSourceFailure(source);
+        return fetchRemoteCatalog(source, { page: 1, fresh: true }, controller.signal);
+      }));
+      if (controller.signal.aborted) return;
+      running = false;
+      if (checks.some(check => check.status === 'fulfilled' && check.value.items.length > 0)) {
+        queryCacheRef.current.clear();
+        setRefreshTick(t => t + 1);
+      } else {
+        schedule();
+      }
+    }
+    const resume = () => { if (!document.hidden) void retry(); };
+    window.addEventListener('online', resume);
+    document.addEventListener('visibilitychange', resume);
+    if (returning) void retry();
+    else schedule();
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+      window.removeEventListener('online', resume);
+      document.removeEventListener('visibilitychange', resume);
+    };
+  }, [active, shouldUseRemote, activeSourcesForQuery, loading, failedSources, error, queryKey]);
+
   // Foreground fetch effect for active page (instant from cache if preloaded)
   useEffect(() => {
     foregroundAbortRef.current?.abort();
@@ -551,16 +606,14 @@ export function CatalogView({
 
     if (cacheKeyRef.current !== queryKey) {
       // Save current query snapshot before switching so returning to it is instant
-      if (cacheKeyRef.current && pageCacheRef.current.size > 0) {
+      if (cacheKeyRef.current && pageCacheRef.current.size > 0 && !failedSources.length && !error) {
         const existingSnap = queryCacheRef.current.get(cacheKeyRef.current);
         queryCacheRef.current.set(cacheKeyRef.current, {
           pages: new Map(pageCacheRef.current),
           total: remoteTotal,
           pageCount,
           sourceTotals,
-          failedSources,
           categories: remoteCategories.length > 0 ? remoteCategories : (existingSnap?.categories || []),
-          failedSourceIds: new Set(failedSourceIdsRef.current),
         });
         if (queryCacheRef.current.size > 12) {
           queryCacheRef.current.delete(queryCacheRef.current.keys().next().value!);
@@ -570,9 +623,9 @@ export function CatalogView({
       cacheKeyRef.current = queryKey;
       const restored = queryCacheRef.current.get(queryKey);
       if (restored) {
+        queryCacheRef.current.delete(queryKey);
         pageCacheRef.current = new Map(restored.pages);
-        failedSourceIdsRef.current = new Set(restored.failedSourceIds);
-        setFailedSources(restored.failedSources);
+        setFailedSources([]);
         setRemoteTotal(restored.total);
         setPageCount(restored.pageCount);
         setSourceTotals(restored.sourceTotals);
@@ -580,7 +633,6 @@ export function CatalogView({
         syncCachedPages();
       } else {
         pageCacheRef.current = new Map();
-        failedSourceIdsRef.current.clear();
         setFailedSources([]);
         setRemoteTotal(0);
         setPageCount(1);
@@ -792,15 +844,8 @@ export function CatalogView({
           setRemoteTotal(finalItems.length);
         }
         if (res.sourceTotals.length > 0) setSourceTotals(res.sourceTotals);
-        if (res.failedSources && res.failedSources.length > 0) {
-          setFailedSources((prev) => {
-            const merged = new Map<string, FailedSourceInfo>();
-            prev.forEach((p) => merged.set(p.id, p));
-            res.failedSources!.forEach((fs) => merged.set(fs.id, fs));
-            return Array.from(merged.values());
-          });
-        } else if (page === 1) {
-          setFailedSources([]);
+        if (res.sourceTotals.length || res.failedSources?.length) {
+          setFailedSources(res.failedSources ?? []);
         }
         if (res.pageCount > 1 || page === 1) setPageCount(res.pageCount);
       })
@@ -824,7 +869,7 @@ export function CatalogView({
 
   // Sequential background preloader: once current page is ready, preload next pages one by one
   useEffect(() => {
-    if (!shouldUseRemote || activeSourcesForQuery.length === 0 || loading || error) {
+    if (!active || !shouldUseRemote || activeSourcesForQuery.length === 0 || loading || error) {
       setPrefetchingPage(null);
       return;
     }
@@ -946,6 +991,7 @@ export function CatalogView({
       setPrefetchingPage(null);
     };
   }, [
+    active,
     queryKey,
     page,
     loading,
@@ -1039,10 +1085,7 @@ export function CatalogView({
     return map;
   }, [history]);
 
-  const connectedSourceTotals = useMemo(
-    () => sourceTotals.filter((s) => s.total > 0),
-    [sourceTotals]
-  );
+  const connectedSourceTotals = sourceTotals;
 
   const sourceBreakdownText =
     isHomeAggregate && connectedSourceTotals.length > 0
@@ -1271,7 +1314,6 @@ export function CatalogView({
           <button
             type="button"
             onClick={() => {
-              failedSourceIdsRef.current.clear();
               setFailedSources([]);
               queryCacheRef.current.clear();
               clearCatalogPageCache();
@@ -1306,7 +1348,6 @@ export function CatalogView({
             <button
               type="button"
               onClick={() => {
-                failedSourceIdsRef.current.clear();
                 setFailedSources([]);
                 queryCacheRef.current.clear();
                 clearCatalogPageCache();

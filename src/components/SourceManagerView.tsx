@@ -13,6 +13,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
+import { probePlayback } from '../services/mediaProbe';
 import { DEFAULT_GENRES } from '../data/catalog';
 import {
   clearAllLocalData,
@@ -82,7 +83,7 @@ export function SourceManagerView({
   const isDesktopApp = useMemo(() => isTauriRuntime(), []);
 
   // In-app update check state
-  const CURRENT_VERSION = '3.1.7';
+  const CURRENT_VERSION = '3.1.8';
   const [pendingBackup, setPendingBackup] = useState<BackupPayload | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
@@ -357,6 +358,15 @@ export function SourceManagerView({
     window.setTimeout(() => {
       setMessage((prev) => (prev?.text === text ? null : prev));
     }, 3500);
+  };
+
+  const [testingMedia, setTestingMedia] = useState<string | null>(null);
+  const [mediaResults, setMediaResults] = useState<Record<string, string>>({});
+  const testMedia = async (source: VodSource) => {
+    setTestingMedia(source.id);
+    const message = await probePlayback(source);
+    setMediaResults(prev => ({ ...prev, [source.id]: message }));
+    setTestingMedia(null);
   };
 
   const handleProbeOne = async (source: VodSource) => {
@@ -653,15 +663,20 @@ export function SourceManagerView({
           </label>
 
           <div className="flex flex-wrap items-center justify-between gap-3 md:col-span-2">
-            <label className="flex cursor-pointer items-center gap-2 text-xs text-ink-muted">
+            {packagedApp ? (
+              <span className="text-xs text-ink-muted">
+                {isDesktopApp ? '接口网络仅控制片库请求。仅直连仍受系统 TUN 路由影响。' : ''}
+                测播放会读取首页一个样本的播放列表和首个分片，可能消耗流量。
+              </span>
+            ) : <label className="flex cursor-pointer items-center gap-2 text-xs text-ink-muted">
               <input
                 type="checkbox"
                 checked={newProxy}
                 onChange={(e) => setNewProxy(e.target.checked)}
                 className="accent-accent"
               />
-              <span>如遇网页跨域拦截，开启内置跨域中转（非 VPN；打包客户端无需开启）</span>
-            </label>
+              <span>如遇网页跨域拦截，开启内置跨域中转</span>
+            </label>}
 
             <div className="flex items-center gap-2">
               <button
@@ -743,7 +758,7 @@ export function SourceManagerView({
               <th className="px-4 py-3 font-medium">启用</th>
               <th className="px-4 py-3 font-medium">源名称与地址</th>
               <th className="px-4 py-3 font-medium">类型</th>
-              <th className="px-4 py-3 font-medium">跨域中转</th>
+              <th className="px-4 py-3 font-medium">{packagedApp ? '接口网络' : '跨域中转'}</th>
               <th className="px-4 py-3 font-medium">最近测速</th>
               <th className="px-4 py-3 text-right font-medium">操作</th>
             </tr>
@@ -783,8 +798,22 @@ export function SourceManagerView({
                   <td className="whitespace-nowrap px-4 py-4">
                     {src.type === 'builtin' ? (
                       <span className="text-ink-subtle">本地</span>
+                    ) : isDesktopApp && src.type === 'maccms' ? (
+                      <select className="rounded border border-hairline bg-canvas p-1"
+                        aria-label={src.name + '接口网络'} value={src.apiRoute ?? 'auto'}
+                        disabled={testingMedia === src.id || probingId === src.id || probingAll}
+                        onChange={e => {
+                          const apiRoute = e.target.value as VodSource['apiRoute'];
+                          setMediaResults(prev => ({ ...prev, [src.id]: '' }));
+                          onUpdateSources(prev => prev.map(s => s.id === src.id
+                            ? { ...s, apiRoute, lastProbe: undefined } : s));
+                        }}>
+                        <option value="auto">自动</option>
+                        <option value="direct">仅直连</option>
+                        <option value="system">跟随系统</option>
+                      </select>
                     ) : packagedApp ? (
-                      <span className="text-emerald-600 dark:text-emerald-400">原生直连</span>
+                      <span className="text-emerald-600 dark:text-emerald-400">跟随系统</span>
                     ) : (
                       <button
                         type="button"
@@ -803,11 +832,14 @@ export function SourceManagerView({
                     )}
                   </td>
                   <td className="whitespace-nowrap px-4 py-4 font-mono tabular-nums">
+                    {mediaResults[src.id] && (
+                      <div className="max-w-52 whitespace-normal text-xs">{mediaResults[src.id]}</div>
+                    )}
                     {!probe ? (
                       <span className="text-ink-subtle">未测试</span>
                     ) : probe.ok ? (
                       <span className="text-emerald-600 dark:text-emerald-400">
-                        正常 · {probe.latencyMs}ms
+                        接口正常 · {probe.latencyMs}ms
                       </span>
                     ) : (
                       <span className="text-rose-600 dark:text-rose-400" title={probe.error}>
@@ -824,6 +856,14 @@ export function SourceManagerView({
                         className="cursor-pointer rounded border border-hairline bg-canvas px-2.5 py-1 text-[11px] font-medium text-ink hover:bg-surface-hover disabled:opacity-50"
                       >
                         {probingId === src.id ? '测速中' : '测速'}
+                      </button>
+                      <button
+                        type="button"
+                        hidden={!packagedApp || src.type !== 'maccms'}
+                        disabled={testingMedia !== null}
+                        className="cursor-pointer rounded border border-hairline px-2 py-1 text-xs disabled:opacity-50"
+                        onClick={() => void testMedia(src)}>
+                        {testingMedia === src.id ? '检测中' : '测播放'}
                       </button>
                       <button
                         type="button"
