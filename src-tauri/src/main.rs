@@ -242,6 +242,7 @@ fn format_reqwest_error(err: &reqwest::Error) -> String {
     let chain = format_error_chain(err);
     let lower = chain.to_ascii_lowercase();
     if err.is_timeout() || lower.contains("timed out") {
+        if err.is_connect() { return "建立连接超时".to_string(); }
         return "超时".to_string();
     }
     if lower.contains("dns") || lower.contains("failed to lookup") || lower.contains("no such host") || lower.contains("resolve") {
@@ -262,8 +263,11 @@ fn format_reqwest_error(err: &reqwest::Error) -> String {
     if lower.contains("unexpected eof") || lower.contains("early eof") {
         return "连接意外断开(EOF)".to_string();
     }
-    if lower.contains("certificate") || lower.contains("tls") || lower.contains("ssl") || lower.contains("handshake") {
-        return "TLS握手/证书失败".to_string();
+    if lower.contains("certificate") || lower.contains("certinvalid") {
+        return "证书校验失败".to_string();
+    }
+    if lower.contains("tls") || lower.contains("ssl") || lower.contains("handshake") {
+        return "TLS握手失败".to_string();
     }
     if lower.contains("decode") || lower.contains("decompress") {
         return "响应解压失败".to_string();
@@ -346,8 +350,33 @@ fn log_webview_result(url: String, ok: bool) {
     }
 }
 
+type FeedCancels = std::sync::Mutex<std::collections::HashMap<String, tokio::sync::oneshot::Sender<()>>>;
+
 #[tauri::command]
-async fn native_fetch_text(url: String, api_route: Option<String>) -> Result<String, String> {
+fn cancel_feed(request_id: String, cancels: tauri::State<'_, FeedCancels>) {
+    if let Ok(mut map) = cancels.lock() {
+        if let Some(sender) = map.remove(&request_id) {
+            let _ = sender.send(());
+        }
+    }
+}
+
+#[tauri::command]
+async fn native_fetch_text(url: String, api_route: Option<String>, request_id: String,
+    cancels: tauri::State<'_, FeedCancels>) -> Result<String, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    cancels.lock().map_err(|_| "请求状态不可用")?.insert(request_id.clone(), tx);
+    let result = tokio::select! {
+        _ = rx => Err("已取消".to_string()),
+        response = fetch_feed(url, api_route) => response,
+    };
+    if let Ok(mut map) = cancels.lock() {
+        map.remove(&request_id);
+    }
+    result
+}
+
+async fn fetch_feed(url: String, api_route: Option<String>) -> Result<String, String> {
     let trimmed = url.trim();
     if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
         return Err("仅支持 http 或 https 协议".to_string());
@@ -361,7 +390,7 @@ async fn native_fetch_text(url: String, api_route: Option<String>) -> Result<Str
     let routes = api_routes(mode, preferred);
     let preferred = if mode == "auto" { preferred } else { None };
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(34);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
     let started_at = std::time::Instant::now();
     let host_label = host.as_deref().unwrap_or("unknown");
     let mut attempts: Vec<String> = Vec::with_capacity(3);
@@ -379,7 +408,7 @@ async fn native_fetch_text(url: String, api_route: Option<String>) -> Result<Str
         let route_started = std::time::Instant::now();
         // Reserve time for every remaining transport, even if the first one stalls.
         let remaining = deadline.saturating_duration_since(route_started)
-            .saturating_sub(Duration::from_secs(5 * (count - idx - 1) as u64));
+            .saturating_sub(Duration::from_secs(2 * (count - idx - 1) as u64));
         match send_get(&client, trimmed, route.send_referer(), remaining).await {
             Ok(text) => {
                 if let Some(ref h) = host {
@@ -394,7 +423,7 @@ async fn native_fetch_text(url: String, api_route: Option<String>) -> Result<Str
             }
             Err((retryable, err)) => {
                 if route == FetchRoute::SystemDefault
-                    && matches!(err.as_str(), "连接被拒绝" | "超时")
+                    && matches!(err.as_str(), "连接被拒绝" | "超时" | "建立连接超时")
                 {
                     // Proxy may have just been turned ON/OFF; drop the cached client immediately.
                     invalidate_proxy_client();
@@ -643,6 +672,14 @@ async fn send_media_get(
 #[cfg(test)]
 mod media_tests {
     use super::*;
+    #[test]
+    fn update_resume_requires_matching_range_and_size() {
+        assert!(valid_update_range(Some("bytes 10-99/100"), 10, Some(100), Some(90)));
+        assert!(!valid_update_range(Some("bytes 0-99/100"), 10, Some(100), Some(90)));
+        assert!(!valid_update_range(Some("bytes 10-99/100"), 10, Some(100), Some(89)));
+        assert!(!valid_update_range(None, 10, Some(100), None));
+    }
+
     #[test]
     fn explicit_api_routes_ignore_cached_preferences() {
         use FetchRoute::*;
@@ -1741,14 +1778,26 @@ fn ensure_dir_writable(exe_path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+fn valid_update_range(range: Option<&str>, offset: u64, expected: Option<u64>, size: Option<u64>) -> bool {
+    let Some(len) = expected else { return false };
+    if offset == 0 || offset >= len || size.is_some_and(|n| n != len - offset) {
+        return false;
+    }
+    let exact = format!("bytes {offset}-{}/{len}", len - 1);
+    range == Some(exact.as_str())
+}
+
 #[cfg(target_os = "windows")]
 async fn download_update_file(url: &reqwest::Url, dest: &std::path::Path) -> Result<u64, String> {
     let mut errors: Vec<String> = Vec::with_capacity(4);
-    for (idx, (label, disable_proxy, native_tls, http1_only)) in UPDATE_ROUTES.iter().enumerate() {
-        let _ = std::fs::remove_file(dest);
+    let mut offset = 0u64;
+    let mut expected = None;
+    // Only resume inside this update, for the same immutable release asset.
+    for (idx, route_idx) in [3usize, 0, 1, 2].into_iter().enumerate() {
+        let (label, disable_proxy, native_tls, http1_only) = &UPDATE_ROUTES[route_idx];
         set_update_download_metrics(
-            0,
-            None,
+            offset,
+            expected,
             0,
             format!("正在连接下载服务器（方式 {}/4：{label}）…", idx + 1),
             Some(format!("开始下载（方式 {}/4：{label}）…", idx + 1)),
@@ -1758,8 +1807,8 @@ async fn download_update_file(url: &reqwest::Url, dest: &std::path::Path) -> Res
             *native_tls,
             *http1_only,
             5,
-            10,
-            60,
+            7,
+            if idx == 3 { 300 } else { 90 },
         ) {
             Ok(c) => c,
             Err(e) => {
@@ -1769,7 +1818,11 @@ async fn download_update_file(url: &reqwest::Url, dest: &std::path::Path) -> Res
             }
         };
 
-        let mut resp = match client.get(url.clone()).send().await {
+        let mut request = client.get(url.clone()).header("Accept-Encoding", "identity");
+        if offset > 0 {
+            request = request.header("Range", format!("bytes={offset}-"));
+        }
+        let mut resp = match request.send().await {
             Ok(r) => r,
             Err(e) => {
                 let reason = format_reqwest_error(&e);
@@ -1780,6 +1833,12 @@ async fn download_update_file(url: &reqwest::Url, dest: &std::path::Path) -> Res
         };
 
         let status = resp.status();
+        if offset > 0 && status.as_u16() == 416 {
+            offset = 0;
+            expected = None;
+            errors.push(format!("{label}:无法续传"));
+            continue;
+        }
         if !status.is_success() {
             let reason = format!("HTTP {}", status.as_u16());
             errors.push(format!("{label}:{reason}"));
@@ -1790,7 +1849,23 @@ async fn download_update_file(url: &reqwest::Url, dest: &std::path::Path) -> Res
             continue;
         }
 
-        let total_len = resp.content_length();
+        if status.as_u16() == 206 {
+            let range = resp.headers().get("content-range").and_then(|v| v.to_str().ok());
+            if !valid_update_range(range, offset, expected, resp.content_length()) {
+                errors.push(format!("{label}:续传范围不符"));
+                offset = 0;
+                expected = None;
+                continue;
+            }
+            append_update_info_log(format!("{label}从 {} 续传", format_bytes(offset)));
+        } else if status.as_u16() == 200 {
+            offset = 0;
+            expected = resp.content_length();
+        } else {
+            errors.push(format!("{label}:非预期更新响应"));
+            continue;
+        }
+        let total_len = expected;
         if let Some(len) = total_len {
             if len > MAX_UPDATE_BYTES {
                 return Err("更新包体积超出安全限制".to_string());
@@ -1800,12 +1875,15 @@ async fn download_update_file(url: &reqwest::Url, dest: &std::path::Path) -> Res
             append_update_info_log(format!("{label}已连接，开始接收数据…"));
         }
 
-        let mut file =
-            std::fs::File::create(dest).map_err(|e| format!("创建临时文件失败: {e}"))?;
+        let mut file = if offset > 0 {
+            std::fs::OpenOptions::new().append(true).open(dest)
+        } else {
+            std::fs::File::create(dest)
+        }.map_err(|e| format!("创建临时文件失败: {e}"))?;
         let attempt_started = std::time::Instant::now();
         let mut last_ui_tick = std::time::Instant::now();
         let mut last_milestone: u8 = 0;
-        let mut total: u64 = 0;
+        let mut total: u64 = offset;
         let mut chunk_err: Option<String> = None;
 
         loop {
@@ -1823,13 +1901,13 @@ async fn download_update_file(url: &reqwest::Url, dest: &std::path::Path) -> Res
                         return Err(format!("写入临时文件失败: {e}"));
                     }
                     let elapsed = attempt_started.elapsed().as_secs_f64().max(0.05);
-                    let speed_bps = (total as f64 / elapsed) as u64;
+                    let speed_bps = ((total - offset) as f64 / elapsed) as u64;
                     if idx + 1 < UPDATE_ROUTES.len()
-                        && elapsed >= 4.0
-                        && total < 1_048_576
-                        && speed_bps < 40 * 1024
+                        && elapsed >= 6.0
+                        && speed_bps < 128 * 1024
+                        && total_len.map_or(true, |len| len.saturating_sub(total) > 512 * 1024)
                     {
-                        chunk_err = Some(format!("下载过慢({})", format_bytes(speed_bps)));
+                        chunk_err = Some(format!("下载过慢({}/s)", format_bytes(speed_bps)));
                         break;
                     }
                     let milestone = match total_len {
@@ -1875,9 +1953,12 @@ async fn download_update_file(url: &reqwest::Url, dest: &std::path::Path) -> Res
             }
         }
 
+        if expected.is_some_and(|len| total != len) && chunk_err.is_none() {
+            chunk_err = Some("下载长度不符".to_string());
+        }
         if let Some(reason) = chunk_err {
             drop(file);
-            let _ = std::fs::remove_file(dest);
+            offset = if expected.is_some_and(|len| total < len) { total } else { 0 };
             errors.push(format!("{label}:下载中断({reason})"));
             append_update_info_log(format!("{label}下载中断：{reason}，准备切换下一种方式…"));
             continue;
@@ -1891,6 +1972,8 @@ async fn download_update_file(url: &reqwest::Url, dest: &std::path::Path) -> Res
         drop(file);
 
         if total < MIN_UPDATE_BYTES {
+            offset = 0;
+            expected = None;
             let _ = std::fs::remove_file(dest);
             errors.push(format!("{label}:文件不完整({})", format_bytes(total)));
             append_update_info_log(format!(
@@ -1901,7 +1984,7 @@ async fn download_update_file(url: &reqwest::Url, dest: &std::path::Path) -> Res
         }
 
         let elapsed = attempt_started.elapsed().as_secs_f64().max(0.05);
-        let speed_bps = (total as f64 / elapsed) as u64;
+        let speed_bps = ((total - offset) as f64 / elapsed) as u64;
         set_update_download_metrics(
             total,
             Some(total),
@@ -2548,7 +2631,9 @@ fn main() {
                 .pubkey(option_env!("WIND_UPDATER_PUBLIC_KEY").unwrap_or("").trim())
                 .build(),
         )
+        .manage(FeedCancels::default())
         .invoke_handler(tauri::generate_handler![
+            cancel_feed,
             native_fetch_text,
             log_webview_result,
             get_local_media_proxy_base,

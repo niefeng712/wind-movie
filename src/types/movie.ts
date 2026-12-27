@@ -49,6 +49,7 @@ export interface ProbeResult {
   ok: boolean;
   status: number;
   latencyMs: number;
+  endpoint?: string;
   detectedFormat?: string;
   itemCount?: number;
   error?: string;

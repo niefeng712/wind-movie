@@ -27,6 +27,7 @@ import {
   isPackagedRuntime,
   isTauriRuntime,
   parseSourceImportDetailed,
+  clearCatalogPageCache,
   probeVodSource,
   tauriOpenExternalUrl,
 } from '../services/vodAdapter';
@@ -83,7 +84,7 @@ export function SourceManagerView({
   const isDesktopApp = useMemo(() => isTauriRuntime(), []);
 
   // In-app update check state
-  const CURRENT_VERSION = '3.1.9';
+  const CURRENT_VERSION = '3.2.0';
   const [pendingBackup, setPendingBackup] = useState<BackupPayload | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
@@ -386,12 +387,15 @@ export function SourceManagerView({
   const handleProbeAll = async () => {
     setProbingAll(true);
     const targets = sources.filter((s) => s.enabled);
-    for (const target of targets) {
-      const result = await probeVodSource(target);
-      onUpdateSources((prev) =>
-        prev.map((s) => (s.id === target.id ? { ...s, lastProbe: result } : s))
-      );
-    }
+    const results = new Map<string, Awaited<ReturnType<typeof probeVodSource>>>();
+    let cursor = 0;
+    await Promise.all(Array.from({length: Math.min(4, targets.length)}, async () => {
+      while (cursor < targets.length) {
+        const target = targets[cursor++];
+        results.set(target.id, await probeVodSource(target));
+      }
+    }));
+    onUpdateSources(prev => prev.map(s => results.has(s.id) ? { ...s, lastProbe: results.get(s.id) } : s));
     setProbingAll(false);
     flash('ok', '已完成全部已启用源的连通性测速');
   };
@@ -790,30 +794,51 @@ export function SourceManagerView({
                     </p>
                     {packagedApp && src.type === 'maccms' && (
                       <details className="mt-1 text-xs">
-                        <summary className="cursor-pointer">备用接口（{src.backupUrls?.length ?? 0}）</summary>
+                        <summary className="cursor-pointer">编辑主接口 · 备用接口（{src.backupUrls?.length ?? 0}）</summary>
                         <form onSubmit={e => {
                           e.preventDefault();
                           const input = e.currentTarget.elements.namedItem('backups') as HTMLTextAreaElement;
+                          const main = e.currentTarget.elements.namedItem('primary') as HTMLInputElement;
+                          const url = main.value.trim();
+                          try {
+                            const parsed = new URL(url);
+                            if (!['https:', 'http:'].includes(parsed.protocol) || parsed.username || parsed.password)
+                              throw new Error();
+                          } catch {
+                            main.setCustomValidity('请输入 HTTP 或 HTTPS 接口，不含用户名和密码');
+                            main.reportValidity();
+                            return;
+                          }
                           const urls = [...new Set(input.value.split(/\s+/).filter(Boolean))];
                           if (urls.length > 2 || urls.some(u => {
                             try {
                               const parsed = new URL(u);
-                              return parsed.protocol !== 'https:' || !!parsed.username || !!parsed.password || u === src.url;
+                              return parsed.protocol !== 'https:' || !!parsed.username || !!parsed.password || u === url;
                             } catch { return true; }
                           })) {
                             input.setCustomValidity('最多填写两个不同于主接口的 HTTPS 地址，不含用户名和密码');
                             input.reportValidity();
                             return;
                           }
+                          clearCatalogPageCache();
+                          setMediaResults(prev => ({ ...prev, [src.id]: '' }));
                           onUpdateSources(prev => prev.map(s => s.id === src.id
-                            ? { ...s, backupUrls: urls, lastProbe: undefined } : s));
+                            ? { ...s, url, backupUrls: urls, lastProbe: undefined } : s));
+                          flash('ok', '接口已保存，原收藏和历史已保留');
                           e.currentTarget.closest('details')?.removeAttribute('open');
                         }}>
+                          <label>主接口（只替换同一资源的地址）
+                            <input name="primary" type="url" required defaultValue={src.url}
+                              onInput={e => {
+                                e.currentTarget.setCustomValidity('');
+                                (e.currentTarget.form?.elements.namedItem('backups') as HTMLTextAreaElement)?.setCustomValidity('');
+                              }} className="my-1 w-full bg-canvas p-1" />
+                          </label>
                           <textarea name="backups" aria-label={src.name + '备用接口'}
                             className="w-full bg-canvas" rows={2} placeholder="仅填可信的同源镜像，每行一个 HTTPS 地址"
                             defaultValue={src.backupUrls?.join('\n') ?? ''}
                             onInput={e => e.currentTarget.setCustomValidity('')} />
-                          <button type="submit">保存备用接口</button>
+                          <button type="submit" disabled={probingAll || probingId === src.id || testingMedia === src.id}>保存接口</button>
                         </form>
                       </details>
                     )}
@@ -868,10 +893,11 @@ export function SourceManagerView({
                       <span className="text-ink-subtle">未测试</span>
                     ) : probe.ok ? (
                       <span className="text-emerald-600 dark:text-emerald-400">
-                        接口正常 · {probe.latencyMs}ms
+                        {probe.itemCount === 0 ? '接口可达 · 片单为空' : '接口正常'} · {probe.latencyMs}ms
+                        {probe.endpoint && <span className="block text-xs">{probe.endpoint}</span>}
                       </span>
                     ) : (
-                      <span className="text-rose-600 dark:text-rose-400" title={probe.error}>
+                      <span className="block max-w-64 whitespace-normal break-words text-rose-600 dark:text-rose-400" title={probe.error}>
                         失败 · {probe.error || `HTTP ${probe.status}`}
                       </span>
                     )}

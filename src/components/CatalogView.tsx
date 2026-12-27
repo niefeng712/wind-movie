@@ -544,6 +544,28 @@ export function CatalogView({
 
   // Recheck only failed feeds. Keep showing the working catalog until a feed recovers.
   const retryStep = useRef(0);
+  useEffect(() => {
+    const recover = () => {
+      retryStep.current = 0;
+      clearCatalogPageCache();
+      queryCacheRef.current.clear();
+      setRefreshTick(t => t + 1);
+    };
+    const connection = (navigator as Navigator & { connection?: EventTarget & {type?: string} }).connection;
+    let previous = connection?.type;
+    const changed = () => {
+      if (previous === connection?.type) return;
+      previous = connection?.type;
+      if (navigator.onLine !== false) recover();
+    };
+    window.addEventListener('online', recover);
+    connection?.addEventListener('change', changed);
+    return () => {
+      window.removeEventListener('online', recover);
+      connection?.removeEventListener('change', changed);
+    };
+  }, []);
+
   const wasActive = useRef(active);
   useEffect(() => {
     const returning = active && !wasActive.current;
@@ -561,7 +583,7 @@ export function CatalogView({
     let running = false;
     const schedule = () => {
       clearTimeout(timer);
-      timer = setTimeout(retry, [15000, 30000, 60000][retryStep.current]);
+      timer = setTimeout(retry, [15000, 30000, 60000, 120000, 300000][retryStep.current]);
     };
     async function retry() {
       if (running || controller.signal.aborted) return;
@@ -571,7 +593,7 @@ export function CatalogView({
         return;
       }
       running = true;
-      retryStep.current = Math.min(2, retryStep.current + 1);
+      retryStep.current = Math.min(4, retryStep.current + 1);
       const checks = await Promise.allSettled(targets.map(source => {
         clearSourceFailure(source);
         return fetchRemoteCatalog(source, { page: 1, fresh: true }, controller.signal);
@@ -586,14 +608,12 @@ export function CatalogView({
       }
     }
     const resume = () => { if (!document.hidden) void retry(); };
-    window.addEventListener('online', resume);
     document.addEventListener('visibilitychange', resume);
     if (returning) void retry();
     else schedule();
     return () => {
       clearTimeout(timer);
       controller.abort();
-      window.removeEventListener('online', resume);
       document.removeEventListener('visibilitychange', resume);
     };
   }, [active, shouldUseRemote, activeSourcesForQuery, loading, failedSources, error, queryKey]);

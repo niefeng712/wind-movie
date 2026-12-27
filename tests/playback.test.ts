@@ -60,7 +60,7 @@ for (const platform of ['windows', 'macos', 'android', 'ios']) {
             configurable: true, value: {
                 location: new URL('https://localhost'),
                 Capacitor: { isNativePlatform: () => !desktop },
-                __TAURI_INTERNALS__: desktop ? { invoke: async (cmd: string, { url }: { url: string }) => { if (cmd === "log_webview_result") { assert.equal(url, new URL(source.url).origin); return; } urls.push(url); if (status !== 200) throw `HTTP ${status}`; return body; } } : undefined
+                __TAURI_INTERNALS__: desktop ? { invoke: async (cmd: string, { url }: { url: string }) => { if (cmd === "cancel_feed") { assert.equal(url, undefined); return; } if (cmd === "log_webview_result") { assert.equal(url, new URL(source.url).origin); return; } urls.push(url); if (status !== 200) throw `HTTP ${status}`; return body; } } : undefined
             }
         });
         t.after(() => { if (previous) Object.defineProperty(globalThis, 'window', previous); else Reflect.deleteProperty(globalThis, 'window'); });
@@ -131,6 +131,8 @@ test('仅直连保留线路设置，备用接口只接收查询字段，刷新�
   assert.equal(calls[1].searchParams.get('key'), 'mirror');
   assert.equal(calls[1].searchParams.has('secret'), false);
   assert.equal(await refreshEpisodeUrl(provider, item, '线路', '第一集', signal), 'https://media.invalid/new.m3u8');
-  assert.equal(calls[3].searchParams.get('ids'), '7');
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].hostname, 'mirror.invalid');
+  assert.equal(calls[2].searchParams.get('ids'), '7');
   assert.equal(await refreshEpisodeUrl(provider, item, '线路', '第二集', signal), undefined);
 });

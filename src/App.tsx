@@ -128,9 +128,12 @@ export default function App() {
   }, [searchOpen, detailItem]);
 
   // Real AppleCMS home feed for Discover page
+  // Probe diagnostics change independently of the feeds used for browsing.
+  const feedConfig = JSON.stringify(sources.map(({lastProbe: _probe, ...s}) => s));
+  const browsingSources = useMemo(() => JSON.parse(feedConfig) as VodSource[], [feedConfig]);
   const macCmsSources = useMemo(
-    () => sources.filter(isRealMacCmsSource),
-    [sources]
+    () => browsingSources.filter(isRealMacCmsSource),
+    [browsingSources]
   );
   const [discover, setDiscover] = useState<{
     sources: VodSource[];
@@ -612,7 +615,7 @@ export default function App() {
           <div className={view === 'catalog' ? '' : 'hidden'}>
             <CatalogView
               active={view === 'catalog'}
-              sources={sources}
+              sources={browsingSources}
               genres={genres}
               history={history}
               onPlay={(item) => handlePlay(item)}
