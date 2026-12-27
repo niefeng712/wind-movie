@@ -60,7 +60,7 @@ for (const platform of ['windows', 'macos', 'android', 'ios']) {
             configurable: true, value: {
                 location: new URL('https://localhost'),
                 Capacitor: { isNativePlatform: () => !desktop },
-                __TAURI_INTERNALS__: desktop ? { invoke: async (_: string, { url }: { url: string }) => { urls.push(url); if (status !== 200) throw `HTTP ${status}`; return body; } } : undefined
+                __TAURI_INTERNALS__: desktop ? { invoke: async (cmd: string, { url }: { url: string }) => { if (cmd === "log_webview_result") { assert.equal(url, new URL(source.url).origin); return; } urls.push(url); if (status !== 200) throw `HTTP ${status}`; return body; } } : undefined
             }
         });
         t.after(() => { if (previous) Object.defineProperty(globalThis, 'window', previous); else Reflect.deleteProperty(globalThis, 'window'); });
@@ -104,4 +104,33 @@ test('安卓播放检测跟随相对地址并区分分片失败和接口成功',
   assert.match(await probePlayback(source), /分片.*403/);
   status=200;
   assert.match(await probePlayback(source), /首个分片可读取/);
+});
+
+import { refreshEpisodeUrl } from '../src/services/vodAdapter';
+
+test('仅直连保留线路设置，备用接口只接收查询字段，刷新仅匹配同一集', async t => {
+  const calls: URL[] = [];
+  const provider = { ...source, apiRoute: 'direct' as const, url: source.url + '?secret=private',
+    backupUrls: ['https://mirror.invalid/api?key=mirror'] };
+  const old = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: {
+    __TAURI_INTERNALS__: { invoke: async (cmd: string, args: {url:string; apiRoute:string}) => {
+      assert.equal(cmd, 'native_fetch_text');
+      assert.equal(args.apiRoute, 'direct');
+      const url = new URL(args.url);
+      calls.push(url);
+      if (url.hostname !== 'mirror.invalid') throw new Error('连接被重置');
+      return JSON.stringify({ list: [{ vod_id: 7, vod_name: '测试', vod_play_from: '线路',
+        vod_play_url: '第一集$https://media.invalid/new.m3u8' }] });
+    }}
+  }});
+  t.after(() => { if (old) Object.defineProperty(globalThis, 'window', old); else Reflect.deleteProperty(globalThis, 'window'); });
+  const signal = new AbortController().signal;
+  const [item] = (await fetchRemoteCatalog(provider, { keyword: '测试' }, signal)).items;
+  assert.equal(calls[1].searchParams.get('wd'), '测试');
+  assert.equal(calls[1].searchParams.get('key'), 'mirror');
+  assert.equal(calls[1].searchParams.has('secret'), false);
+  assert.equal(await refreshEpisodeUrl(provider, item, '线路', '第一集', signal), 'https://media.invalid/new.m3u8');
+  assert.equal(calls[3].searchParams.get('ids'), '7');
+  assert.equal(await refreshEpisodeUrl(provider, item, '线路', '第二集', signal), undefined);
 });

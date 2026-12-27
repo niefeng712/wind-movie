@@ -188,7 +188,7 @@ export function isPackagedRuntime(): boolean {
   return isTauriRuntime() || isCapacitorRuntime();
 }
 
-async function tauriNativeGetText(url: string, apiRoute: VodSource['apiRoute']): Promise<string> {
+async function invokeNetwork(command: string, args: Record<string, unknown>): Promise<string> {
   const w = window as unknown as {
     __TAURI__?: {
       core?: {
@@ -200,10 +200,10 @@ async function tauriNativeGetText(url: string, apiRoute: VodSource['apiRoute']):
     };
   };
   if (typeof w.__TAURI__?.core?.invoke === 'function') {
-    return w.__TAURI__.core.invoke<string>('native_fetch_text', { url, apiRoute });
+    return w.__TAURI__.core.invoke<string>(command, args);
   }
   if (typeof w.__TAURI_INTERNALS__?.invoke === 'function') {
-    return w.__TAURI_INTERNALS__.invoke<string>('native_fetch_text', { url, apiRoute });
+    return w.__TAURI_INTERNALS__.invoke<string>(command, args);
   }
   throw new Error('桌面端原生请求通道未就绪');
 }
@@ -313,7 +313,7 @@ async function readClientText(url: string, signal?: AbortSignal, apiRoute: VodSo
     let text: string;
     if (isTauriRuntime()) {
       try {
-        text = await Promise.race([tauriNativeGetText(url, apiRoute), stopped]);
+        text = await Promise.race([invokeNetwork('native_fetch_text', { url, apiRoute }), stopped]);
       } catch (nativeErr) {
         if (nativeErr instanceof DOMException && nativeErr.name === 'AbortError') {
           throw nativeErr;
@@ -327,12 +327,13 @@ async function readClientText(url: string, signal?: AbortSignal, apiRoute: VodSo
             .filter(Boolean)
             .every((part) => /:超时(\(\d+ms\))?$/.test(part));
         if (!allTimedOut && apiRoute === 'auto') {
-          // Fallback: try Chromium WebView2 fetch briefly (2.5s cap) in case WinHTTP/PAC
+          // Fallback: try Chromium WebView2 fetch briefly (5s cap) in case WinHTTP/PAC
           // or Cloudflare TLS fingerprint succeeds where Rust failed.
+          let fbTimer: ReturnType<typeof setTimeout> | undefined;
+          let ok = false;
           try {
-            let fbTimer: ReturnType<typeof setTimeout> | undefined;
             const fbTimeout = new Promise<never>((_, reject) => {
-              fbTimer = setTimeout(() => reject(new Error('webview-timeout')), 2500);
+              fbTimer = setTimeout(() => { reject(new Error('webview-timeout')); controller.abort(); }, 5000);
             });
             const fallbackReq = fetch(url, { signal: controller.signal })
               .then(async (res) => {
@@ -342,13 +343,16 @@ async function readClientText(url: string, signal?: AbortSignal, apiRoute: VodSo
               .finally(() => clearTimeout(fbTimer));
             const fallbackText = await Promise.race([fallbackReq, fbTimeout, stopped]);
             if (fallbackText.trim() && !/^\s*</.test(fallbackText)) {
+              ok = true;
               return fallbackText;
             }
           } catch (fallbackErr) {
             if (fallbackErr instanceof DOMException && fallbackErr.name === 'AbortError') {
               throw fallbackErr;
             }
-            // Ignore WebView CORS/network failure and surface the detailed native error below.
+          } finally {
+            clearTimeout(fbTimer);
+            void invokeNetwork('log_webview_result', { url: new URL(url).origin, ok }).catch(() => {});
           }
         }
         throw nativeErr;
@@ -388,12 +392,57 @@ async function readClientText(url: string, signal?: AbortSignal, apiRoute: VodSo
   }
 }
 
+async function readFeed(source: VodSource, target: string, signal?: AbortSignal): Promise<string> {
+  const urls = [target];
+  if (source.type === 'maccms') {
+    for (const base of source.backupUrls?.slice(0, 2) ?? []) {
+      try {
+        const mirror = new URL(base);
+        if (mirror.protocol !== 'https:' || mirror.username || mirror.password) continue;
+        // Never copy credentials or provider-specific query parameters to mirrors.
+        const query = new URL(target).searchParams;
+        for (const key of ['ac', 'pg', 'ids', 'wd', 't', 'year', 'area', 'lang']) {
+          if (query.has(key)) mirror.searchParams.set(key, query.get(key)!);
+        }
+        urls.push(mirror.href);
+      } catch { continue; }
+    }
+  }
+  let failure: unknown;
+  for (const url of urls) {
+    try {
+      const text = await readClientText(url, signal, source.apiRoute);
+      if (urls.length > 1) parseMacCmsJsonText(text);
+      return text;
+    } catch (err) {
+      if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
+      failure = err;
+    }
+  }
+  throw failure;
+}
+
+export async function refreshEpisodeUrl(source: VodSource, item: MediaItem, line: string,
+  episode: string, signal: AbortSignal): Promise<string | undefined> {
+  const prefix = source.id + '::';
+  if (!item.id.startsWith(prefix) || source.id !== item.sourceId || !isRealMacCmsSource(source)) return;
+  const ids = item.id.slice(prefix.length);
+  if (!/^\d+$/.test(ids)) return;
+  const data = await fetchJsonViaSource(source, buildVodApiUrl(source.url, { ac: 'detail', ids }), signal);
+  const raw = data.list?.find(entry => String(entry.vod_id) === ids);
+  if (!raw || signal.aborted) return;
+  const updated = mapMacCmsItem(raw, source);
+  if (updated.title !== item.title) return;
+  const matches = updated.lines.filter(l => l.name === line).flatMap(l => l.episodes.filter(e => e.name === episode));
+  if (matches.length === 1) return matches[0].url;
+}
+
 async function fetchJsonViaSource(
   source: VodSource,
   targetUrl: string,
   signal?: AbortSignal
 ): Promise<MacCmsApiPayload> {
-  if (isPackagedRuntime()) return parseMacCmsJsonText(await readClientText(targetUrl, signal, source.apiRoute));
+  if (isPackagedRuntime()) return parseMacCmsJsonText(await readFeed(source, targetUrl, signal));
 
   const proxyUrl = `/api/proxy/vod?url=${encodeURIComponent(targetUrl)}`;
 
@@ -450,7 +499,7 @@ export async function probeVodSource(source: VodSource): Promise<ProbeResult> {
 
     // Packaged desktop/mobile apps probe directly without hitting non-existent /api/probe
     if (isPackagedRuntime()) {
-      const text = await readClientText(testUrl, undefined, source.apiRoute);
+      const text = await readFeed(source, testUrl);
       const latencyMs = Math.round(performance.now() - start);
       const trimmed = text.replace(/^\uFEFF/, '').trim();
       let detectedFormat: ProbeResult['detectedFormat'] = 'unknown';
@@ -514,7 +563,7 @@ export function clearCatalogPageCache() {
 }
 
 function sourceNetworkKey(source: VodSource): string {
-  return JSON.stringify([source.id, source.url, source.useProxy, source.apiRoute ?? 'auto']);
+  return JSON.stringify([source.id, source.url, source.useProxy, source.apiRoute ?? 'auto', source.backupUrls]);
 }
 
 export function clearSourceFailure(source: VodSource) {

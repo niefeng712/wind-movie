@@ -62,6 +62,7 @@ export interface VodSource {
   url: string;
   enabled: boolean;
   useProxy: boolean;
+  backupUrls?: string[];
   apiRoute?: 'auto' | 'direct' | 'system';
   priority: number;
   description?: string;

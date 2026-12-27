@@ -27,6 +27,7 @@ import { formatTime } from '../services/storage';
 import { createAdFilterLoader } from '../services/adFilter';
 import {
   findAlternativeSourcesForMedia,
+  refreshEpisodeUrl,
   getTauriLocalMediaProxyBase,
   isPackagedRuntime,
   isRealMacCmsSource,
@@ -176,12 +177,19 @@ export function PlayerView({
     [item.lines, lineId]
   );
 
-  const activeEpisode = useMemo(
+  const selectedEpisode = useMemo(
     () =>
       activeLine?.episodes.find((ep) => ep.id === episodeId) ||
       activeLine?.episodes[0],
     [activeLine, episodeId]
   );
+
+  const [refreshed, setRefreshed] = useState<{ key: string; url: string }>();
+  const refreshKey = JSON.stringify([item.id, activeLine?.id, selectedEpisode?.id, selectedEpisode?.url]);
+  const activeEpisode = useMemo(() => selectedEpisode && refreshed?.key === refreshKey
+    ? { ...selectedEpisode, url: refreshed.url } : selectedEpisode, [selectedEpisode, refreshed, refreshKey]);
+  const refreshAttempt = useRef('');
+  useEffect(() => { refreshAttempt.current = ''; }, [refreshKey]);
 
   const sortedEpisodes = useMemo(() => {
     if (!activeLine) return [];
@@ -339,6 +347,7 @@ export function PlayerView({
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !effectiveUrl) return;
+    const refresh = new AbortController();
 
     setStreamError(null);
     setIsBuffering(true);
@@ -413,6 +422,24 @@ export function PlayerView({
       hls.on(Hls.Events.ERROR, (_evt, data) => {
         if (!data.fatal) return;
         const statusCode = data.response?.code || 0;
+        const provider = sources.find(s => s.id === item.sourceId);
+        if (packagedApp && !data.frag && [403, 404, 410].includes(statusCode) &&
+            provider && activeLine && activeEpisode && refreshAttempt.current !== refreshKey) {
+          refreshAttempt.current = refreshKey;
+          showToast('正在重新获取本集播放地址');
+          const diagnostic = mediaDiagnostic(statusCode, false, localMediaProxyBase ? data.networkDetails : null);
+          void refreshEpisodeUrl(provider, item, activeLine.name, activeEpisode.name, refresh.signal)
+            .catch(() => undefined).then(url => {
+              if (refresh.signal.aborted) return;
+              if (url && url !== activeEpisode.url) {
+                setRefreshed({ key: refreshKey, url });
+              } else {
+                setStreamError(diagnostic);
+                setIsBuffering(false);
+              }
+            });
+          return;
+        }
         if (isDesktopApp && statusCode >= 400 && statusCode < 600 &&
           (statusCode < 500 || retryCountRef.current >= 1)) {
           setStreamError(mediaDiagnostic(statusCode, Boolean(data.frag), localMediaProxyBase ? data.networkDetails : null));
@@ -490,6 +517,7 @@ export function PlayerView({
 
     return () => {
       persistProgress(video.currentTime, video.duration);
+      refresh.abort();
       video.removeEventListener('loadedmetadata', applyInitialSeek);
       if (hlsRef.current) {
         hlsRef.current.destroy();

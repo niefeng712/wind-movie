@@ -83,7 +83,7 @@ export function SourceManagerView({
   const isDesktopApp = useMemo(() => isTauriRuntime(), []);
 
   // In-app update check state
-  const CURRENT_VERSION = '3.1.8';
+  const CURRENT_VERSION = '3.1.9';
   const [pendingBackup, setPendingBackup] = useState<BackupPayload | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
@@ -788,6 +788,35 @@ export function SourceManagerView({
                     <p className="mt-0.5 truncate font-mono text-[11px] text-ink-muted">
                       {src.url}
                     </p>
+                    {packagedApp && src.type === 'maccms' && (
+                      <details className="mt-1 text-xs">
+                        <summary className="cursor-pointer">备用接口（{src.backupUrls?.length ?? 0}）</summary>
+                        <form onSubmit={e => {
+                          e.preventDefault();
+                          const input = e.currentTarget.elements.namedItem('backups') as HTMLTextAreaElement;
+                          const urls = [...new Set(input.value.split(/\s+/).filter(Boolean))];
+                          if (urls.length > 2 || urls.some(u => {
+                            try {
+                              const parsed = new URL(u);
+                              return parsed.protocol !== 'https:' || !!parsed.username || !!parsed.password || u === src.url;
+                            } catch { return true; }
+                          })) {
+                            input.setCustomValidity('最多填写两个不同于主接口的 HTTPS 地址，不含用户名和密码');
+                            input.reportValidity();
+                            return;
+                          }
+                          onUpdateSources(prev => prev.map(s => s.id === src.id
+                            ? { ...s, backupUrls: urls, lastProbe: undefined } : s));
+                          e.currentTarget.closest('details')?.removeAttribute('open');
+                        }}>
+                          <textarea name="backups" aria-label={src.name + '备用接口'}
+                            className="w-full bg-canvas" rows={2} placeholder="仅填可信的同源镜像，每行一个 HTTPS 地址"
+                            defaultValue={src.backupUrls?.join('\n') ?? ''}
+                            onInput={e => e.currentTarget.setCustomValidity('')} />
+                          <button type="submit">保存备用接口</button>
+                        </form>
+                      </details>
+                    )}
                     {src.description && (
                       <p className="mt-1 text-[11px] text-ink-subtle">{src.description}</p>
                     )}

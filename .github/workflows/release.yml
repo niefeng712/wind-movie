@@ -104,6 +104,9 @@ jobs:
           if [[ "$TAG" == 'v3.0.6' ]]; then
             NOTES=$'发现页启动时只加载已启用的导入源，不再闪现内置影片。\n\n桌面版：非凡资源播放时重新读取系统代理设置。若播放列表返回 403/404，会尝试一次备用路径（可能直接连接源站），不更换影片来源。若两种路径均不可用或受同一 TUN 规则控制，仍可能无法播放。\n\n'"$NOTES"
           fi
+          if [[ "$TAG" == 'v3.1.9' ]]; then
+            NOTES="Windows 增加原生 TLS 和 IPv4 直连重试及 WebView 诊断。Windows 和 Android 支持手动配置备用接口，播放列表失效时尝试重新获取同一集。保留原导入源。Android 使用调试签名，覆盖安装前请备份数据。"
+          fi
           gh release create "$TAG" --draft \
             --target "${{ github.sha }}" \
             --title "風的影视屋 ($TAG)" \

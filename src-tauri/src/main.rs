@@ -107,6 +107,8 @@ fn native_tls_direct_client() -> Result<reqwest::Client, String> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FetchRoute {
     SystemDefault,
+    SystemNative,
+    DirectIpv4Native,
     DirectNativeTls,
     DirectIpv4Rustls,
 }
@@ -115,6 +117,8 @@ impl FetchRoute {
     fn label(self) -> &'static str {
         match self {
             FetchRoute::SystemDefault => "系统默认",
+            FetchRoute::SystemNative => "系统TLS默认",
+            FetchRoute::DirectIpv4Native => "系统TLS IPv4直连",
             FetchRoute::DirectNativeTls => "系统TLS直连",
             FetchRoute::DirectIpv4Rustls => "IPv4直连",
         }
@@ -129,6 +133,8 @@ impl FetchRoute {
     fn client(self) -> Result<reqwest::Client, String> {
         match self {
             FetchRoute::SystemDefault => proxy_client(false),
+            FetchRoute::SystemNative => build_client_with_options(false, 12, 6, true, true, false),
+            FetchRoute::DirectIpv4Native => build_client_with_options(true, 12, 6, true, true, true),
             FetchRoute::DirectNativeTls => native_tls_direct_client(),
             FetchRoute::DirectIpv4Rustls => direct_ipv4_client(),
         }
@@ -136,15 +142,14 @@ impl FetchRoute {
 }
 
 fn ordered_fetch_routes(preferred: Option<FetchRoute>) -> Vec<FetchRoute> {
-    // 1. System default (proxy when ON, direct when OFF) — 10s connect / 14s total HTTP/1.1 no-Referer
-    // 2. Direct OS native TLS (Schannel) HTTP/1.1 — bypasses stale proxy & rustls blocks
-    // 3. Direct IPv4-only rustls HTTP/1.1 — bypasses broken IPv6 AAAA on direct broadband
-    const DEFAULT: [FetchRoute; 3] = [
+    const DEFAULT: [FetchRoute; 5] = [
         FetchRoute::SystemDefault,
         FetchRoute::DirectNativeTls,
+        FetchRoute::DirectIpv4Native,
+        FetchRoute::SystemNative,
         FetchRoute::DirectIpv4Rustls,
     ];
-    let mut order = Vec::with_capacity(3);
+    let mut order = Vec::with_capacity(DEFAULT.len());
     if let Some(first) = preferred {
         order.push(first);
     }
@@ -158,8 +163,8 @@ fn ordered_fetch_routes(preferred: Option<FetchRoute>) -> Vec<FetchRoute> {
 
 fn api_routes(mode: &str, preferred: Option<FetchRoute>) -> Vec<FetchRoute> {
     match mode {
-        "direct" => vec![FetchRoute::DirectNativeTls, FetchRoute::DirectIpv4Rustls],
-        "system" => vec![FetchRoute::SystemDefault],
+        "direct" => vec![FetchRoute::DirectNativeTls, FetchRoute::DirectIpv4Native, FetchRoute::DirectIpv4Rustls],
+        "system" => vec![FetchRoute::SystemDefault, FetchRoute::SystemNative],
         _ => ordered_fetch_routes(preferred),
     }
 }
@@ -333,6 +338,15 @@ async fn send_get(
 }
 
 #[tauri::command]
+fn log_webview_result(url: String, ok: bool) {
+    if let Ok(parsed) = reqwest::Url::parse(&url) {
+        if let Some(host) = parsed.host_str() {
+            append_app_log(&format!("[网页备用] {host} -> {}", if ok { "OK" } else { "FAIL" }));
+        }
+    }
+}
+
+#[tauri::command]
 async fn native_fetch_text(url: String, api_route: Option<String>) -> Result<String, String> {
     let trimmed = url.trim();
     if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
@@ -351,10 +365,10 @@ async fn native_fetch_text(url: String, api_route: Option<String>) -> Result<Str
     let started_at = std::time::Instant::now();
     let host_label = host.as_deref().unwrap_or("unknown");
     let mut attempts: Vec<String> = Vec::with_capacity(3);
-    let mut raw_errs: Vec<String> = Vec::with_capacity(3);
     let mut last_http: Option<String> = None;
 
-    for route in routes {
+    let count = routes.len();
+    for (idx, route) in routes.into_iter().enumerate() {
         if std::time::Instant::now() >= deadline {
             break;
         }
@@ -363,7 +377,9 @@ async fn native_fetch_text(url: String, api_route: Option<String>) -> Result<Str
             Err(_) => continue,
         };
         let route_started = std::time::Instant::now();
-        let remaining = deadline.saturating_duration_since(route_started);
+        // Reserve time for every remaining transport, even if the first one stalls.
+        let remaining = deadline.saturating_duration_since(route_started)
+            .saturating_sub(Duration::from_secs(5 * (count - idx - 1) as u64));
         match send_get(&client, trimmed, route.send_referer(), remaining).await {
             Ok(text) => {
                 if let Some(ref h) = host {
@@ -396,7 +412,6 @@ async fn native_fetch_text(url: String, api_route: Option<String>) -> Result<Str
                     route.label(),
                     route_started.elapsed().as_millis()
                 ));
-                raw_errs.push(err.clone());
                 if !retryable {
                     let detail = attempts.join("；");
                     append_app_log(&format!(
@@ -405,17 +420,7 @@ async fn native_fetch_text(url: String, api_route: Option<String>) -> Result<Str
                     ));
                     return Err(detail);
                 }
-                // Only stop early after the 3 distinct transport stacks (system default,
-                // OS native TLS direct, IPv4-only direct) all hit the exact same hard failure.
-                if raw_errs.len() == 3 && raw_errs[0] == raw_errs[1] && raw_errs[1] == raw_errs[2] {
-                    let repeated = &raw_errs[0];
-                    if matches!(
-                        repeated.as_str(),
-                        "超时" | "DNS解析失败" | "连接被拒绝" | "网络不可达" | "连接被重置" | "连接被中断"
-                    ) {
-                        break;
-                    }
-                }
+
             }
         }
     }
@@ -641,8 +646,10 @@ mod media_tests {
     #[test]
     fn explicit_api_routes_ignore_cached_preferences() {
         use FetchRoute::*;
-        assert_eq!(api_routes("direct", Some(SystemDefault)), vec![DirectNativeTls, DirectIpv4Rustls]);
-        assert_eq!(api_routes("system", Some(DirectNativeTls)), vec![SystemDefault]);
+        assert_eq!(api_routes("direct", Some(SystemDefault)), vec![DirectNativeTls, DirectIpv4Native, DirectIpv4Rustls]);
+        assert_eq!(api_routes("system", Some(DirectNativeTls)), vec![SystemDefault, SystemNative]);
+        assert_eq!(api_routes("auto", None).len(), 5);
+        assert_eq!(api_routes("auto", Some(SystemNative)).len(), 5);
         assert_eq!(api_routes("auto", Some(DirectIpv4Rustls))[0], DirectIpv4Rustls);
     }
 
@@ -2543,6 +2550,7 @@ fn main() {
         )
         .invoke_handler(tauri::generate_handler![
             native_fetch_text,
+            log_webview_result,
             get_local_media_proxy_base,
             check_desktop_update,
             apply_desktop_update,
