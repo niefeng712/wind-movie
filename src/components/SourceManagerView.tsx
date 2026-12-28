@@ -14,6 +14,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { probePlayback } from '../services/mediaProbe';
+import { validBackupUrls } from '../services/feedNetwork';
 import { DEFAULT_GENRES } from '../data/catalog';
 import {
   clearAllLocalData,
@@ -64,6 +65,19 @@ const TYPE_LABELS: Record<VodSourceType, string> = {
   'js-rule': '声明式扩展',
 };
 
+function readBackupInput(form: HTMLFormElement, primary: string) {
+  const input = form.elements.namedItem('backups') as HTMLTextAreaElement | null;
+  if (!input) return [];
+  const entries = [...new Set(input.value.split(/\s+/).filter(Boolean))];
+  const urls = validBackupUrls(primary, entries);
+  if (urls.length !== entries.length) {
+    input.setCustomValidity('最多填写两个不同于主接口的 HTTPS 地址，不含用户名和密码');
+    input.reportValidity();
+    return null;
+  }
+  return urls;
+}
+
 export function SourceManagerView({
   sources,
   genres,
@@ -84,7 +98,7 @@ export function SourceManagerView({
   const isDesktopApp = useMemo(() => isTauriRuntime(), []);
 
   // In-app update check state
-  const CURRENT_VERSION = '3.2.1';
+  const CURRENT_VERSION = '3.2.2';
   const [pendingBackup, setPendingBackup] = useState<BackupPayload | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
@@ -400,7 +414,7 @@ export function SourceManagerView({
     flash('ok', '已完成全部已启用源的连通性测速');
   };
 
-  const handleAddSource = (e: React.FormEvent) => {
+  const handleAddSource = (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const name = newName.trim();
     const url = newUrl.trim();
@@ -412,6 +426,8 @@ export function SourceManagerView({
       flash('err', '接口地址必须以 http:// 或 https:// 开头');
       return;
     }
+    const backupUrls = readBackupInput(e.currentTarget, url);
+    if (!backupUrls) return;
     const created: VodSource = {
       id: `src-${Date.now()}`,
       name,
@@ -419,6 +435,7 @@ export function SourceManagerView({
       url,
       enabled: true,
       useProxy: newProxy,
+      ...(backupUrls.length ? { backupUrls } : {}),
       priority: sources.length + 1,
       description: newDesc.trim() || undefined,
     };
@@ -649,11 +666,23 @@ export function SourceManagerView({
               type="url"
               required
               value={newUrl}
+              onInput={e => (e.currentTarget.form?.elements.namedItem('backups') as HTMLTextAreaElement | null)?.setCustomValidity('')}
               onChange={(e) => setNewUrl(e.target.value)}
               placeholder="https://example.com/api.php/provide/vod/"
               className="rounded-lg border border-hairline bg-canvas px-3 py-2 font-mono text-sm text-ink focus:border-accent focus:outline-none"
             />
           </label>
+
+          {packagedApp && newType === 'maccms' && (
+            <label className="flex flex-col gap-1.5 text-xs md:col-span-2">
+              <span className="font-medium text-ink">备用接口（可选，最多两个）</span>
+              <textarea name="backups" rows={2}
+                placeholder="仅填可信的同片库 HTTPS 地址，每行一个"
+                onInput={e => e.currentTarget.setCustomValidity('')}
+                className="rounded-lg border border-hairline bg-canvas px-3 py-2 font-mono text-sm text-ink focus:border-accent focus:outline-none" />
+              <span className="text-ink-muted">主接口响应慢或请求失败时会自动尝试备用接口。请确认影片 ID 与主接口一致。</span>
+            </label>
+          )}
 
           <label className="flex flex-col gap-1.5 text-xs md:col-span-2">
             <span className="font-medium text-ink">备注说明（可选）</span>
@@ -797,7 +826,6 @@ export function SourceManagerView({
                         <summary className="cursor-pointer">编辑主接口 · 备用接口（{src.backupUrls?.length ?? 0}）</summary>
                         <form onSubmit={e => {
                           e.preventDefault();
-                          const input = e.currentTarget.elements.namedItem('backups') as HTMLTextAreaElement;
                           const main = e.currentTarget.elements.namedItem('primary') as HTMLInputElement;
                           const url = main.value.trim();
                           try {
@@ -809,17 +837,8 @@ export function SourceManagerView({
                             main.reportValidity();
                             return;
                           }
-                          const urls = [...new Set(input.value.split(/\s+/).filter(Boolean))];
-                          if (urls.length > 2 || urls.some(u => {
-                            try {
-                              const parsed = new URL(u);
-                              return parsed.protocol !== 'https:' || !!parsed.username || !!parsed.password || u === url;
-                            } catch { return true; }
-                          })) {
-                            input.setCustomValidity('最多填写两个不同于主接口的 HTTPS 地址，不含用户名和密码');
-                            input.reportValidity();
-                            return;
-                          }
+                          const urls = readBackupInput(e.currentTarget, url);
+                          if (!urls) return;
                           clearCatalogPageCache();
                           setMediaResults(prev => ({ ...prev, [src.id]: '' }));
                           onUpdateSources(prev => prev.map(s => s.id === src.id

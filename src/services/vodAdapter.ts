@@ -1,4 +1,4 @@
-import { networkKey as sourceNetworkKey, readSharedFeed } from './feedNetwork';
+import { networkKey as sourceNetworkKey, readSharedFeed, validBackupUrls } from './feedNetwork';
 import { BUILTIN_SOURCE_ID, CURATED_CATALOG } from '../data/catalog';
 import type {
   Episode,
@@ -2125,6 +2125,7 @@ export function parseSourceImportDetailed(raw: string): SourceImportSummary {
         rawType === 'builtin' || rawType === 'm3u8' || rawType === 'js-rule'
           ? rawType
           : 'maccms';
+      const backupUrls = type === 'maccms' ? validBackupUrls(url, obj.backupUrls) : [];
       return {
         id:
           typeof obj.id === 'string' && obj.id.trim()
@@ -2135,6 +2136,9 @@ export function parseSourceImportDetailed(raw: string): SourceImportSummary {
         url,
         enabled: obj.enabled !== false,
         useProxy: obj.useProxy !== false,
+        ...(backupUrls.length ? { backupUrls } : {}),
+        ...(obj.apiRoute === 'direct' || obj.apiRoute === 'system' || obj.apiRoute === 'auto'
+          ? { apiRoute: obj.apiRoute } : {}),
         priority: typeof obj.priority === 'number' ? obj.priority : 10 + idx,
         description: typeof obj.description === 'string' ? obj.description : undefined,
       };

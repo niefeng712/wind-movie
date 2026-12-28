@@ -22,6 +22,14 @@ fn format_error_chain(err: &(dyn Error + 'static)) -> String {
     parts.join(" -> ")
 }
 
+fn client_builder(timeout_secs: u64, connect_secs: u64) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(connect_secs))
+        .timeout(Duration::from_secs(timeout_secs))
+        .redirect(reqwest::redirect::Policy::limited(6))
+        .user_agent(BROWSER_UA)
+}
+
 fn build_client_with_options(
     disable_proxy: bool,
     timeout_secs: u64,
@@ -30,11 +38,7 @@ fn build_client_with_options(
     http1_only: bool,
     force_ipv4: bool,
 ) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(connect_secs))
-        .timeout(Duration::from_secs(timeout_secs))
-        .redirect(reqwest::redirect::Policy::limited(6))
-        .user_agent(BROWSER_UA);
+    let mut builder = client_builder(timeout_secs, connect_secs);
 
     if disable_proxy {
         builder = builder.no_proxy();
@@ -90,10 +94,39 @@ fn proxy_client(refresh: bool) -> Result<reqwest::Client, String> {
     Ok(client)
 }
 
+fn feed_tls_config() -> Result<rustls::ClientConfig, String> {
+    // Match reqwest's native + WebPKI trust roots and keep hostname verification.
+    let mut roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    // Use the same provider as reqwest 0.12's rustls-tls feature.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| std::sync::Arc::new(rustls::crypto::ring::default_provider()));
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    // Some direct connections reset during the default handshake. Limit outgoing
+    // record size only on this fallback, never on media or update downloads.
+    config.max_fragment_size = Some(128);
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(config)
+}
+
 fn direct_ipv4_client() -> Result<reqwest::Client, String> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     CLIENT
-        .get_or_init(|| build_client_with_options(true, 14, 10, false, true, true))
+        .get_or_init(|| {
+            client_builder(14, 10)
+                .no_proxy()
+                .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+                .http1_only()
+                .use_preconfigured_tls(feed_tls_config()?)
+                .build()
+                .map_err(|e| format_error_chain(&e))
+        })
         .clone()
 }
 
@@ -120,7 +153,7 @@ impl FetchRoute {
             FetchRoute::SystemNative => "系统TLS默认",
             FetchRoute::DirectIpv4Native => "系统TLS IPv4直连",
             FetchRoute::DirectNativeTls => "系统TLS直连",
-            FetchRoute::DirectIpv4Rustls => "IPv4直连",
+            FetchRoute::DirectIpv4Rustls => "兼容TLS IPv4直连",
         }
     }
 
@@ -144,10 +177,10 @@ impl FetchRoute {
 fn ordered_fetch_routes(preferred: Option<FetchRoute>) -> Vec<FetchRoute> {
     const DEFAULT: [FetchRoute; 5] = [
         FetchRoute::SystemDefault,
+        FetchRoute::DirectIpv4Rustls,
         FetchRoute::DirectNativeTls,
         FetchRoute::DirectIpv4Native,
         FetchRoute::SystemNative,
-        FetchRoute::DirectIpv4Rustls,
     ];
     let mut order = Vec::with_capacity(DEFAULT.len());
     if let Some(first) = preferred {
@@ -163,7 +196,7 @@ fn ordered_fetch_routes(preferred: Option<FetchRoute>) -> Vec<FetchRoute> {
 
 fn api_routes(mode: &str, preferred: Option<FetchRoute>) -> Vec<FetchRoute> {
     match mode {
-        "direct" => vec![FetchRoute::DirectNativeTls, FetchRoute::DirectIpv4Native, FetchRoute::DirectIpv4Rustls],
+        "direct" => vec![FetchRoute::DirectIpv4Rustls, FetchRoute::DirectNativeTls, FetchRoute::DirectIpv4Native],
         "system" => vec![FetchRoute::SystemDefault, FetchRoute::SystemNative],
         _ => ordered_fetch_routes(preferred),
     }
@@ -693,13 +726,40 @@ mod media_tests {
     }
 
     #[test]
+    fn direct_feed_client_uses_small_tls_records_and_keeps_server_name() {
+        let config = feed_tls_config().unwrap();
+        assert!(config.enable_sni);
+        assert_eq!(config.alpn_protocols, [b"http/1.1"]);
+        let mut conn = rustls::ClientConnection::new(
+            std::sync::Arc::new(config),
+            "example.org".try_into().unwrap(),
+        ).unwrap();
+        let mut hello = Vec::new();
+        while conn.wants_write() {
+            conn.write_tls(&mut hello).unwrap();
+        }
+        assert!(hello.len() > 128);
+        let mut records = hello.as_slice();
+        while !records.is_empty() {
+            let length = 5 + u16::from_be_bytes([records[3], records[4]]) as usize;
+            assert!(length <= 128);
+            records = &records[length..];
+        }
+        direct_ipv4_client().unwrap();
+    }
+
+    #[test]
     fn explicit_api_routes_ignore_cached_preferences() {
         use FetchRoute::*;
-        assert_eq!(api_routes("direct", Some(SystemDefault)), vec![DirectNativeTls, DirectIpv4Native, DirectIpv4Rustls]);
+        assert_eq!(api_routes("direct", Some(SystemDefault)), vec![DirectIpv4Rustls, DirectNativeTls, DirectIpv4Native]);
         assert_eq!(api_routes("system", Some(DirectNativeTls)), vec![SystemDefault, SystemNative]);
-        assert_eq!(api_routes("auto", None).len(), 5);
+        assert_eq!(api_routes("auto", None), vec![
+            SystemDefault, DirectIpv4Rustls, DirectNativeTls, DirectIpv4Native, SystemNative,
+        ]);
         assert_eq!(api_routes("auto", Some(SystemNative)).len(), 5);
-        assert_eq!(api_routes("auto", Some(DirectIpv4Rustls))[0], DirectIpv4Rustls);
+        assert_eq!(api_routes("auto", Some(DirectIpv4Rustls)), vec![
+            DirectIpv4Rustls, SystemDefault, DirectNativeTls, DirectIpv4Native, SystemNative,
+        ]);
     }
 
     #[test]

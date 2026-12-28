@@ -9,11 +9,49 @@ export function networkKey(s: VodSource) {
   return JSON.stringify([s.id, s.url, s.useProxy, s.apiRoute ?? 'auto', s.backupUrls]);
 }
 
+export function validBackupUrls(primary: string, values: unknown): string[] {
+  if (!Array.isArray(values)) return [];
+  const urls: string[] = [];
+  const seen = new Set<string>();
+  try { seen.add(new URL(primary).href); } catch { return []; }
+  for (const entry of values) {
+    if (typeof entry !== 'string') continue;
+    const value = entry.trim();
+    if (!/^https:\/\//i.test(value)) continue;
+    try {
+      const url = new URL(value);
+      if (url.username || url.password || seen.has(url.href)) continue;
+      seen.add(url.href);
+      urls.push(value);
+      if (urls.length === 2) break;
+    } catch { continue; }
+  }
+  return urls;
+}
+
+function backupEndpoints(source: VodSource) {
+  if (source.backupUrls?.length) return validBackupUrls(source.url, source.backupUrls);
+  // Match the full base URL so custom paths and authenticated feeds stay untouched.
+  // Public JSON endpoints listed at https://bfzy.tv/index.php/help.html?home.
+  if (source.url === 'https://bfzyapi.com/api.php/provide/vod/at/json/' ||
+      source.url === 'https://bfzyapi.com/api.php/provide/vod/') {
+    return ['https://apibfzy.com/api.php/provide/vod/'];
+  }
+  // Official sites listed at https://caiji.maotaizy.cc/help/index.html share the same VOD IDs.
+  if (source.url === 'https://caiji.maotaizy.cc/api.php/provide/vod/') {
+    return [
+      'https://maotaiziyuan.com/api.php/provide/vod/',
+      'https://maotaizy.com/api.php/provide/vod/',
+    ];
+  }
+  return [];
+}
+
 // Only forward client query fields. Credentials belong to the configured endpoint.
 function candidates(source: VodSource, target: string) {
   const query = new URL(target).searchParams;
   const urls = [target];
-  for (const base of source.backupUrls?.slice(0, 2) ?? []) {
+  for (const base of backupEndpoints(source)) {
     try {
       const mirror = new URL(base);
       if (mirror.protocol !== 'https:' || mirror.username || mirror.password) continue;
