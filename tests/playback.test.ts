@@ -19,22 +19,32 @@ test('所有导入的 HLS 入口均自动选择网络并保留签名参数', () 
     assert.equal(clientMediaUrl(raw, false, base), raw);
 });
 
-test('换源优先匹配集数，缺集时不错误延续播放进度并提示用户选择', () => {
-    const shortLines = [
-        { id: 'l1', format: 'hls', episodes: [{ id: 'e1', name: '第1集' }, { id: 'e2', name: '第2集' }] },
-    ];
-    const miss = resolveSwitchSourceEpisode(shortLines, 9, 600);
-    assert.equal(miss.episodeId, 'e1');
-    assert.equal(miss.resumeTime, 0);
-    assert.match(miss.switchNotice || '', /仅收录 2 集.*第 10 集/);
+test('换源按日期匹配美凤有约，暴风第358项对应非凡第210项', () => {
+    const episodes = Array.from({ length: 210 }, (_, i) => ({
+        id: String(i), name: i === 209 ? '20261224期' : i === 0 ? '20221101期' : '其他' + i
+    }));
+    const lines = [{ id: 'ff', format: 'hls', episodes }];
+    for (const name of ['20261224', '２０２６１２２４期', '2026年12月24日', '2026-12-24', '第20261224期']) {
+        assert.deepEqual(resolveSwitchSourceEpisode(lines, name), { lineId: 'ff', episodeId: '209' });
+    }
+    episodes.reverse();
+    assert.equal(resolveSwitchSourceEpisode(lines, '20261224')?.episodeId, '209');
+    assert.equal(resolveSwitchSourceEpisode(lines, '20261225期'), undefined);
+    assert.equal(resolveSwitchSourceEpisode(lines, '20261224上'), undefined);
+});
 
-    const fullLines = [
-        { id: 'l2', format: 'hls', episodes: Array.from({ length: 12 }, (_, i) => ({ id: `e${i + 1}`, name: `第${i + 1}集` })) },
-    ];
-    const hit = resolveSwitchSourceEpisode(fullLines, 9, 600);
-    assert.equal(hit.episodeId, 'e10');
-    assert.equal(hit.resumeTime, 600);
-    assert.equal(hit.switchNotice, undefined);
+test('换线路查找同集，缺集、重复标签或不同加更不自动切换', () => {
+    const line = (id: string, ...names: string[]) => ({ id, format: 'hls', episodes: names.map((name, index) => ({ id: String(index), name })) });
+    const lines = [line('first', '第01集', '第02集'), line('second', '11', '10')];
+    assert.deepEqual(resolveSwitchSourceEpisode(lines, '第 10 集'), { lineId: 'second', episodeId: '1' });
+    assert.equal(resolveSwitchSourceEpisode(lines, '第3集'), undefined);
+    const unnamed = { id: 'unnamed', name: '第1集', generatedName: true };
+    assert.equal(resolveSwitchSourceEpisode([{ ...lines[0], episodes: [unnamed] }], '第1集'), undefined);
+    assert.equal(resolveSwitchSourceEpisode([line('a', '正片')], '20261224期'), undefined);
+    assert.equal(resolveSwitchSourceEpisode([line('a', '20261224期加更')], '20261224期'), undefined);
+    assert.equal(resolveSwitchSourceEpisode([line('a', '20261224期', '20261224')], '20261224'), undefined);
+    assert.equal(resolveSwitchSourceEpisode([line('a', 'HD')], '正片')?.episodeId, '0');
+    assert.equal(resolveSwitchSourceEpisode([line('a', '下')], '上'), undefined);
 });
 
 test('桌面 HLS 保留查询参数，普通视频直接交给系统流式播放', () => {
@@ -135,6 +145,50 @@ test('仅直连保留线路设置，备用接口只接收查询字段，刷新�
   assert.equal(calls[2].hostname, 'mirror.invalid');
   assert.equal(calls[2].searchParams.get('ids'), '7');
   assert.equal(await refreshEpisodeUrl(provider, item, '线路', '第二集', signal), undefined);
+});
+
+test('片源分别回报，检索受限时只复用同一接口片单，搜索摘要按 ID 补详情', async t => {
+  const src = (id: string) => ({ ...source, id, name: id, url: 'https://' + id + '.invalid/api' });
+  const restricted = src('restricted');
+  const detail = src('detail');
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const calls: URL[] = [];
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: {
+    __TAURI_INTERNALS__: { invoke: async (cmd: string, { url }: { url: string }) => {
+      if (cmd !== 'native_fetch_text') return;
+      const endpoint = new URL(url);
+      calls.push(endpoint);
+      const search = endpoint.searchParams.has('wd');
+      if (endpoint.hostname === 'restricted.invalid' && search) {
+        return JSON.stringify({ code: 1002, msg: 'Current API forbids keyword search.' });
+      }
+      const summary = endpoint.hostname === 'detail.invalid' && search;
+      return JSON.stringify({ code: 1, list: [{
+        vod_id: 8, vod_name: endpoint.hostname === 'other.invalid' ? '节目第二季' : '节目',
+        vod_play_url: summary ? '' : '第1集$https://example.invalid/demo.m3u8',
+      }] });
+    } },
+  } });
+  t.after(() => { if (previous) Object.defineProperty(globalThis, 'window', previous); else Reflect.deleteProperty(globalThis,'window'); });
+  const [item] = (await fetchRemoteCatalog(source, { keyword: '节目' })).items;
+  const disabled = { ...src('disabled'), enabled: false };
+  const lookup = async () => {
+    const result = new Map<string, string>();
+    await findAlternativeSourcesForMedia(item, [source, restricted, detail, src('other'), disabled], {
+      onResult: row => result.set(row.sourceId, row.match?.item.lines[0]?.episodes[0]?.name ?? row.message ?? ''),
+    });
+    return result;
+  };
+  const first = await lookup();
+  assert.equal(first.get('restricted'), '接口禁止搜索');
+  assert.equal(first.get('detail'), '第1集');
+  assert.equal(first.get('other'), '未搜到同名影片');
+  assert.equal(first.has('disabled'), false);
+  assert.ok(calls.some(url => url.hostname === 'detail.invalid' && url.searchParams.get('ids') === '8'));
+  await fetchRemoteCatalog(restricted, { page: 1 });
+  assert.equal((await lookup()).get('restricted'), '第1集');
+  restricted.url += '/changed';
+  assert.equal((await lookup()).get('restricted'), '接口禁止搜索');
 });
 
 test('卡顿恢复只计算播放位置连续缓冲，跳过远端区间', () => {

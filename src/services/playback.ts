@@ -30,49 +30,37 @@ export function mediaDiagnostic(status: number, fragment: boolean, details: unkn
 export interface SwitchLineCandidate {
     id: string;
     format: string;
-    episodes: { id: string; name: string }[];
+    episodes: { id: string; name: string; generatedName?: boolean }[];
+}
+
+export interface EpisodeSelection {
+    lineId: string;
+    episodeId: string;
+}
+
+// Keep edition and part labels. A bonus or second half on the same date is a different episode.
+function episodeKey(label: string): string {
+    const text = label.normalize('NFKC').replace(/\s+/g, '').toLowerCase();
+    const date = text.match(/^第?((?:19|20)\d{2})(?:[-./年](\d{1,2})[-./月](\d{1,2})日?|(\d{2})(\d{2}))(?:期)?(.*)$/);
+    if (date) {
+        const [, year, m, d, mm, dd, part] = date;
+        return ['date', year, Number(m || mm), Number(d || dd), part].join(':');
+    }
+    const numbered = text.match(/^(?:第|ep?)?(\d{1,5})(?:集|话|期)?$/);
+    if (numbered) return 'episode:' + Number(numbered[1]);
+    if (/^(?:正片|全集|hd|bd|高清|蓝光|超清|1080p|720p|4k)$/.test(text)) return 'feature';
+    return text ? 'label:' + text : '';
 }
 
 export function resolveSwitchSourceEpisode(
-    lines: SwitchLineCandidate[],
-    preferredEpisodeIndex: number,
-    resumeTimeSec: number
-): {
-    lineId?: string;
-    episodeId?: string;
-    resumeTime: number;
-    switchNotice?: string;
-} {
-    const safeIdx = Math.max(0, preferredEpisodeIndex);
-    const preferredLine =
-        lines.find((l) => l.format === 'hls' && l.episodes.length > safeIdx) ||
-        lines.find((l) => l.episodes.length > safeIdx) ||
-        lines.find((l) => l.format === 'hls') ||
-        lines[0];
-
-    if (!preferredLine || preferredLine.episodes.length === 0) {
-        return {
-            lineId: preferredLine?.id,
-            episodeId: undefined,
-            resumeTime: 0,
-            switchNotice: '目标片源暂无可用剧集，请重新选择其他片源。',
-        };
+    lines: SwitchLineCandidate[], currentName: string
+): EpisodeSelection | undefined {
+    const key = episodeKey(currentName);
+    if (!key) return;
+    for (const line of lines) {
+        const matches = line.episodes.filter(ep => !ep.generatedName && episodeKey(ep.name) === key);
+        if (matches.length === 1) return { lineId: line.id, episodeId: matches[0].id };
     }
-
-    if (preferredLine.episodes.length > safeIdx) {
-        return {
-            lineId: preferredLine.id,
-            episodeId: preferredLine.episodes[safeIdx].id,
-            resumeTime: resumeTimeSec > 5 ? resumeTimeSec : 0,
-        };
-    }
-
-    return {
-        lineId: preferredLine.id,
-        episodeId: preferredLine.episodes[0].id,
-        resumeTime: 0,
-        switchNotice: `目标片源仅收录 ${preferredLine.episodes.length} 集，未找到第 ${safeIdx + 1} 集，已重置播放进度，请在下方手动选择剧集。`,
-    };
 }
 
 // Count only the contiguous range at the playhead. A later range after a seek

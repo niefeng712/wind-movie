@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Hls from 'hls.js';
-import { bufferedAhead, refillTarget, clientMediaUrl, mediaDiagnostic, preferNativeHls } from '../services/playback';
+import { SourceSwitcher, useSourceChoices } from './SourceSwitcher';
+import { resolveSwitchSourceEpisode, type EpisodeSelection, bufferedAhead, refillTarget, clientMediaUrl, mediaDiagnostic, preferNativeHls } from '../services/playback';
 import {
   AlertTriangle,
   ArrowLeft,
   ArrowUpDown,
   Bookmark,
   BookmarkCheck,
-  Database,
   Keyboard,
   Loader2,
   Maximize,
@@ -26,15 +26,13 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { formatTime } from '../services/storage';
+import { createVodPrefetch } from '../services/vodPrefetch';
 import { createAdFilterLoader } from '../services/adFilter';
 import {
-  findAlternativeSourcesForMedia,
   refreshEpisodeUrl,
   getTauriLocalMediaProxyBase,
   isPackagedRuntime,
-  isRealMacCmsSource,
   isTauriRuntime,
-  type AlternativeSourceMatch,
 } from '../services/vodAdapter';
 import type {
   AppSettings,
@@ -54,7 +52,6 @@ interface PlayerViewProps {
   initialLineId?: string;
   initialEpisodeId?: string;
   initialResumeTime?: number;
-  switchNotice?: string;
   isBookmarked: boolean;
   skipConfig: SkipConfig;
   settings: AppSettings;
@@ -66,7 +63,7 @@ interface PlayerViewProps {
   onAddDanmaku: (mediaId: string, episodeId: string, timeSec: number, text: string) => void;
   onSwitchSourceItem: (
     nextItem: MediaItem,
-    preferredEpisodeIndex: number,
+    selection: EpisodeSelection,
     resumeTimeSec: number
   ) => void;
 }
@@ -82,7 +79,6 @@ export function PlayerView({
   initialLineId,
   initialEpisodeId,
   initialResumeTime,
-  switchNotice,
   isBookmarked,
   skipConfig,
   settings,
@@ -105,10 +101,6 @@ export function PlayerView({
   const triedModeFallbackRef = useRef(false);
   const autoSkippedEpRef = useRef<string | null>(null);
   const hideControlsTimerRef = useRef<number | null>(null);
-  const [activeSwitchNotice, setActiveSwitchNotice] = useState<string | null>(
-    switchNotice || null
-  );
-
   const [lineId, setLineId] = useState(initialLineId || item.lines[0]?.id || '');
   const [episodeId, setEpisodeId] = useState(
     initialEpisodeId || item.lines[0]?.episodes[0]?.id || ''
@@ -166,16 +158,6 @@ export function PlayerView({
   // Danmaku
   const [danmakuEnabled, setDanmakuEnabled] = useState(settings.enableDanmaku);
   const [danmakuInput, setDanmakuInput] = useState('');
-
-  // Cross-source switcher state
-  const [altSources, setAltSources] = useState<AlternativeSourceMatch[]>([]);
-  const [loadingAltSources, setLoadingAltSources] = useState(false);
-  const [altRefreshTick, setAltRefreshTick] = useState(0);
-
-  const realMacCmsSourceCount = useMemo(
-    () => sources.filter(isRealMacCmsSource).length,
-    [sources]
-  );
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -275,7 +257,6 @@ export function PlayerView({
       setDuration(0);
       setBufferedEnd(0);
       setEpisodeId(next.id);
-      setActiveSwitchNotice(null);
       showToast(`即将播放：${next.name}`);
     } else {
       showToast('已经是最后一集');
@@ -290,11 +271,10 @@ export function PlayerView({
     setDuration(0);
     setBufferedEnd(0);
     setStreamError(null);
-    setActiveSwitchNotice(switchNotice || null);
     triedModeFallbackRef.current = false;
     autoSkippedEpRef.current = null;
     setUseProxyStream(Boolean(!packagedApp && item.isRemote && settings.preferProxyForRemote));
-  }, [item.id, initialLineId, initialEpisodeId, switchNotice, item.lines, item.isRemote, settings.preferProxyForRemote, packagedApp]);
+  }, [item.id, initialLineId, initialEpisodeId, item.lines, item.isRemote, settings.preferProxyForRemote, packagedApp]);
 
   // Reset playback state and one-time guards when switching episode
   useEffect(() => {
@@ -307,53 +287,16 @@ export function PlayerView({
     }
   }, [item.id, activeEpisode?.id]);
 
-  // Discover matching items across ALL enabled MacCMS sources (reuses 5-min cache)
-  useEffect(() => {
-    if (!item.isRemote || realMacCmsSourceCount <= 1) {
-      setAltSources([
-        {
-          sourceId: item.sourceId,
-          sourceName: item.sourceName,
-          item,
-          latencyMs: 0,
-          isCurrent: true,
-        },
-      ]);
-      setLoadingAltSources(false);
-      return;
-    }
-
-    const controller = new AbortController();
-    setLoadingAltSources(true);
-
-    findAlternativeSourcesForMedia(item, sources, {
-      signal: controller.signal,
-      forceRefresh: altRefreshTick > 0,
-    })
-      .then((matches) => {
-        if (!controller.signal.aborted) {
-          setAltSources(matches);
-        }
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) {
-          setAltSources([
-            {
-              sourceId: item.sourceId,
-              sourceName: item.sourceName,
-              item,
-              latencyMs: 0,
-              isCurrent: true,
-            },
-          ]);
-        }
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoadingAltSources(false);
-      });
-
-    return () => controller.abort();
-  }, [item.id, item.title, item.sourceId, item.sourceName, item.isRemote, sources, realMacCmsSourceCount, altRefreshTick]);
+  // Positional labels invented for display are not evidence of an episode match.
+  const episodeName = activeEpisode?.generatedName ? '' : activeEpisode?.name ?? '';
+  const sourceChoices = useSourceChoices(item, sources, episodeName);
+  const backup = sourceChoices.choices.find(row => row.item && row.selection);
+  const switchTo = (target: MediaItem, selection?: EpisodeSelection) => {
+    if (!selection) return;
+    const time = videoRef.current?.currentTime || currentTime;
+    persistProgress(time, videoRef.current?.duration ?? duration);
+    onSwitchSourceItem(target, selection, time);
+  };
 
   // Mount HLS.js / native video stream with auto-recovery
   useEffect(() => {
@@ -409,7 +352,9 @@ export function PlayerView({
         setIsBuffering(false);
       });
     };
+    const prefetch = createVodPrefetch(() => hlsRef.current);
     const onSeek = () => {
+      prefetch.reset();
       if (refill !== undefined) resumeFromRefill();
     };
     const onStall = () => {
@@ -436,6 +381,7 @@ export function PlayerView({
       const autoRoute = localMediaProxyBase && effectiveUrl.startsWith(`${localMediaProxyBase}/media?route=auto&`);
       const hls = new Hls({
         enableWorker: true,
+        ...(packagedApp ? { fLoader: prefetch.FragmentLoader } : {}),
         lowLatencyMode: false,
         backBufferLength: 30,
         maxBufferLength: isDesktopApp ? 90 : 45,
@@ -574,6 +520,7 @@ export function PlayerView({
       video.removeEventListener('play', cancelRefill);
       video.removeEventListener('seeking', onSeek);
       refresh.abort();
+      prefetch.reset();
       video.removeEventListener('loadedmetadata', applyInitialSeek);
       if (hlsRef.current) {
         hlsRef.current.destroy();
@@ -906,22 +853,6 @@ export function PlayerView({
         </div>
       </div>
 
-      {activeSwitchNotice && (
-        <div
-          role="status"
-          className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-700 dark:text-amber-300"
-        >
-          <span>{activeSwitchNotice}</span>
-          <button
-            type="button"
-            onClick={() => setActiveSwitchNotice(null)}
-            className="shrink-0 cursor-pointer rounded px-2 py-0.5 text-[11px] font-medium hover:bg-amber-500/20"
-          >
-            知道了
-          </button>
-        </div>
-      )}
-
       {/* Shortcuts overlay bar */}
       {showShortcuts && (
         <div className="mb-4 flex flex-wrap items-center gap-x-5 gap-y-2 rounded-xl border border-hairline bg-surface px-4 py-3 text-xs text-ink-muted">
@@ -1051,22 +982,15 @@ export function PlayerView({
                       {useProxyStream ? '切换为直连播放' : '开启内置跨域中转重试'}
                     </button>
                   )}
-                  {altSources
-                    .filter((s) => s.sourceId !== item.sourceId && s.item.id !== item.id)
-                    .slice(0, 1)
-                    .map((backup) => (
-                      <button
-                        key={backup.sourceId}
-                        type="button"
-                        onClick={() => {
-                          onSwitchSourceItem(backup.item, Math.max(0, currentEpIndex), currentTime);
-                          showToast(`已切换至「${backup.sourceName}」`);
-                        }}
-                        className="cursor-pointer rounded-lg border border-[#f5b742]/60 bg-[#f5b742]/15 px-4 py-2 text-xs font-medium text-[#f5b742] hover:bg-[#f5b742]/25"
-                      >
-                        切换至「{backup.sourceName}」
-                      </button>
-                    ))}
+                  {backup?.item && (
+                    <button
+                      type="button"
+                      onClick={() => backup.item && switchTo(backup.item, backup.selection)}
+                      className="cursor-pointer rounded-lg border border-[#f5b742]/60 bg-[#f5b742]/15 px-4 py-2 text-xs font-medium text-[#f5b742] hover:bg-[#f5b742]/25"
+                    >
+                      切换至「{backup.name}」
+                    </button>
+                  )}
                 </div>
               </div>
             )}
@@ -1403,78 +1327,7 @@ export function PlayerView({
 
         {/* Right Sidebar: Multi-Source Switcher, Lines & Episodes */}
         {!mini && <aside className="flex flex-col rounded-2xl border border-hairline bg-surface p-4">
-          {item.isRemote && realMacCmsSourceCount > 1 && (
-            <div className="mb-4 border-b border-hairline pb-4">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5">
-                  <Database className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
-                  <h2 className="text-sm font-semibold text-ink">片源切换</h2>
-                  <span className="font-mono text-[11px] text-ink-subtle tabular-nums">
-                    {loadingAltSources
-                      ? '检索中'
-                      : `${altSources.length}/${realMacCmsSourceCount}`}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  disabled={loadingAltSources}
-                  onClick={() => setAltRefreshTick((t) => t + 1)}
-                  title="重新检索各源同名影片"
-                  className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-ink-muted transition-colors hover:text-ink disabled:opacity-40"
-                >
-                  {loadingAltSources ? (
-                    <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                  ) : (
-                    <RefreshCw className="h-3 w-3" aria-hidden="true" />
-                  )}
-                  <span>刷新</span>
-                </button>
-              </div>
-
-              <div className="mt-2.5 flex flex-col gap-1.5">
-                {altSources.map((srcMatch) => {
-                  const isCurrent =
-                    srcMatch.sourceId === item.sourceId || srcMatch.item.id === item.id;
-                  const epCount = srcMatch.item.lines[0]?.episodes.length || 0;
-                  return (
-                    <button
-                      key={srcMatch.sourceId}
-                      type="button"
-                      disabled={isCurrent}
-                      onClick={() => {
-                        if (isCurrent) return;
-                        const t = videoRef.current?.currentTime ?? currentTime;
-                        persistProgress(t, videoRef.current?.duration ?? duration);
-                        onSwitchSourceItem(srcMatch.item, Math.max(0, currentEpIndex), t);
-                        showToast(
-                          `已切换至「${srcMatch.sourceName}」${t > 5 ? `（续播 ${formatTime(t)}）` : ''
-                          }`
-                        );
-                      }}
-                      className={`flex items-center justify-between rounded-lg border px-3 py-2 text-left text-xs transition-colors ${isCurrent
-                        ? 'border-accent bg-accent/10 font-semibold text-accent cursor-default'
-                        : 'cursor-pointer border-hairline bg-canvas text-ink hover:border-accent/60 hover:bg-surface-hover'
-                        }`}
-                    >
-                      <span className="truncate">{srcMatch.sourceName}</span>
-                      <span className="ml-2 shrink-0 font-mono text-[11px] tabular-nums opacity-75">
-                        {isCurrent
-                          ? '当前'
-                          : epCount > 1
-                            ? `${epCount}集${srcMatch.latencyMs > 0 ? ` · ${srcMatch.latencyMs}ms` : ''}`
-                            : `${srcMatch.item.lines.length}线${srcMatch.latencyMs > 0 ? ` · ${srcMatch.latencyMs}ms` : ''}`}
-                      </span>
-                    </button>
-                  );
-                })}
-                {!loadingAltSources && altSources.length === 1 && (
-                  <p className="pt-0.5 text-[11px] text-ink-subtle">
-                    暂未在其他已启用源中找到同名影片
-                  </p>
-                )}
-              </div>
-            </div>
-          )}
+          <SourceSwitcher state={sourceChoices} onSelect={switchTo} sidebar />
 
           <div className="flex items-center justify-between border-b border-hairline pb-3">
             <h2 className="text-sm font-semibold text-ink">播放线路与选集</h2>
@@ -1497,13 +1350,10 @@ export function PlayerView({
                   key={line.id}
                   type="button"
                   onClick={() => {
-                    persistProgress();
-                    setLineId(line.id);
-                    const matchIdx = Math.min(
-                      Math.max(0, currentEpIndex),
-                      line.episodes.length - 1
-                    );
-                    setEpisodeId(line.episodes[matchIdx]?.id || line.episodes[0]?.id || '');
+                    if (active) return;
+                    const selection = resolveSwitchSourceEpisode([line], episodeName);
+                    if (!selection) return showToast('该线路未匹配到当前集或本期，已保留原线路');
+                    switchTo(item, selection);
                   }}
                   className={`flex cursor-pointer items-center justify-between rounded-lg border px-3 py-2 text-left text-xs font-medium transition-colors ${active
                     ? 'border-accent bg-accent/10 text-accent'

@@ -1,0 +1,113 @@
+"""Offline playback integration test after npm run build. Requires Chrome, Playwright and ffmpeg."""
+import asyncio
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from playwright.async_api import async_playwright
+
+DIST = Path(__file__).resolve().parents[1] / 'dist'
+INIT = """
+const names = ['暴风', '非凡', '无同名', '无本期', '无地址', '禁搜索'];
+localStorage.wind_movie_sources_v1 = JSON.stringify(names.map((name, i) => ({
+  name, id:'demo'+i, type:'maccms', enabled:true, priority:i+1, url:'https://wind.test/vod/'+i
+})));
+window.__TAURI_INTERNALS__ = { invoke: async (cmd, args) => {
+  if (cmd !== 'native_fetch_text') return '';
+  const url = new URL(args.url);
+  const i = Number(url.pathname.split('/').pop());
+  const search = url.searchParams.has('wd');
+  if (search && i === 5) {
+    await new Promise(resolve => setTimeout(resolve, 1400));
+    return JSON.stringify({code:1002,msg:'Current API forbids keyword search.'});
+  }
+  const list = [];
+  if (i === 0 || (i !== 2 && (search || url.searchParams.has('ids')))) {
+    const labels = Array.from({ length:i === 0 ? 359 : 210 }, (_, j) => '片段'+j);
+    labels[0] = '20221101期';
+    if (i === 0) labels[357] = '20261224';
+    if (i === 1) labels[209] = '20261224期';
+    list.push({vod_id:10+i, vod_name:'美凤有约', vod_year:2004, type_name:'综艺',
+      vod_play_from:'线路', vod_play_url:i === 4 ? '' :
+        labels.map((s, j) => s+'$https://wind.test/'+i+'/'+j+'/test.m3u8').join('#')});
+  }
+  return JSON.stringify({code:1,list,total:list.length,pagecount:1});
+}};
+"""
+
+
+async def exercise(browser, folder, mobile):
+    viewport = dict(width=390, height=844) if mobile else dict(width=1366, height=768)
+    page = await browser.new_page(viewport=viewport)
+    page.set_default_timeout(12000)
+    await page.add_init_script(INIT + ("""
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    delete window.__TAURI_INTERNALS__;
+    window.Capacitor = { isNativePlatform: () => true };
+    const nativeFetch = window.fetch;
+    window.fetch = async (url, options) => String(url).includes('/vod/') ?
+      new Response(await invoke('native_fetch_text', {url})) : nativeFetch(url, options);
+    """ if mobile else ''))
+    requests, playlists, errors = [], [], []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+
+    async def serve(route):
+        url = urlsplit(route.request.url)
+        path = url.path
+        if url.hostname != 'wind.test':
+            return await route.abort()
+        if path == '/' or path.startswith('/assets/'):
+            return await route.fulfill(path=DIST / (path.strip('/') or 'index.html'))
+        if path.endswith('m3u8'):
+            playlists.append(path)
+            return await route.fulfill(path=folder/'test.m3u8', content_type='application/vnd.apple.mpegurl')
+        if path.endswith('.ts'):
+            requests.append((path, time.monotonic()))
+            await asyncio.sleep(.45)
+            return await route.fulfill(path=folder/Path(path).name, content_type='video/mp2t')
+        return await route.abort()
+
+    await page.route('**/*', serve)
+    await page.goto('https://wind.test')
+    await page.locator('[aria-label="播放 美凤有约"]').first.evaluate("el=>el.parentElement.parentElement.click()")
+    panel = page.locator('section[aria-label="片源切换"]')
+    await panel.get_by_text('非凡', exact=True).wait_for()
+    assert await panel.locator('button').count() == 7  # Six sources and refresh
+    await page.get_by_role("button", name="20261224", exact=True).click()
+    await panel.get_by_text("同集可切换").wait_for()
+    assert await panel.get_by_text('检索中').count() > 0
+    for reason in ['未搜到同名影片', '未匹配到本集或本期', '无播放地址', '接口禁止搜索']:
+        await panel.get_by_text(reason, exact=True).wait_for()
+        assert await panel.get_by_text(reason, exact=True).locator('..').is_disabled()
+    await page.wait_for_function("document.querySelector('video')?.currentTime > 6")
+    assert playlists == ['/0/357/test.m3u8'], playlists
+    assert requests[1][1] - requests[0][1] < .4, requests[:2]
+    paths = [r[0] for r in requests]
+    assert len(set(paths)) == len(paths), paths
+    print('Adjacent segment start gap (ms)', round((requests[1][1] - requests[0][1]) * 1000))
+    await panel.get_by_text('非凡', exact=True).click()
+    await page.get_by_text('20261224期 · 非凡 · 线路', exact=True).wait_for()
+    await page.wait_for_function("document.querySelector('video')?.currentTime > 6", timeout=5000)
+    assert playlists[-1] == '/1/209/test.m3u8' and '/1/0/test.m3u8' not in playlists, playlists
+    assert not errors, errors
+    print('OK', viewport, playlists)
+    await page.close()
+
+
+async def main():
+    with tempfile.TemporaryDirectory() as temp:
+        async with async_playwright() as pw:
+            folder = Path(temp)
+            subprocess.run(['ffmpeg', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=24',
+                            '-t', '40', '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '48', '-hls_time', '2',
+                            '-hls_list_size', '0', str(folder/'test.m3u8')], check=True)
+            browser = await pw.chromium.launch(channel='chrome', headless=True, args=['--autoplay-policy=no-user-gesture-required'])
+            for mobile in (False, True):
+                await exercise(browser, folder, mobile)
+            await browser.close()
+
+
+if __name__ == '__main__':
+    asyncio.run(main())

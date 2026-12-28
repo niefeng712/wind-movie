@@ -116,6 +116,9 @@ jobs:
           if [[ "$TAG" == 'v3.2.2' ]]; then
             NOTES="Windows 优化关闭代理后的片库连接，新源和已有源均可自动尝试兼容直连。Windows 和 Android 为暴风、茅台的指定公开接口提供同片库官方备用，优先使用自定义备用。添加 MacCMS 源时可选填两个 HTTPS 备用地址，重新导入本应用导出的源时保留有效备用地址和接口网络设置。Android 使用调试签名，安装前请备份数据。"
           fi
+          if [[ "$TAG" == 'v3.2.3' ]]; then
+            NOTES="Windows 和 Android 的片源切换列表展示全部已启用的 MacCMS 片库和各自的检索结果。播放时按日期或集名匹配同一期，找不到对应剧集时保留当前播放。优化单清晰度点播的分片预取，Windows 减少重复下载并加快慢播放列表的线路重试。Android 使用调试签名，安装前请备份数据。"
+          fi
           gh release create "$TAG" --draft \
             --target "${{ github.sha }}" \
             --title "風的影视屋 ($TAG)" \

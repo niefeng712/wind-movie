@@ -4,6 +4,7 @@
 use std::error::Error;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -661,6 +662,7 @@ async fn send_media_get(
     target: &str,
     range_header: Option<&str>,
     auto_playlist: bool,
+    progress: &AtomicBool,
 ) -> Result<MediaUpstreamResponse, String> {
     let mut req = client
         .get(target)
@@ -680,7 +682,7 @@ async fn send_media_get(
         req = req.header("Range", range);
     }
 
-    let resp = req
+    let mut resp = req
         .send()
         .await
         .map_err(media_request_error)?;
@@ -699,10 +701,13 @@ async fn send_media_get(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
 
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(media_request_error)?;
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(media_request_error)? {
+        body.extend_from_slice(&chunk);
+        if status.is_success() && !chunk.is_empty() {
+            progress.store(true, Ordering::Relaxed);
+        }
+    }
 
     Ok(MediaUpstreamResponse {
         status_code: status.as_u16(),
@@ -710,7 +715,7 @@ async fn send_media_get(
         final_url,
         content_type,
         content_range,
-        body: bytes.to_vec(),
+        body,
     })
 }
 
@@ -764,15 +769,15 @@ mod media_tests {
 
     #[test]
     fn auto_playlists_and_segments_retry_retryable_http_errors() {
-        assert!(retry_media_status(403, true));
-        assert!(retry_media_status(404, true));
-        assert!(retry_media_status(429, true));
-        assert!(retry_media_status(503, true));
-        assert!(retry_media_status(522, true));
+        assert!(is_retryable_status(403));
+        assert!(is_retryable_status(404));
+        assert!(is_retryable_status(429));
+        assert!(is_retryable_status(500));
+        assert!(is_retryable_status(503));
+        assert!(is_retryable_status(522));
         for status in [200, 206, 401, 410] {
-            assert!(!retry_media_status(status, true));
+            assert!(!is_retryable_status(status));
         }
-        assert!(!retry_media_status(404, false));
         assert!(!valid_playlist(200, b"<html>not a playlist</html>"));
         assert!(!valid_playlist(404, b"#EXTM3U\n"));
         assert!(valid_playlist(200, b"#EXTM3U\n#EXTINF:1,\na.ts"));
@@ -835,7 +840,7 @@ mod media_tests {
                 }).ok_or_else(|| "offline".to_string()))
             };
             let (res, selected) = tauri::async_runtime::block_on(
-                fetch_with_fallback(route, playlist, get),
+                fetch_with_fallback(route, playlist, &AtomicBool::new(false), get),
             ).unwrap();
             assert_eq!((res.status_code, selected), expected);
             assert_eq!(seen, calls);
@@ -862,7 +867,7 @@ mod media_tests {
             }
         };
         let (response, route) = tauri::async_runtime::block_on(
-            fetch_segment(MediaRoute::System, Duration::from_millis(5), Duration::from_secs(1), get)
+            fetch_raced(MediaRoute::System, false, &AtomicBool::new(false), Duration::from_millis(5), Duration::from_secs(1), get)
         ).unwrap();
         assert_eq!(attempts, [false, true]);
         assert_eq!(route, MediaRoute::Direct);
@@ -871,9 +876,34 @@ mod media_tests {
     }
 
     #[test]
+    fn active_segment_does_not_start_duplicate_transfer() {
+        let progress = AtomicBool::new(false);
+        let mut attempts = Vec::new();
+        let get = |direct| {
+            attempts.push(direct);
+            async {
+                progress.store(true, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                Ok(MediaUpstreamResponse {
+                    status_code: 200,
+                    reason: "OK",
+                    final_url: reqwest::Url::parse("https://example.org/seg.ts").unwrap(),
+                    content_type: "video/mp2t".into(),
+                    content_range: None,
+                    body: b"seg".to_vec(),
+                })
+            }
+        };
+        tauri::async_runtime::block_on(fetch_raced(
+            MediaRoute::System, false, &progress, Duration::from_millis(20), Duration::from_secs(1), get,
+        )).unwrap();
+        assert_eq!(attempts, [false]);
+    }
+
+    #[test]
     fn stalled_segment_routes_share_a_deadline() {
-        let failed = tauri::async_runtime::block_on(fetch_segment(
-            MediaRoute::Direct, Duration::from_millis(5), Duration::from_millis(50),
+        let failed = tauri::async_runtime::block_on(fetch_raced(
+            MediaRoute::Direct, false, &AtomicBool::new(false), Duration::from_millis(5), Duration::from_millis(50),
             |_| std::future::pending(),
         ));
         assert!(matches!(failed, Err(reason) if reason.contains("超时")));
@@ -928,10 +958,6 @@ impl MediaRoute {
     }
 }
 
-fn retry_media_status(status: u16, auto: bool) -> bool {
-    auto && is_retryable_status(status)
-}
-
 fn valid_playlist(status: u16, body: &[u8]) -> bool {
     matches!(status, 200 | 206) && std::str::from_utf8(body).ok().is_some_and(|text| {
         text.trim_start_matches('\u{feff}').trim_start().lines().next() == Some("#EXTM3U")
@@ -966,8 +992,10 @@ fn is_geo_blocked_response(status: u16, body: &[u8]) -> bool {
 
 // Avoid two consecutive 12-second stalls. Keep both futures local so returning
 // a valid segment drops the outstanding request, including its response body.
-async fn fetch_segment<F>(
+async fn fetch_raced<F>(
     preferred: MediaRoute,
+    playlist: bool,
+    progress: &AtomicBool,
     stagger: Duration,
     budget: Duration,
     mut get: impl FnMut(bool) -> F,
@@ -982,23 +1010,34 @@ where
         let upstream = get(direct);
         async move {
             let response = tokio::time::timeout_at(deadline, upstream).await
-                .map_err(|_| "分片超时".to_string())??;
-            if matches!(response.status_code, 200 | 206)
-                && !valid_segment(response.status_code, &response.body)
-            {
-                return Err("分片内容无效".to_string());
+                .map_err(|_| "媒体请求超时".to_string())??;
+            let status = response.status_code;
+            if matches!(status, 200 | 206) {
+                let valid = if playlist {
+                    valid_playlist(status, &response.body)
+                } else {
+                    valid_segment(status, &response.body)
+                };
+                if !valid {
+                    return Err("媒体内容无效".to_string());
+                }
             }
             Ok(response)
         }
     };
     let primary = request(direct);
     tokio::pin!(primary);
-    let mut first = match tokio::time::timeout(stagger, &mut primary).await {
-        Ok(Ok(response)) if !is_retryable_status(response.status_code) => {
-            return Ok((response, preferred));
+    // For segments, a slow but progressing download should not compete with
+    // a duplicate of itself. Both routes still share one absolute deadline.
+    let mut first = loop {
+        match tokio::time::timeout(stagger, &mut primary).await {
+            Ok(Ok(response)) if !is_retryable_status(response.status_code) => {
+                return Ok((response, preferred));
+            }
+            Ok(result) => break Some(result),
+            Err(_) if !playlist && progress.swap(false, Ordering::Relaxed) => continue,
+            Err(_) => break None,
         }
-        Ok(result) => Some(result),
-        Err(_) => None,
     };
 
     let alternate = request(!direct);
@@ -1030,39 +1069,22 @@ where
 async fn fetch_with_fallback<F>(
     route: MediaRoute,
     playlist: bool,
+    progress: &AtomicBool,
     mut get: impl FnMut(bool) -> F,
 ) -> Result<(MediaUpstreamResponse, MediaRoute), String>
 where
     F: std::future::Future<Output = Result<MediaUpstreamResponse, String>>,
 {
-    let auto = route != MediaRoute::Default;
-    let direct = route == MediaRoute::Direct;
-    let preferred = if direct { MediaRoute::Direct } else { MediaRoute::System };
-    let other = if direct { MediaRoute::System } else { MediaRoute::Direct };
-    if auto && !playlist {
-        return fetch_segment(preferred, Duration::from_secs(2), Duration::from_secs(14), get).await;
+    if route == MediaRoute::Default {
+        return match get(false).await {
+            Ok(first) if !matches!(first.status_code, 502 | 504) => Ok((first, route)),
+            _ => get(true).await.map(|res| (res, route)),
+        };
     }
-    match get(direct).await {
-        Ok(first) if retry_media_status(first.status_code, auto) => {
-            // Never replace a meaningful HTTP error with a gateway error or an HTML page.
-            match get(!direct).await {
-                Ok(next)
-                    if if playlist {
-                        valid_playlist(next.status_code, &next.body)
-                    } else {
-                        valid_segment(next.status_code, &next.body)
-                    } =>
-                {
-                    Ok((next, other))
-                }
-                _ => Ok((first, preferred)),
-            }
-        }
-        Ok(first) if !matches!(first.status_code, 502 | 504) => {
-            Ok((first, if auto { preferred } else { MediaRoute::Default }))
-        }
-        _ => get(!direct).await.map(|res| (res, if auto { other } else { MediaRoute::Default })),
-    }
+    let preferred = if route == MediaRoute::Direct { MediaRoute::Direct } else { MediaRoute::System };
+    let budget = Duration::from_secs(if playlist { 10 } else { 14 });
+    let stagger = Duration::from_millis(if playlist { 1500 } else { 2000 });
+    fetch_raced(preferred, playlist, progress, stagger, budget, get).await
 }
 
 async fn fetch_media(
@@ -1074,7 +1096,8 @@ async fn fetch_media(
         .is_some_and(|path| path.to_ascii_lowercase().ends_with(".m3u8"));
     let auto_playlist = route != MediaRoute::Default && playlist;
     let mut attempt: u8 = 0;
-    fetch_with_fallback(route, playlist, |direct| {
+    let progress = &AtomicBool::new(false);
+    fetch_with_fallback(route, playlist, progress, |direct| {
         let refresh = attempt > 0;
         attempt = attempt.saturating_add(1);
         async move {
@@ -1083,7 +1106,7 @@ async fn fetch_media(
             } else {
                 media_proxy_client(refresh)
             }.map_err(|_| "媒体客户端不可用".to_string())?;
-            send_media_get(&client, target, range_header, auto_playlist).await
+            send_media_get(&client, target, range_header, auto_playlist, progress).await
         }
     }).await
 }

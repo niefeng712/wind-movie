@@ -68,6 +68,9 @@ function inspect(text: string, query: URLSearchParams): 'valid' | 'empty' {
   let data;
   try { data = JSON.parse(text.replace(/^\uFEFF/, '').trim()); }
   catch { throw new Error('接口未返回有效 JSON'); }
+  if (query.has('wd') && Number(data?.code) === 1002 && /forbids keyword search|禁止.*搜索/i.test(data.msg)) {
+    throw new Error('接口禁止关键词搜索');
+  }
   if (!data || data.error || [0, '0', -1, '-1', false].includes(data.code) || Number(data.code) >= 400) {
     throw new Error('接口返回业务错误，可能维护中或需要授权');
   }

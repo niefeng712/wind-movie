@@ -9,6 +9,7 @@ export interface Episode {
   name: string;
   url: string;
   durationHint?: string;
+  generatedName?: boolean;
 }
 
 export interface PlaySourceLine {

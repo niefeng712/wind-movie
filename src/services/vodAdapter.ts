@@ -81,12 +81,13 @@ function parsePlayLines(playFrom = '', playUrl = '', fallbackId: string): PlaySo
 
     entries.forEach((entry, epIdx) => {
       const parts = entry.split('$');
-      const label = parts.length >= 2 ? parts[0].trim() : `第 ${epIdx + 1} 集`;
+      const label = parts.length >= 2 ? parts[0].trim() : '';
       const url = (parts.length >= 2 ? parts.slice(1).join('$') : parts[0]).trim();
       if (url && /^https?:\/\//i.test(url)) {
         episodes.push({
           id: `${fallbackId}-l${groupIdx}-e${epIdx}`,
           name: label || `第 ${epIdx + 1} 集`,
+          ...(!label ? { generatedName: true } : {}),
           url,
         });
       }
@@ -537,7 +538,7 @@ export async function probeVodSource(source: VodSource): Promise<ProbeResult> {
 }
 
 // 仅在内存中短时复用成功片单及失败片库请求，离开片库后仍可命中；刷新后旧请求不能重新填充缓存。
-const catalogPages = new Map<string, { expires: number; page: RemoteCatalogPage }>();
+const catalogPages = new Map<string, { expires: number; network: string; page: RemoteCatalogPage }>();
 const catalogFailures = new Map<string, { expires: number; message: string }>();
 let catalogGeneration = 0;
 export function clearCatalogPageCache() {
@@ -684,7 +685,7 @@ export async function fetchRemoteCatalog(
     total,
   };
   if (cacheKey && result.items.length && generation === catalogGeneration && !signal?.aborted) {
-    catalogPages.set(cacheKey, { expires: Date.now() + 180_000, page: result });
+    catalogPages.set(cacheKey, { expires: Date.now() + 180_000, network: sourceNetworkKey(source), page: result });
     if (catalogPages.size > 96) catalogPages.delete(catalogPages.keys().next().value!);
   }
   return result;
@@ -1785,130 +1786,101 @@ function pickBestTitleMatch(
   targetItem: MediaItem,
   targetNorm: string
 ): MediaItem | null {
-  const playable = candidates.filter((c) => c.lines.length > 0);
-  const pool = playable.length > 0 ? playable : candidates;
-  if (pool.length === 0) return null;
+  return candidates
+    .filter(c => targetNorm && normalizeMediaTitle(c.title) === targetNorm)
+    .sort((a, b) => score(b) - score(a))[0] ?? null;
 
-  const scored = pool
-    .map((candidate) => {
-      const candNorm = normalizeMediaTitle(candidate.title);
-      if (!candNorm) return { candidate, score: -1 };
-      let score = 0;
-      if (candNorm === targetNorm) {
-        score = 100;
-      } else if (
-        (candNorm.startsWith(targetNorm) || targetNorm.startsWith(candNorm)) &&
-        Math.abs(candNorm.length - targetNorm.length) <= 4
-      ) {
-        score = 70;
-      } else if (
-        candNorm.length >= 2 &&
-        targetNorm.length >= 2 &&
-        (candNorm.includes(targetNorm) || targetNorm.includes(candNorm)) &&
-        Math.abs(candNorm.length - targetNorm.length) <= 3
-      ) {
-        score = 55;
-      } else {
-        return { candidate, score: -1 };
-      }
+  function score(c: MediaItem) {
+    return (targetItem.year && c.year === targetItem.year ? 15 : 0)
+      + (c.lines.length ? 8 : 0)
+      + (c.lines.some(l => l.format === 'hls') ? 5 : 0);
+  }
+}
 
-      if (targetItem.year > 0 && candidate.year > 0 && targetItem.year === candidate.year) {
-        score += 15;
-      }
-      if (candidate.lines.some((l) => l.format === 'hls')) {
-        score += 5;
-      }
-      const epCount = candidate.lines[0]?.episodes.length || 0;
-      const targetEpCount = targetItem.lines[0]?.episodes.length || 0;
-      if (targetEpCount > 1 && epCount >= targetEpCount) {
-        score += 8;
-      }
-      return { candidate, score };
-    })
-    .filter((x) => x.score >= 55)
-    .sort((a, b) => b.score - a.score);
+export interface SourceLookup {
+  sourceId: string;
+  match?: AlternativeSourceMatch;
+  message?: string;
+}
 
-  return scored[0]?.candidate || null;
+async function lookupSource(src: VodSource, current: MediaItem, signal?: AbortSignal): Promise<SourceLookup> {
+  const start = performance.now();
+  const target = normalizeMediaTitle(current.title);
+  const sourceId = src.id;
+  let candidates: MediaItem[];
+  let searchBlocked = false;
+  try {
+    const page = await fetchRemoteCatalog(src, { keyword: extractSearchTitle(current.title), page: 1 }, signal);
+    candidates = page.items;
+  } catch (err) {
+    if (signal?.aborted || !(err instanceof Error && err.message.includes('接口禁止关键词搜索'))) throw err;
+    // A source may allow its catalogue but not search. Use only pages already loaded for this configuration.
+    candidates = Array.from(catalogPages.values())
+      .filter(entry => entry.expires > Date.now() && entry.network === sourceNetworkKey(src))
+      .flatMap(entry => entry.page.items);
+    searchBlocked = true;
+  }
+
+  let best = pickBestTitleMatch(candidates, current, target);
+  if (!best) return { sourceId, message: searchBlocked ? '接口禁止搜索' : '未搜到同名影片' };
+  if (!best.lines.length) {
+    const ids = best.id.slice(sourceId.length + 2);
+    if (/^\d+$/.test(ids)) {
+      const data = await fetchJsonViaSource(src, buildVodApiUrl(src.url, { ac: 'detail', ids }), signal);
+      const raw = data.list?.find(row => String(row.vod_id) === ids);
+      if (raw && normalizeMediaTitle(raw.vod_name || '') === target) best = mapMacCmsItem(raw, src);
+    }
+    if (!best.lines.length) return { sourceId, message: '无播放地址' };
+  }
+
+  return { sourceId, match: {
+    sourceId, sourceName: src.name, item: best, isCurrent: false,
+    latencyMs: Math.round(performance.now() - start),
+  } };
 }
 
 export async function findAlternativeSourcesForMedia(
   currentItem: MediaItem,
   sources: VodSource[],
-  options: { signal?: AbortSignal; forceRefresh?: boolean } = {}
+  options: { signal?: AbortSignal; forceRefresh?: boolean; onResult?: (result: SourceLookup) => void } = {}
 ): Promise<AlternativeSourceMatch[]> {
-  const realSources = sources.filter(isRealMacCmsSource);
-  const baseMatches: AlternativeSourceMatch[] = [
-    {
-      sourceId: currentItem.sourceId,
-      sourceName: currentItem.sourceName,
-      item: currentItem,
-      latencyMs: 0,
-      isCurrent: true,
-    },
-  ];
+  const current: AlternativeSourceMatch = {
+    sourceId: currentItem.sourceId, sourceName: currentItem.sourceName, item: currentItem,
+    latencyMs: 0, isCurrent: true,
+  };
+  const others = sources.filter(s => isRealMacCmsSource(s) && s.id !== currentItem.sourceId);
+  if (!currentItem.isRemote || others.length === 0) return [current];
 
-  if (!currentItem.isRemote || realSources.length === 0) {
-    return baseMatches;
-  }
-
-  const targetNorm = normalizeMediaTitle(currentItem.title);
-  const queryKeyword = extractSearchTitle(currentItem.title);
   const generation = catalogGeneration;
-  const cacheKey = JSON.stringify([targetNorm, currentItem.year, realSources.map(sourceNetworkKey).sort()]);
-
-  if (!options.forceRefresh) {
-    const cached = alternativeSourceCache.get(cacheKey);
-    if (cached && Date.now() - cached.timestamp < ALT_CACHE_TTL_MS) {
-      return cached.matches.map((m) => ({
-        ...m,
-        isCurrent: m.item.id === currentItem.id || m.sourceId === currentItem.sourceId,
-      }));
-    }
+  const cacheKey = JSON.stringify([currentItem.id, currentItem.title, currentItem.year,
+    others.map(s => [sourceNetworkKey(s), s.name])]);
+  const cached = alternativeSourceCache.get(cacheKey);
+  if (!options.forceRefresh && cached && Date.now() - cached.timestamp < ALT_CACHE_TTL_MS) {
+    for (const match of cached.matches) options.onResult?.({ sourceId: match.sourceId, match });
+    return [current, ...cached.matches];
   }
 
-  const otherSources = realSources.filter((s) => s.id !== currentItem.sourceId);
-  if (otherSources.length === 0) {
-    return baseMatches;
-  }
-
-  const settled = await Promise.allSettled(
-    otherSources.map(async (src): Promise<AlternativeSourceMatch | null> => {
-      const start = performance.now();
-      const res = await fetchRemoteCatalog(
-        src,
-        { keyword: queryKeyword, page: 1 },
-        options.signal
-      );
-      const best = pickBestTitleMatch(res.items, currentItem, targetNorm);
-      if (!best) return null;
-      return {
-        sourceId: src.id,
-        sourceName: src.name,
-        item: best,
-        latencyMs: Math.round(performance.now() - start),
-        isCurrent: false,
-      };
-    })
-  );
-
-  const results = [...baseMatches];
-  settled.forEach((entry) => {
-    if (entry.status === 'fulfilled' && entry.value) {
-      results.push(entry.value);
+  const results = await Promise.all(others.map(async src => {
+    let result: SourceLookup;
+    try {
+      result = await lookupSource(src, currentItem, options.signal);
+    } catch {
+      result = { sourceId: src.id, message: '检索失败，可刷新' };
     }
-  });
-
-  // A cancelled lookup or a network outage must not hide available alternatives for five minutes.
+    if (!options.signal?.aborted) options.onResult?.(result);
+    return result;
+  }));
+  const matches = results.flatMap(r => r.match ? [r.match] : []);
+  // Never cache a partial list. Refresh and network changes must retry missing results.
   if (generation === catalogGeneration && !options.signal?.aborted) {
-    if (settled.every(entry => entry.status === 'fulfilled')) {
+    if (matches.length === others.length) {
       if (alternativeSourceCache.size >= 64) alternativeSourceCache.clear();
-      alternativeSourceCache.set(cacheKey, { timestamp: Date.now(), matches: results });
+      alternativeSourceCache.set(cacheKey, { timestamp: Date.now(), matches });
     } else {
       alternativeSourceCache.delete(cacheKey);
     }
   }
-
-  return results;
+  return [current, ...matches];
 }
 
 export interface SourceImportSummary {

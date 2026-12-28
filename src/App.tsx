@@ -40,7 +40,7 @@ import {
   fetchAggregatedMacCmsCatalog,
   isRealMacCmsSource,
 } from './services/vodAdapter';
-import { resolveSwitchSourceEpisode } from './services/playback';
+import type { EpisodeSelection } from './services/playback';
 import type {
   AppSettings,
   AppView,
@@ -58,7 +58,6 @@ interface ActivePlayback {
   lineId?: string;
   episodeId?: string;
   resumeTime?: number;
-  switchNotice?: string;
 }
 
 export default function App() {
@@ -230,19 +229,8 @@ export default function App() {
   );
 
   const handleSwitchSourceItem = useCallback(
-    (nextItem: MediaItem, preferredEpisodeIndex: number, resumeTimeSec: number) => {
-      const resolved = resolveSwitchSourceEpisode(
-        nextItem.lines,
-        preferredEpisodeIndex,
-        resumeTimeSec
-      );
-      setPlayback({
-        item: nextItem,
-        lineId: resolved.lineId,
-        episodeId: resolved.episodeId,
-        resumeTime: resolved.resumeTime,
-        switchNotice: resolved.switchNotice,
-      });
+    (item: MediaItem, selection: EpisodeSelection, resumeTime: number) => {
+      setPlayback({ item, ...selection, resumeTime });
     },
     []
   );
@@ -704,7 +692,6 @@ export default function App() {
             initialLineId={playback.lineId}
             initialEpisodeId={playback.episodeId}
             initialResumeTime={playback.resumeTime}
-            switchNotice={playback.switchNotice}
             isBookmarked={bookmarkMap.has(playback.item.id)}
             skipConfig={
               skipConfigs[playback.item.id] || {
@@ -739,7 +726,7 @@ export default function App() {
 
       <DetailModal
         item={detailItem}
-        sources={sources}
+        sources={browsingSources}
         historyEntry={detailItem ? historyMap.get(detailItem.id) : undefined}
         bookmarkStatus={detailItem ? bookmarkMap.get(detailItem.id)?.status : undefined}
         skipConfig={
