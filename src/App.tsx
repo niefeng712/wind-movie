@@ -684,12 +684,23 @@ export default function App() {
         )}
 
         {playback && (
-          <div hidden={view !== 'player'}>
           <PlayerView
             key={JSON.stringify([playback.item.id, playback.lineId, playback.episodeId])}
-            shortcutsEnabled={view === 'player' && !searchOpen && !detailItem}
+            mini={view !== 'player' || searchOpen || !!detailItem}
+            onRestore={() => {
+              setSearchOpen(false);
+              if (view !== 'player') setPreviousView(view);
+              navigate('player');
+            }}
+            onStop={() => {
+              setPlayback(null);
+              if (view === 'player') {
+                setView(previousView);
+                window.scrollTo({ top: 0, behavior: 'instant' });
+              }
+            }}
             item={playback.item}
-            sources={sources}
+            sources={browsingSources}
             initialLineId={playback.lineId}
             initialEpisodeId={playback.episodeId}
             initialResumeTime={playback.resumeTime}
@@ -710,15 +721,6 @@ export default function App() {
             onAddDanmaku={handleAddDanmaku}
             onSwitchSourceItem={handleSwitchSourceItem}
           />
-          </div>
-        )}
-        {playback && view !== 'player' && (
-          <div className="fixed bottom-4 right-4 z-30 flex max-w-[90vw] items-center gap-3 rounded-xl border border-hairline bg-surface px-4 py-3 text-sm shadow-lg">
-            <button className="truncate text-accent" onClick={() => { setPreviousView(view); navigate('player'); }}>
-              返回播放 · {playback.item.title}
-            </button>
-            <button className="shrink-0" onClick={() => setPlayback(null)}>停止</button>
-          </div>
         )}
       </main>
 

@@ -1,8 +1,8 @@
-# 風的影视屋（wind-movie）四端打包与 Release 发布指南
+# 風的影视屋（wind-movie）打包与 Release 发布指南
 
 ## 安装与更新限制
 
-- 默认沿用旧打包方式，无需配置生产签名材料。Windows 和 macOS 需手动下载更新，通用清单不提供签名自动升级。
+- 默认沿用现有打包方式，无需配置生产签名材料。Windows 客户端可在应用内下载对应安装包并校验 GitHub 提供的 SHA-256，也可手动下载安装。macOS 需手动下载更新。
 - Android 使用调试签名，签名变化时无法覆盖安装，卸载前请先备份数据。iOS 需另行签名安装。
 
 | 平台 | 产物文件 | 说明 |
@@ -16,9 +16,9 @@
 
 ## 一、如何发布 Release
 
-1. 统一 package.json、Cargo.toml、tauri.conf.json 和源管理页的版本号，推送到 main，不预先创建标签。
-2. 在 Actions → Build and Release Multi-Platform → Run workflow 中选择 main，标签留空或填写对应的稳定版标签（如 v3.0.5）。
-3. 四端构建均成功、六个安装附件均已上传且非空后，生成并上传 latest.json，再将草稿发布为最新版。失败时检查 Actions 日志，不手动公开不完整的草稿。
+1. 统一 package.json、Cargo.toml、tauri.conf.json 和源管理页的版本号。推送到 main 时自动构建 Windows 和 Android，无需预先创建标签。
+2. 需要手动触发时，在 Actions → Build and Release Multi-Platform → Run workflow 中选择 main。标签留空或填写与 package.json 一致的稳定版标签。仅在需要发布 Apple 平台时启用 `include_apple`。
+3. 所选平台构建成功且必需附件均已上传后，流程会生成 latest.json 并公开 Release。失败时检查 Actions 日志，保留草稿以便重试。v3.2.1 仅发布 Windows 和 Android。
 
 ## 二、关于「直连播放」与「内置跨域中转」的说明
 

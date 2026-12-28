@@ -1,0 +1,111 @@
+"""Run after npm run build with Python Playwright, Chrome and ffmpeg. No external media."""
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+from playwright.sync_api import sync_playwright
+
+ROOT = Path(__file__).resolve().parents[1]
+ORIGIN = "https://wind.test"
+
+
+def exercise(browser, size, folder):
+    page = browser.new_page(viewport=size)
+    page.set_default_timeout(10000)
+    films = [dict(vod_id=i, vod_name=f"Demo{i}", type_name="电影", vod_play_from="hls",
+                  vod_play_url=f"正片${ORIGIN}/{i}/test.m3u8") for i in range(1, 7)]
+    delayed = False
+
+    def serve(route):
+        nonlocal delayed
+        url = urlsplit(route.request.url)
+        path = url.path
+        if url.hostname != "wind.test":
+            return route.abort()
+        if "vod" in path:
+            return route.fulfill(json=dict(code=1, list=films, total=6, pagecount=1))
+        if "m3u8" in path:
+            return route.fulfill(path=folder/"test.m3u8", content_type="application/vnd.apple.mpegurl")
+        if path.endswith("test4.ts") and size["width"] > 1000 and not delayed:
+            delayed = True
+            time.sleep(10)
+        if path.endswith(".ts"):
+            return route.fulfill(path=folder/Path(path).name, content_type="video/mp2t")
+        if path == "/" or path.startswith("/assets/"):
+            return route.fulfill(path=ROOT/"dist"/(path.strip("/") or "index.html"))
+        return route.abort()
+    page.route("**/*", serve)
+    page.add_init_script("""localStorage.wind_movie_sources_v1=JSON.stringify([
+      {id:"local",type:"maccms",name:"Local",enabled:true,url:"https://wind.test/api.php/provide/vod/"}]);""")
+    page.add_init_script("""window.videoEvents = [];
+      for (const event of ['play', 'pause', 'playing', 'waiting', 'seeking', 'emptied', 'ended', 'error']) {
+        document.addEventListener(event, e => {
+          if (e.target instanceof HTMLVideoElement) {
+            videoEvents.push([event, e.target.currentTime, e.target.readyState, performance.now()]);
+          }
+        }, true);
+      }""")
+    page.goto(ORIGIN)
+    page.locator('[aria-label="播放 Demo1"]').first.evaluate("el=>el.click()")
+    page.wait_for_function("document.querySelector('video')?.currentTime>0.4")
+    page.evaluate("window.original=document.querySelector('video')")
+    if size["width"] > 1000:
+        page.wait_for_function("original.currentTime > 9 && !original.paused", timeout=26000)
+        assert delayed, "Delayed fragment must be requested"
+        page.keyboard.press("Control+k")
+        page.get_by_role("button", name="还原播放器").wait_for()
+        page.keyboard.press("Escape")
+        page.get_by_text("返回", exact=True).first.wait_for()
+        assert page.evaluate("original===document.querySelector('video') && !original.paused")
+    page.get_by_text("返回", exact=True).first.click()
+    video = page.locator("video")
+    assert video.count() == 1 and video.is_visible(), "Browsing must show a floating video"
+    box = video.bounding_box()
+    assert box["x"] > 0 and box["y"] > 0 and box["width"] < size["width"] * .75
+    assert 0 <= size["width"] - box["x"] - box["width"] < 40
+    assert 0 <= size["height"] - box["y"] - box["height"] < 96
+    page.locator('[aria-label="播放 Demo2"]').first.evaluate("el=>el.parentElement.parentElement.click()")
+    detail = page.locator('[aria-label="Demo2 详情"]')
+    detail.wait_for()
+    assert page.evaluate("""() => {
+      const r=original.getBoundingClientRect();
+      return original === document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
+    }"""), "The modal must not cover the playing video"
+    t = page.evaluate("original.currentTime")
+    page.wait_for_function("t => original.currentTime > t+0.4", arg=t)
+    page.get_by_role("button", name="移动小窗").click()
+    assert video.bounding_box()["x"] < 32
+    assert video.evaluate("el => el===original"), page.evaluate("videoEvents")
+    t = page.evaluate("original.currentTime")
+    page.wait_for_function("t => original.currentTime > t+0.4", arg=t)
+    page.get_by_role("button", name="小窗暂停").click()
+    assert page.evaluate("original.paused")
+    page.get_by_role("button", name="小窗播放").click()
+    page.wait_for_function("!original.paused")
+    video.click()
+    page.get_by_text("返回", exact=True).first.wait_for()
+    assert video.evaluate("el=>el===original && !el.paused")
+    page.get_by_text("返回", exact=True).first.click()
+    page.locator('[aria-label="播放 Demo2"]').first.evaluate("el=>el.parentElement.parentElement.click()")
+    detail.get_by_text("立即播放").first.click()
+    page.wait_for_function("original.paused && document.querySelector('video')!==original && document.querySelector('video')?.currentTime>0.4")
+    page.keyboard.press("Control+k")
+    page.get_by_role("button", name="停止播放并关闭小窗").click()
+    assert video.count() == 0
+    page.keyboard.press("Escape")
+    assert page.locator('[aria-label="播放 Demo1"]').first.is_visible(), "Stopping during search must return to browsing"
+    print("OK", size)
+    page.close()
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as temp, sync_playwright() as pw:
+        folder = Path(temp)
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24",
+                        "-t", "40", "-c:v", "libx264", "-preset", "ultrafast", "-g", "48", "-hls_time", "2",
+                        "-hls_list_size", "0", str(folder/"test.m3u8")], check=True)
+        browser = pw.chromium.launch(channel="chrome", headless=True, args=["--autoplay-policy=no-user-gesture-required"])
+        for width, height in [(1366, 768), (390, 844)]:
+            exercise(browser, dict(width=width, height=height), folder)
+        browser.close()

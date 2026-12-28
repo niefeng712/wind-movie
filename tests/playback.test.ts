@@ -106,7 +106,7 @@ test('安卓播放检测跟随相对地址并区分分片失败和接口成功',
   assert.match(await probePlayback(source), /首个分片可读取/);
 });
 
-import { refreshEpisodeUrl } from '../src/services/vodAdapter';
+import { refreshEpisodeUrl, findAlternativeSourcesForMedia } from '../src/services/vodAdapter';
 
 test('仅直连保留线路设置，备用接口只接收查询字段，刷新仅匹配同一集', async t => {
   const calls: URL[] = [];
@@ -149,4 +149,29 @@ test('加速播放多缓冲，片尾不要求额外分片', () => {
   assert.equal(refillTarget(100, 2), 12);
   assert.equal(refillTarget(3, 1), 2.75);
   assert.equal(refillTarget(0.1, 1), 0);
+});
+
+test('切换网络后可重试上次超时的片源，编辑接口后不再复用旧的同名影片', async t => {
+  const other = { ...source, id: 'alt', name: 'other', url: 'https://alt.invalid/api' };
+  let available = false;
+  const old = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: {
+    __TAURI_INTERNALS__: { invoke: async (cmd: string, {url}: {url:string}) => {
+      if (cmd !== 'native_fetch_text') return;
+      const host = new URL(url).hostname;
+      if (host === 'alt.invalid' && !available) throw new Error('连接超时');
+      return JSON.stringify({list: [{ vod_id: host === 'edited.invalid' ? 3 : 2, vod_name: '同一部测试影片',
+        vod_play_from: '线路', vod_play_url: '正片$https://media.invalid/test.m3u8' }]});
+    }}
+  }});
+  t.after(() => { if (old) Object.defineProperty(globalThis, 'window', old); else Reflect.deleteProperty(globalThis, 'window'); });
+  t.mock.method(globalThis, 'fetch', async () => { throw new Error('断网'); });
+  const [item] = (await fetchRemoteCatalog(source, { keyword: '测试影片' })).items;
+  const search = () => findAlternativeSourcesForMedia(item, [source, other]);
+  assert.equal((await search()).length, 1);
+  available = true;
+  const recovered = await search();
+  assert.equal(recovered.length, 2);
+  other.url = 'https://edited.invalid/api';
+  assert.notEqual((await search())[1].item.id, recovered[1].item.id);
 });

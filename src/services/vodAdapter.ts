@@ -547,6 +547,7 @@ export function clearCatalogPageCache() {
   sourceCategoryCache.clear();
   sourceUnfilteredTotalCache.clear();
   sourceFilterSupportCache.clear();
+  alternativeSourceCache.clear();
 }
 
 export function clearSourceFailure(source: VodSource) {
@@ -1852,7 +1853,8 @@ export async function findAlternativeSourcesForMedia(
 
   const targetNorm = normalizeMediaTitle(currentItem.title);
   const queryKeyword = extractSearchTitle(currentItem.title);
-  const cacheKey = `${targetNorm}::${realSources.map((s) => s.id).sort().join(',')}`;
+  const generation = catalogGeneration;
+  const cacheKey = JSON.stringify([targetNorm, currentItem.year, realSources.map(sourceNetworkKey).sort()]);
 
   if (!options.forceRefresh) {
     const cached = alternativeSourceCache.get(cacheKey);
@@ -1896,10 +1898,15 @@ export async function findAlternativeSourcesForMedia(
     }
   });
 
-  alternativeSourceCache.set(cacheKey, {
-    timestamp: Date.now(),
-    matches: results,
-  });
+  // A cancelled lookup or a network outage must not hide available alternatives for five minutes.
+  if (generation === catalogGeneration && !options.signal?.aborted) {
+    if (settled.every(entry => entry.status === 'fulfilled')) {
+      if (alternativeSourceCache.size >= 64) alternativeSourceCache.clear();
+      alternativeSourceCache.set(cacheKey, { timestamp: Date.now(), matches: results });
+    } else {
+      alternativeSourceCache.delete(cacheKey);
+    }
+  }
 
   return results;
 }

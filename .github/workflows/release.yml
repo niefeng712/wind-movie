@@ -110,6 +110,9 @@ jobs:
           if [[ "$TAG" == 'v3.2.0' ]]; then
             NOTES="Windows 和 Android 支持修改同一资源主接口、错峰请求备用接口、校验片单和合并重复请求。测速显示实际接口。优化 HLS 卡顿恢复，浏览片库时保留播放，点击新影片播放后切换。Windows 后续更新支持同次下载续传。没有新增或替换用户资源。Android 使用调试签名，请先备份数据。"
           fi
+          if [[ "$TAG" == 'v3.2.1' ]]; then
+            NOTES="浏览片库、搜索和查看详情时，当前影片在可移动小窗继续播放。点击播放才切换新片。修复网络中断后片源切换列表缓存不完整的问题。Windows 优化慢视频分片的重试，新增 GitHub 官方更新包备用入口并保留 SHA-256 校验。Android 使用调试签名，请先备份数据。"
+          fi
           gh release create "$TAG" --draft \
             --target "${{ github.sha }}" \
             --title "風的影视屋 ($TAG)" \

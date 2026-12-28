@@ -224,7 +224,8 @@ fn media_proxy_client(refresh: bool) -> Result<reqwest::Client, String> {
 fn media_direct_client() -> Result<&'static reqwest::Client, String> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     CLIENT
-        .get_or_init(|| build_client(true, 25))
+        // Without a system proxy the two routes otherwise use identical TLS and HTTP settings.
+        .get_or_init(|| build_client_with_options(true, 25, 8, true, true, false))
         .as_ref()
         .map_err(|e| e.clone())
 }
@@ -611,6 +612,17 @@ struct MediaUpstreamResponse {
     body: Vec<u8>,
 }
 
+fn media_request_error(e: reqwest::Error) -> String {
+    // Keep the full URL and signed query out of the app log.
+    match format_reqwest_error(&e).as_str() {
+        reason @ ("超时" | "建立连接超时" | "DNS解析失败" | "连接被重置" | "连接被中断"
+            | "连接被拒绝" | "网络不可达" | "连接意外断开(EOF)" | "证书校验失败"
+            | "TLS握手失败" | "响应解压失败" | "重定向过多") => reason.to_owned(),
+        _ if e.is_body() || e.is_decode() => "读取失败".into(),
+        _ => "连接失败".into(),
+    }
+}
+
 async fn send_media_get(
     client: &reqwest::Client,
     target: &str,
@@ -638,7 +650,7 @@ async fn send_media_get(
     let resp = req
         .send()
         .await
-        .map_err(|e| format_error_chain(&e))?;
+        .map_err(media_request_error)?;
 
     let status = resp.status();
     let final_url = resp.url().clone();
@@ -657,7 +669,7 @@ async fn send_media_get(
     let bytes = resp
         .bytes()
         .await
-        .map_err(|e| format_error_chain(&e))?;
+        .map_err(media_request_error)?;
 
     Ok(MediaUpstreamResponse {
         status_code: status.as_u16(),
@@ -771,6 +783,43 @@ mod media_tests {
     }
 
     #[test]
+    fn slow_segment_does_not_block_a_working_alternate() {
+        let mut attempts = Vec::new();
+        let get = |direct: bool| {
+            attempts.push(direct);
+            async move {
+                if !direct {
+                    std::future::pending::<()>().await;
+                }
+                Ok(MediaUpstreamResponse {
+                    status_code: 206,
+                    reason: "Partial Content",
+                    final_url: reqwest::Url::parse("https://example.org/seg.ts").unwrap(),
+                    content_type: "video/mp2t".into(),
+                    content_range: Some("bytes 0-2/6".into()),
+                    body: b"seg".to_vec(),
+                })
+            }
+        };
+        let (response, route) = tauri::async_runtime::block_on(
+            fetch_segment(MediaRoute::System, Duration::from_millis(5), Duration::from_secs(1), get)
+        ).unwrap();
+        assert_eq!(attempts, [false, true]);
+        assert_eq!(route, MediaRoute::Direct);
+        assert_eq!(response.content_range.as_deref(), Some("bytes 0-2/6"));
+        assert_eq!(response.body.as_slice(), b"seg");
+    }
+
+    #[test]
+    fn stalled_segment_routes_share_a_deadline() {
+        let failed = tauri::async_runtime::block_on(fetch_segment(
+            MediaRoute::Direct, Duration::from_millis(5), Duration::from_millis(50),
+            |_| std::future::pending(),
+        ));
+        assert!(matches!(failed, Err(reason) if reason.contains("超时")));
+    }
+
+    #[test]
     fn relative_playlists_and_segments_keep_signed_query() {
         let base = reqwest::Url::parse("https://example.org/a/main.m3u8").unwrap();
         let local = "http://127.0.0.1:12345/media?url=";
@@ -855,6 +904,68 @@ fn is_geo_blocked_response(status: u16, body: &[u8]) -> bool {
         || lower.contains("not available in your country")
 }
 
+// Avoid two consecutive 12-second stalls. Keep both futures local so returning
+// a valid segment drops the outstanding request, including its response body.
+async fn fetch_segment<F>(
+    preferred: MediaRoute,
+    stagger: Duration,
+    budget: Duration,
+    mut get: impl FnMut(bool) -> F,
+) -> Result<(MediaUpstreamResponse, MediaRoute), String>
+where
+    F: std::future::Future<Output = Result<MediaUpstreamResponse, String>>,
+{
+    let direct = preferred == MediaRoute::Direct;
+    let other = if direct { MediaRoute::System } else { MediaRoute::Direct };
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut request = |direct| {
+        let upstream = get(direct);
+        async move {
+            let response = tokio::time::timeout_at(deadline, upstream).await
+                .map_err(|_| "分片超时".to_string())??;
+            if matches!(response.status_code, 200 | 206)
+                && !valid_segment(response.status_code, &response.body)
+            {
+                return Err("分片内容无效".to_string());
+            }
+            Ok(response)
+        }
+    };
+    let primary = request(direct);
+    tokio::pin!(primary);
+    let mut first = match tokio::time::timeout(stagger, &mut primary).await {
+        Ok(Ok(response)) if !is_retryable_status(response.status_code) => {
+            return Ok((response, preferred));
+        }
+        Ok(result) => Some(result),
+        Err(_) => None,
+    };
+
+    let alternate = request(!direct);
+    tokio::pin!(alternate);
+    let mut second = None;
+    while first.is_none() || second.is_none() {
+        let (result, is_primary) = tokio::select! {
+            response = &mut primary, if first.is_none() => (response, true),
+            response = &mut alternate, if second.is_none() => (response, false),
+        };
+        match result {
+            Ok(response) if matches!(response.status_code, 200 | 206) => {
+                return Ok((response, if is_primary { preferred } else { other }));
+            }
+            failed if is_primary => first = Some(failed),
+            failed => second = Some(failed),
+        }
+    }
+    // Retain the preferred HTTP status when neither route returned video.
+    match (first, second) {
+        (Some(Ok(response)), _) => Ok((response, preferred)),
+        (_, Some(Ok(response))) => Ok((response, other)),
+        (Some(Err(a)), Some(Err(b))) => Err(format!("{preferred:?} {a}，{other:?} {b}")),
+        _ => unreachable!(),
+    }
+}
+
 // A route hint belongs to one playlist tree, never to a global host cache.
 async fn fetch_with_fallback<F>(
     route: MediaRoute,
@@ -868,6 +979,9 @@ where
     let direct = route == MediaRoute::Direct;
     let preferred = if direct { MediaRoute::Direct } else { MediaRoute::System };
     let other = if direct { MediaRoute::System } else { MediaRoute::Direct };
+    if auto && !playlist {
+        return fetch_segment(preferred, Duration::from_secs(2), Duration::from_secs(14), get).await;
+    }
     match get(direct).await {
         Ok(first) if retry_media_status(first.status_code, auto) => {
             // Never replace a meaningful HTTP error with a gateway error or an HTML page.
@@ -905,10 +1019,10 @@ async fn fetch_media(
         attempt = attempt.saturating_add(1);
         async move {
             let client = if direct {
-                media_direct_client()?.clone()
+                media_direct_client().cloned()
             } else {
-                media_proxy_client(refresh)?
-            };
+                media_proxy_client(refresh)
+            }.map_err(|_| "媒体客户端不可用".to_string())?;
             send_media_get(&client, target, range_header, auto_playlist).await
         }
     }).await
@@ -1113,6 +1227,8 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
             };
             if !matches!(res.status_code, 200 | 206) || lower_ct.contains("text/html") {
                 log_media(&format!("{route:?} {origin} HTTP {}", res.status_code));
+            } else if started.elapsed() >= Duration::from_secs(2) {
+                log_media(&format!("{route:?} 慢响应 HTTP {} ({} KB)", res.status_code, res.body.len() / 1024));
             }
             write_marked_response(
                 &mut stream,
@@ -1124,8 +1240,8 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
                 origin,
             );
         }
-        Err(_) => {
-            log_media("连接失败");
+        Err(reason) => {
+            log_media(&reason);
             write_marked_response(
                 &mut stream,
                 502,
@@ -1638,6 +1754,7 @@ struct CachedUpdateAsset {
     version: String,
     filename: String,
     url: String,
+    asset_id: Option<u64>,
     sha256: String,
     cached_at: std::time::Instant,
 }
@@ -1744,14 +1861,15 @@ async fn fetch_latest_github_release(log_steps: bool) -> Result<serde_json::Valu
 fn find_release_asset<'a>(
     release: &'a serde_json::Value,
     expected_name: &str,
-) -> Option<(&'a str, String)> {
+) -> Option<(&'a str, String, Option<u64>)> {
     let assets = release.get("assets")?.as_array()?;
     for asset in assets {
         let name = asset.get("name").and_then(|v| v.as_str())?;
         if name == expected_name {
             let url = asset.get("browser_download_url").and_then(|v| v.as_str())?;
             let digest = extract_expected_sha256(asset.get("digest").and_then(|v| v.as_str()))?;
-            return Some((url, digest));
+            let asset_id = asset.get("id").and_then(|id| id.as_u64()).filter(|id| *id > 0);
+            return Some((url, digest, asset_id));
         }
     }
     None
@@ -1787,28 +1905,61 @@ fn valid_update_range(range: Option<&str>, offset: u64, expected: Option<u64>, s
     range == Some(exact.as_str())
 }
 
+fn update_download_request(
+    client: &reqwest::Client,
+    browser: &reqwest::Url,
+    asset_id: Option<u64>,
+    offset: u64,
+) -> reqwest::RequestBuilder {
+    // Never take an alternate URL from the manifest. Only the selected asset's
+    // numeric ID is used, and both paths must pass the same official SHA-256.
+    let mut request = match asset_id {
+        Some(id) => client.get(format!(
+            "https://api.github.com/repos/niefeng712/wind-movie/releases/assets/{id}"
+        )).header("Accept", "application/octet-stream"),
+        None => client.get(browser.clone()),
+    }.header("Accept-Encoding", "identity");
+    if offset > 0 {
+        request = request.header("Range", format!("bytes={offset}-"));
+    }
+    request
+}
+
 #[cfg(target_os = "windows")]
-async fn download_update_file(url: &reqwest::Url, dest: &std::path::Path) -> Result<u64, String> {
-    let mut errors: Vec<String> = Vec::with_capacity(4);
+async fn download_update_file(
+    url: &reqwest::Url,
+    asset_id: Option<u64>,
+    dest: &std::path::Path,
+) -> Result<u64, String> {
+    // Alternate GitHub's two official entry points early. Keep all four
+    // browser routes available if the public API is rate limited or unavailable.
+    let attempts = [
+        (3usize, false), (0, true), (1, false),
+        (3, true), (0, false), (2, false),
+    ].into_iter().filter(|&(_, api)| !api || asset_id.is_some()).collect::<Vec<_>>();
+    let count = attempts.len();
+    let mut errors: Vec<String> = Vec::with_capacity(count);
     let mut offset = 0u64;
     let mut expected = None;
     // Only resume inside this update, for the same immutable release asset.
-    for (idx, route_idx) in [3usize, 0, 1, 2].into_iter().enumerate() {
-        let (label, disable_proxy, native_tls, http1_only) = &UPDATE_ROUTES[route_idx];
+    for (idx, (route_idx, api)) in attempts.into_iter().enumerate() {
+        let (route, disable_proxy, native_tls, http1_only) = &UPDATE_ROUTES[route_idx];
+        let endpoint = if api { "GitHub API" } else { "GitHub Release" };
+        let label = format!("{endpoint} · {route}");
         set_update_download_metrics(
             offset,
             expected,
             0,
-            format!("正在连接下载服务器（方式 {}/4：{label}）…", idx + 1),
-            Some(format!("开始下载（方式 {}/4：{label}）…", idx + 1)),
+            format!("正在连接下载服务器（方式 {}/{count}：{label}）…", idx + 1),
+            Some(format!("开始下载（方式 {}/{count}：{label}）…", idx + 1)),
         );
         let client = match build_update_http_client_opts(
             *disable_proxy,
             *native_tls,
             *http1_only,
-            5,
-            7,
-            if idx == 3 { 300 } else { 90 },
+            if idx < 2 { 5 } else { 9 },
+            12,
+            if idx + 1 == count || api { 300 } else { 90 },
         ) {
             Ok(c) => c,
             Err(e) => {
@@ -1818,10 +1969,7 @@ async fn download_update_file(url: &reqwest::Url, dest: &std::path::Path) -> Res
             }
         };
 
-        let mut request = client.get(url.clone()).header("Accept-Encoding", "identity");
-        if offset > 0 {
-            request = request.header("Range", format!("bytes={offset}-"));
-        }
+        let request = update_download_request(&client, url, if api { asset_id } else { None }, offset);
         let mut resp = match request.send().await {
             Ok(r) => r,
             Err(e) => {
@@ -1843,9 +1991,14 @@ async fn download_update_file(url: &reqwest::Url, dest: &std::path::Path) -> Res
             let reason = format!("HTTP {}", status.as_u16());
             errors.push(format!("{label}:{reason}"));
             append_update_info_log(format!("{label}返回 {reason}"));
-            if !is_retryable_status(status.as_u16()) {
-                return Err(format!("下载更新包失败（{reason}）"));
-            }
+            // An API-specific HTTP error must not suppress the browser fallback.
+            continue;
+        }
+        let content_type = resp.headers().get("content-type")
+            .and_then(|h| h.to_str().ok()).unwrap_or("").to_ascii_lowercase();
+        if content_type.contains("json") || content_type.starts_with("text/html") {
+            errors.push(format!("{label}:未返回安装包"));
+            append_update_info_log(format!("{label}未返回安装包，保留已有下载进度"));
             continue;
         }
 
@@ -1902,7 +2055,7 @@ async fn download_update_file(url: &reqwest::Url, dest: &std::path::Path) -> Res
                     }
                     let elapsed = attempt_started.elapsed().as_secs_f64().max(0.05);
                     let speed_bps = ((total - offset) as f64 / elapsed) as u64;
-                    if idx + 1 < UPDATE_ROUTES.len()
+                    if !api && idx + 1 < count
                         && elapsed >= 6.0
                         && speed_bps < 128 * 1024
                         && total_len.map_or(true, |len| len.saturating_sub(total) > 512 * 1024)
@@ -2330,11 +2483,12 @@ async fn check_desktop_update(app: tauri::AppHandle) -> Result<Option<serde_json
             format!("wind-movie-v{latest}-windows-x64-portable.zip")
         };
         match find_release_asset(&release, &expected_name) {
-            Some((url, digest)) if validate_windows_update_asset_url(url, tag, &expected_name).is_ok() => {
+            Some((url, digest, asset_id)) if validate_windows_update_asset_url(url, tag, &expected_name).is_ok() => {
                 save_cached_update_asset(CachedUpdateAsset {
                     version: latest.to_string(),
                     filename: expected_name.clone(),
                     url: url.to_string(),
+                    asset_id,
                     sha256: digest,
                     cached_at: std::time::Instant::now(),
                 });
@@ -2431,7 +2585,7 @@ async fn apply_desktop_update(app: tauri::AppHandle, version: String) -> Result<
                 format!("wind-movie-v{target_ver}-windows-x64-portable.zip")
             };
 
-            let (url, expected_sha256) = if let Some(cached) =
+            let (url, expected_sha256, asset_id) = if let Some(cached) =
                 take_fresh_cached_update_asset(&target_ver, &expected_name)
             {
                 let validated = validate_windows_update_asset_url(
@@ -2440,7 +2594,7 @@ async fn apply_desktop_update(app: tauri::AppHandle, version: String) -> Result<
                     &expected_name,
                 )?;
                 log_update_step("checking", 8, format!("复用已校验的官方更新信息：{expected_name}"));
-                (validated, cached.sha256)
+                (validated, cached.sha256, cached.asset_id)
             } else {
                 log_update_step("checking", 6, "正在获取官方最新 Release 与 SHA-256 校验信息…");
                 let release = fetch_latest_github_release(true).await?;
@@ -2454,11 +2608,11 @@ async fn apply_desktop_update(app: tauri::AppHandle, version: String) -> Result<
                     return Err("最新版本已变化，请重新检查更新".to_string());
                 }
 
-                let (raw_url, expected_sha256) = find_release_asset(&release, &expected_name)
+                let (raw_url, expected_sha256, asset_id) = find_release_asset(&release, &expected_name)
                     .ok_or_else(|| "当前版本缺少可用的更新包或官方 SHA-256 校验信息".to_string())?;
                 let url = validate_windows_update_asset_url(raw_url, tag, &expected_name)?;
                 log_update_step("checking", 8, format!("已锁定官方更新包：{expected_name}"));
-                (url, expected_sha256)
+                (url, expected_sha256, asset_id)
             };
 
             let stamp = std::time::SystemTime::now()
@@ -2473,7 +2627,7 @@ async fn apply_desktop_update(app: tauri::AppHandle, version: String) -> Result<
                 .map_err(|e| format!("创建临时更新目录失败: {e}"))?;
 
             let pkg_path = tmp_dir.join(&expected_name);
-            if let Err(err) = download_update_file(&url, &pkg_path).await {
+            if let Err(err) = download_update_file(&url, asset_id, &pkg_path).await {
                 let _ = std::fs::remove_dir_all(&tmp_dir);
                 return Err(err);
             }
@@ -2651,6 +2805,42 @@ fn main() {
 #[cfg(test)]
 mod updater_tests {
     use super::*;
+
+    #[test]
+    fn github_alternate_uses_the_selected_asset_id_and_preserves_range() {
+        let digest = "a".repeat(64);
+        let release = serde_json::json!({"assets": [
+            {"name":"other.exe", "id":1},
+            {"name":"app.zip", "id":42, "url":"https://example.invalid/not-used",
+             "browser_download_url":"https://github.com/niefeng712/wind-movie/releases/download/v1.0.0/app.zip",
+             "digest":format!("sha256:{digest}")}
+        ]});
+        let (url, hash, asset_id) = find_release_asset(&release, "app.zip").unwrap();
+        let browser = validate_windows_update_asset_url(url, "v1.0.0", "app.zip").unwrap();
+        assert_eq!(hash, digest);
+        let client = reqwest::Client::new();
+        let request = update_download_request(&client, &browser, asset_id, 123).build().unwrap();
+        assert_eq!(request.url().as_str(), "https://api.github.com/repos/niefeng712/wind-movie/releases/assets/42");
+        assert_eq!(request.headers()["accept"], "application/octet-stream");
+        assert_eq!(request.headers()["range"], "bytes=123-");
+        let original = update_download_request(&client, &browser, None, 0).build().unwrap();
+        assert_eq!(original.url(), &browser);
+        assert!(!original.headers().contains_key("range"));
+    }
+
+    #[test]
+    fn malformed_asset_id_never_becomes_a_download_url() {
+        let mut release = serde_json::json!({"assets":[{"name":"app.exe",
+            "browser_download_url":"https://github.com/niefeng712/wind-movie/releases/download/v1.0.0/app.exe",
+            "digest":format!("sha256:{}", "c".repeat(64))
+        }]});
+        for id in [serde_json::json!(0), serde_json::json!("../bad"), serde_json::Value::Null] {
+            release["assets"][0]["id"] = id;
+            assert_eq!(find_release_asset(&release, "app.exe").unwrap().2, None);
+        }
+        release["assets"][0]["digest"] = serde_json::Value::Null;
+        assert!(find_release_asset(&release, "app.exe").is_none());
+    }
 
     #[test]
     fn parses_and_compares_semver() {

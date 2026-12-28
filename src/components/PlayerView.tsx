@@ -12,6 +12,8 @@ import {
   Loader2,
   Maximize,
   MessageSquare,
+  Move,
+  X,
   Minimize,
   Pause,
   PictureInPicture2,
@@ -44,7 +46,9 @@ import type {
 } from '../types/movie';
 
 interface PlayerViewProps {
-  shortcutsEnabled: boolean;
+  mini: boolean;
+  onRestore: () => void;
+  onStop: () => void;
   item: MediaItem;
   sources: VodSource[];
   initialLineId?: string;
@@ -70,7 +74,9 @@ interface PlayerViewProps {
 const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3];
 
 export function PlayerView({
-  shortcutsEnabled,
+  mini,
+  onRestore,
+  onStop,
   item,
   sources,
   initialLineId,
@@ -88,9 +94,13 @@ export function PlayerView({
   onAddDanmaku,
   onSwitchSourceItem,
 }: PlayerViewProps) {
+  const shortcutsEnabled = !mini;
+  const [corner, setCorner] = useState(0);
+  const positions = ['right-3 bottom-3', 'left-3 bottom-3', 'left-3 top-3', 'right-3 top-3'];
   const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const hlsRef = useRef<Hls | null>(null);
+  const cancelPendingRefill = useRef<(() => void) | null>(null);
   const retryCountRef = useRef(0);
   const triedModeFallbackRef = useRef(false);
   const autoSkippedEpRef = useRef<string | null>(null);
@@ -390,25 +400,36 @@ export function PlayerView({
     const cancelRefill = () => {
       window.clearInterval(refill);
       refill = undefined;
+      if (cancelPendingRefill.current === cancelRefill) cancelPendingRefill.current = null;
+    };
+    const resumeFromRefill = () => {
+      cancelRefill();
+      if (!video.error && !video.ended) video.play().catch(() => {
+        setIsPlaying(false);
+        setIsBuffering(false);
+      });
+    };
+    const onSeek = () => {
+      if (refill !== undefined) resumeFromRefill();
     };
     const onStall = () => {
       if (!hlsRef.current || video.paused || video.seeking || video.ended ||
           !Number.isFinite(video.duration) || video.played.length === 0 ||
           video.duration - video.currentTime < 1 || refill !== undefined) return;
       const started = performance.now();
+      cancelPendingRefill.current = cancelRefill;
       video.pause();
       setIsBuffering(true);
       refill = window.setInterval(() => {
         const ahead = bufferedAhead(video.buffered, video.currentTime);
         if (ahead < refillTarget(video.duration - video.currentTime, video.playbackRate)
             && performance.now() - started < 8000) return;
-        cancelRefill();
-        if (!video.error && !video.ended) video.play().catch(() => setIsBuffering(false));
+        resumeFromRefill();
       }, 250);
     };
     video.addEventListener('waiting', onStall);
     video.addEventListener('play', cancelRefill);
-    video.addEventListener('seeking', cancelRefill);
+    video.addEventListener('seeking', onSeek);
 
     const nativeHls = preferNativeHls(packagedApp && !isDesktopApp, video.canPlayType('application/vnd.apple.mpegurl'));
     if (isHls && !nativeHls && Hls.isSupported()) {
@@ -423,7 +444,7 @@ export function PlayerView({
         manifestLoadingTimeOut: autoRoute ? 18000 : 10000,
         ...(autoRoute ? { levelLoadingTimeOut: 18000 } : {}),
         manifestLoadingMaxRetry: 1,
-        fragLoadingTimeOut: autoRoute ? 26000 : 18000,
+        fragLoadingTimeOut: autoRoute ? 16000 : 18000,
         fragLoadingMaxRetry: 2,
         ...(settings.blockAds !== false
           ? {
@@ -551,7 +572,7 @@ export function PlayerView({
       cancelRefill();
       video.removeEventListener('waiting', onStall);
       video.removeEventListener('play', cancelRefill);
-      video.removeEventListener('seeking', cancelRefill);
+      video.removeEventListener('seeking', onSeek);
       refresh.abort();
       video.removeEventListener('loadedmetadata', applyInitialSeek);
       if (hlsRef.current) {
@@ -633,7 +654,12 @@ export function PlayerView({
   const togglePlay = useCallback(() => {
     const video = videoRef.current;
     if (!video) return;
-    if (video.paused) {
+    if (cancelPendingRefill.current) {
+      cancelPendingRefill.current();
+      setIsPlaying(false);
+      setIsBuffering(false);
+      persistProgress();
+    } else if (video.paused) {
       video.play().catch(() => { });
     } else {
       video.pause();
@@ -816,7 +842,10 @@ export function PlayerView({
       : 0;
 
   return (
-    <div className="mx-auto max-w-[1440px] px-4 py-6 sm:px-8">
+    <div className={mini
+      ? `fixed z-[60] ${positions[corner]} w-[min(55vw,22rem,72vh)] overflow-hidden rounded-xl border border-white/20 bg-black text-white shadow-2xl`
+      : 'mx-auto max-w-[1440px] px-4 py-6 sm:px-8'}>
+      {!mini && <>
       {/* Top breadcrumb & quick actions */}
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-3">
@@ -906,9 +935,10 @@ export function PlayerView({
         </div>
       )}
 
-      {/* Main layout */}
+      </>}
+      {/* The video stays mounted across navigation, search and detail overlays. */}
       <div
-        className={`grid gap-6 ${theaterMode ? 'grid-cols-1' : 'grid-cols-1 lg:grid-cols-[1fr_320px]'
+        className={mini ? '' : `grid gap-6 ${theaterMode ? 'grid-cols-1' : 'grid-cols-1 lg:grid-cols-[1fr_320px]'
           }`}
       >
         {/* Video Column */}
@@ -917,18 +947,19 @@ export function PlayerView({
             ref={containerRef}
             onMouseMove={revealControls}
             onMouseLeave={() => isPlaying && setShowControls(false)}
-            className="relative aspect-video w-full overflow-hidden rounded-2xl border border-hairline bg-black shadow-xl select-none"
+            className={mini ? 'relative aspect-video w-full bg-black' :
+              'relative aspect-video w-full overflow-hidden rounded-2xl border border-hairline bg-black shadow-xl select-none'}
           >
             <video
               ref={videoRef}
               playsInline
-              onClick={togglePlay}
-              onDoubleClick={toggleFullscreen}
+              onClick={mini ? onRestore : togglePlay}
+              onDoubleClick={mini ? undefined : toggleFullscreen}
               onPlay={() => setIsPlaying(true)}
-              onPause={() => setIsPlaying(false)}
+              onPause={() => { if (!cancelPendingRefill.current) setIsPlaying(false); }}
               onWaiting={() => setIsBuffering(true)}
               onPlaying={() => setIsBuffering(false)}
-              onCanPlay={() => setIsBuffering(false)}
+              onCanPlay={() => { if (!cancelPendingRefill.current) setIsBuffering(false); }}
               onEnded={() => {
                 const epKey = activeEpisode ? `${item.id}::${activeEpisode.id}` : '';
                 if (epKey && autoSkippedEpRef.current === epKey) return;
@@ -956,11 +987,11 @@ export function PlayerView({
                   setIsBuffering(false);
                 }
               }}
-              className={`h-full w-full ${objectFitClass}`}
+              className={`h-full w-full ${objectFitClass} ${mini ? 'cursor-pointer' : ''}`}
             />
 
             {/* Danmaku layer */}
-            {danmakuEnabled && activeDanmaku.length > 0 && (
+            {!mini && danmakuEnabled && activeDanmaku.length > 0 && (
               <div className="pointer-events-none absolute inset-x-0 top-4 bottom-20 overflow-hidden">
                 {activeDanmaku.map((note, idx) => (
                   <div
@@ -984,6 +1015,15 @@ export function PlayerView({
               </div>
             )}
 
+            {mini && streamError && (
+              <button onClick={onRestore} className="absolute inset-0 bg-black/80 text-sm text-white">播放出错，展开查看</button>
+            )}
+            {mini && isBuffering && !streamError && (
+              <div className="pointer-events-none absolute inset-0 grid place-items-center text-white" role="status" aria-label="正在缓冲">
+                <Loader2 className="size-5 animate-spin" aria-hidden="true" />
+              </div>
+            )}
+            {!mini && <>
             {/* Error overlay with self-healing options */}
             {streamError && (
               <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/85 p-6 text-center text-white">
@@ -1228,8 +1268,25 @@ export function PlayerView({
                 </div>
               </div>
             </div>
+            </>}
           </div>
-
+          {mini && (
+            <div className="flex items-center bg-zinc-950 px-1 text-white">
+              <button type="button" onClick={togglePlay} className="grid size-9 shrink-0 place-items-center hover:text-accent"
+                aria-label={isPlaying ? '小窗暂停' : '小窗播放'}>
+                {isPlaying ? <Pause size={16} /> : <Play size={16} />}
+              </button>
+              <button type="button" onClick={onRestore} className="min-w-0 flex-1 truncate text-left text-xs hover:text-accent"
+                title={item.title}>{item.title}</button>
+              <button type="button" onClick={() => setCorner(c => (c + 1) % positions.length)}
+                aria-label="移动小窗" title="换个角落" className="grid size-9 shrink-0 place-items-center hover:text-accent"><Move size={15} /></button>
+              <button type="button" onClick={onRestore} aria-label="还原播放器" title="还原播放器"
+                className="grid size-9 shrink-0 place-items-center hover:text-accent"><Maximize size={15} /></button>
+              <button type="button" onClick={onStop} aria-label="停止播放并关闭小窗" title="停止播放"
+                className="grid size-9 shrink-0 place-items-center hover:text-accent"><X size={17} /></button>
+            </div>
+          )}
+          {!mini && <>
           {/* Below player bar: danmaku note composer + proxy/skip toolbar */}
           <div className="mt-3 flex flex-col gap-3 rounded-xl border border-hairline bg-surface p-3 sm:flex-row sm:items-center sm:justify-between">
             <form onSubmit={handleSendDanmaku} className="flex flex-1 items-center gap-2">
@@ -1341,10 +1398,11 @@ export function PlayerView({
               {item.actors.length > 0 ? ` · 主演：${item.actors.join(' / ')}` : ''}
             </p>
           </div>
+          </>}
         </div>
 
         {/* Right Sidebar: Multi-Source Switcher, Lines & Episodes */}
-        <aside className="flex flex-col rounded-2xl border border-hairline bg-surface p-4">
+        {!mini && <aside className="flex flex-col rounded-2xl border border-hairline bg-surface p-4">
           {item.isRemote && realMacCmsSourceCount > 1 && (
             <div className="mb-4 border-b border-hairline pb-4">
               <div className="flex items-center justify-between gap-2">
@@ -1498,7 +1556,7 @@ export function PlayerView({
           <div className="mt-4 border-t border-hairline pt-3 text-xs text-ink-muted tabular-nums">
             本集本地弹幕笔记：{episodeDanmaku.length} 条
           </div>
-        </aside>
+        </aside>}
       </div>
     </div>
   );
