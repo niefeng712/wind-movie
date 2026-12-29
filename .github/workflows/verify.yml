@@ -1,0 +1,64 @@
+name: Playback verification
+on:
+  push:
+    branches: [fix/playback-328]
+  workflow_call:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --legacy-peer-deps --no-audit --no-fund
+      - run: npx tsx --test tests/*.test.ts
+      - run: npm run lint
+      - run: npm run build
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install playwright pyyaml
+      - run: python -m playwright install --with-deps chrome
+      - run: sudo apt-get update -qq && sudo apt-get install -y ffmpeg
+      - run: python tests/release_gate.py
+      - run: python tests/android_signing.py
+      - run: python tests/switch_player.py
+      - run: python tests/mini_player.py
+      - run: python tests/catalog_channels.py
+      - run: python tests/source_files.py
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - run: npm install --legacy-peer-deps --no-audit --no-fund
+      - run: npm install --no-save --legacy-peer-deps --no-audit --no-fund @tauri-apps/cli@^2
+      - run: npm run build
+      - name: Generate icons
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          $bmp = [System.Drawing.Bitmap]::new(1024,1024)
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.Clear([System.Drawing.Color]::FromArgb(8,9,12))
+          $g.FillEllipse([System.Drawing.Brushes]::Goldenrod,128,128,768,768)
+          $bmp.Save('verification-icon.png',[System.Drawing.Imaging.ImageFormat]::Png)
+          $g.Dispose()
+          $bmp.Dispose()
+          npx tauri icon verification-icon.png
+      - run: cargo test --manifest-path src-tauri/Cargo.toml

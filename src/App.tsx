@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowRight, Play } from 'lucide-react';
 import { CatalogView } from './components/CatalogView';
 import { DetailModal } from './components/DetailModal';
@@ -7,6 +7,7 @@ import { HeroShowcase } from './components/HeroShowcase';
 import { LibraryView } from './components/LibraryView';
 import { Navbar } from './components/Navbar';
 import { PlayerView } from './components/PlayerView';
+import { usePlayerDock } from './services/playerDock';
 import { PosterCard } from './components/PosterCard';
 import { SearchModal } from './components/SearchModal';
 import { SourceManagerView } from './components/SourceManagerView';
@@ -58,6 +59,7 @@ interface ActivePlayback {
   lineId?: string;
   episodeId?: string;
   resumeTime?: number;
+  failedSourceIds?: string[];
 }
 
 export default function App() {
@@ -86,6 +88,9 @@ export default function App() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [detailItem, setDetailItem] = useState<MediaItem | null>(null);
   const [playback, setPlayback] = useState<ActivePlayback | null>(null);
+  const mini = Boolean(playback && (view !== 'player' || searchOpen || detailItem));
+  const dockWidth = usePlayerDock(mini);
+  const scrollPositions = useRef<Partial<Record<AppView, number>>>({});
 
   // Sync Tailwind v4 dark class
   useEffect(() => {
@@ -188,9 +193,10 @@ export default function App() {
   }, [bookmarks]);
 
   const navigate = (nextView: AppView) => {
+    scrollPositions.current[view] = window.scrollY;
     setView(nextView);
     setDetailItem(null);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    requestAnimationFrame(() => window.scrollTo({ top: scrollPositions.current[nextView] ?? 0, behavior: 'instant' }));
   };
 
   const handlePlay = useCallback(
@@ -222,15 +228,23 @@ export default function App() {
         episodeId: targetEpId,
         resumeTime,
       });
-      setView('player');
-      window.scrollTo({ top: 0, behavior: 'instant' });
+      // Selecting another film while browsing replaces the docked playback,
+      // leaving the catalog, filters, page and scroll position in place.
+      if (!playback || view === 'player') {
+        scrollPositions.current[view] = window.scrollY;
+        setView('player');
+        window.scrollTo({ top: 0, behavior: 'instant' });
+      }
     },
-    [historyMap, view]
+    [historyMap, view, playback]
   );
 
   const handleSwitchSourceItem = useCallback(
-    (item: MediaItem, selection: EpisodeSelection, resumeTime: number) => {
-      setPlayback({ item, ...selection, resumeTime });
+    (item: MediaItem, selection: EpisodeSelection, resumeTime: number, automatic = false) => {
+      setPlayback(previous => ({ item, ...selection, resumeTime,
+        failedSourceIds: automatic && previous
+          ? [...(previous.failedSourceIds ?? []), previous.item.sourceId] : [],
+      }));
     },
     []
   );
@@ -342,7 +356,7 @@ export default function App() {
   }, []);
 
   return (
-    <div className="flex min-h-screen flex-col bg-canvas text-ink">
+    <div className="flex min-h-screen flex-col bg-canvas text-ink" style={dockWidth ? { marginLeft: dockWidth } : undefined}>
       <Navbar
         activeView={view}
         onNavigate={navigate}
@@ -674,7 +688,8 @@ export default function App() {
         {playback && (
           <PlayerView
             key={JSON.stringify([playback.item.id, playback.lineId, playback.episodeId])}
-            mini={view !== 'player' || searchOpen || !!detailItem}
+            mini={mini}
+            dockWidth={dockWidth}
             onRestore={() => {
               setSearchOpen(false);
               if (view !== 'player') setPreviousView(view);
@@ -692,6 +707,7 @@ export default function App() {
             initialLineId={playback.lineId}
             initialEpisodeId={playback.episodeId}
             initialResumeTime={playback.resumeTime}
+            failedSourceIds={playback.failedSourceIds ?? []}
             isBookmarked={bookmarkMap.has(playback.item.id)}
             skipConfig={
               skipConfigs[playback.item.id] || {

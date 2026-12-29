@@ -44,13 +44,14 @@ export function useSourceChoices(item: MediaItem | null, sources: VodSource[], e
     for (const source of sources) {
       if (source.id === item.sourceId || !isRealMacCmsSource(source)) continue;
       const result = results.get(source.id);
+      if (!result?.match) continue;
       const row: Choice = { sourceId: source.id, name: source.name,
         label: result?.message ?? (loading || !result ? '检索中' : '检索失败') };
       const target = result?.match?.item;
       if (target) {
         const selection = episodeName === undefined ? undefined : resolveSwitchSourceEpisode(target.lines, episodeName);
         if (episodeName !== undefined && !selection) {
-          row.label = '未匹配到本集或本期';
+          continue;
         } else {
           row.item = target;
           row.selection = selection;
@@ -58,7 +59,7 @@ export function useSourceChoices(item: MediaItem | null, sources: VodSource[], e
           row.label = selection ? '' : count > 1 ? count + '集' : target.lines.length + '线';
         }
       }
-      rows.push(row);
+      if (row.item) rows.push(row);
     }
     return rows;
   }, [item, sources, results, loading, episodeName]);
@@ -72,7 +73,7 @@ export function SourceSwitcher({ state, onSelect, sidebar = false }: {
   sidebar?: boolean;
 }) {
   const { choices, loading, reload } = state;
-  if (choices.length < 2) return null;
+  if (!choices.length) return null;
   const available = choices.filter(row => row.current || row.item).length;
   return (
     <section aria-label="片源切换" className={sidebar ? 'mb-4 border-b border-hairline pb-4' : 'border-t border-hairline px-6 py-4 sm:px-8'}>
@@ -80,7 +81,7 @@ export function SourceSwitcher({ state, onSelect, sidebar = false }: {
         <div className="flex items-center gap-1.5">
           <Database className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
           <h3 className="text-sm font-semibold text-ink">片源切换</h3>
-          <span className="text-[11px] text-ink-subtle tabular-nums">可用 {available}/{choices.length}</span>
+          <span className="text-[11px] text-ink-subtle tabular-nums">{available} 个片源</span>
         </div>
         <button type="button" disabled={loading} onClick={reload} title="重新检索各源同名影片"
           className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-ink-muted hover:text-ink disabled:opacity-40">

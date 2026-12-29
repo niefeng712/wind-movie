@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod dlna;
+mod player_dock;
 
 use std::error::Error;
 use std::io::{Read, Write};
@@ -774,6 +775,56 @@ async fn send_media_get(
 #[cfg(test)]
 mod media_tests {
     use super::*;
+    #[test]
+    fn relay_delivers_first_bytes_before_the_upstream_finishes() {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = format!("http://{}/slow.ts?token=x%2By", upstream.local_addr().unwrap());
+        let (release, gate) = std::sync::mpsc::channel();
+        let source = std::thread::spawn(move || {
+            let (mut socket, _) = upstream.accept().unwrap();
+            let head = read_request_head(&mut socket).unwrap();
+            assert!(head.starts_with("GET /slow.ts?token=x%2By "));
+            assert!(head.to_ascii_lowercase().contains("range: bytes=8-2055"));
+            socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp2t\r\nContent-Length: 2048\r\nContent-Range: bytes 8-2055/4096\r\nConnection: close\r\n\r\n").unwrap();
+            socket.write_all(&[0x47; 1024]).unwrap();
+            let _ = gate.recv_timeout(Duration::from_secs(3));
+            let _ = socket.write_all(&[0x48; 1024]);
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let relay = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            handle_media_connection(socket, format!("http://{address}"));
+        });
+        let mut player = TcpStream::connect(address).unwrap();
+        player.set_read_timeout(Some(Duration::from_millis(1200))).unwrap();
+        write!(player, "GET /media?route=direct&url={} HTTP/1.1\r\nHost: localhost\r\nRange: bytes=8-2055\r\n\r\n", percent_encode(&target)).unwrap();
+        let mut first = Vec::new();
+        let mut buffer = [0; 4096];
+        let timely = loop {
+            match player.read(&mut buffer) {
+                Ok(0) | Err(_) => break false,
+                Ok(n) => {
+                    first.extend_from_slice(&buffer[..n]);
+                    if let Some(i) = first.windows(4).position(|w| w == b"\r\n\r\n") {
+                        if first.len() > i + 4 { break true; }
+                    }
+                }
+            }
+        };
+        let _ = release.send(());
+        player.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+        let _ = player.read_to_end(&mut first);
+        source.join().unwrap();
+        relay.join().unwrap();
+        assert!(timely, "The player must receive data while the upstream is still gated");
+        let i = first.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&first[..i]);
+        assert!(head.contains("206 Partial Content"));
+        assert!(head.contains("Content-Range: bytes 8-2055/4096"));
+        assert_eq!(&first[i + 4..i + 4 + 1024], &[0x47; 1024]);
+        assert_eq!(&first[i + 4 + 1024..], &[0x48; 1024]);
+    }
     #[test]
     fn feed_accepts_xml_without_accepting_html_pages() {
         for text in ["\u{feff} <?xml version=\"1.0\"?><rss/>", "<rss><list/></rss>",
@@ -3011,7 +3062,9 @@ fn main() {
         )
         .manage(FeedCancels::default())
         .manage(dlna::Renderers::default())
+        .manage(player_dock::Dock::default())
         .invoke_handler(tauri::generate_handler![
+            player_dock::set_player_dock,
             dlna::dlna_discover,
             dlna::dlna_command,
             cancel_feed,

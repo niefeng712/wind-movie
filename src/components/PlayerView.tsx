@@ -48,6 +48,7 @@ import type {
 
 interface PlayerViewProps {
   mini: boolean;
+  dockWidth: number;
   onRestore: () => void;
   onStop: () => void;
   item: MediaItem;
@@ -55,6 +56,7 @@ interface PlayerViewProps {
   initialLineId?: string;
   initialEpisodeId?: string;
   initialResumeTime?: number;
+  failedSourceIds: string[];
   isBookmarked: boolean;
   skipConfig: SkipConfig;
   settings: AppSettings;
@@ -67,7 +69,8 @@ interface PlayerViewProps {
   onSwitchSourceItem: (
     nextItem: MediaItem,
     selection: EpisodeSelection,
-    resumeTimeSec: number
+    resumeTimeSec: number,
+    automatic?: boolean
   ) => void;
 }
 
@@ -75,6 +78,7 @@ const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3];
 
 export function PlayerView({
   mini,
+  dockWidth,
   onRestore,
   onStop,
   item,
@@ -82,6 +86,7 @@ export function PlayerView({
   initialLineId,
   initialEpisodeId,
   initialResumeTime,
+  failedSourceIds,
   isBookmarked,
   skipConfig,
   settings,
@@ -303,6 +308,17 @@ export function PlayerView({
   const episodeName = activeEpisode?.generatedName ? '' : activeEpisode?.name ?? '';
   const sourceChoices = useSourceChoices(item, sources, episodeName);
   const backup = sourceChoices.choices.find(row => row.item && row.selection);
+  const automaticSwitch = useRef('');
+  useEffect(() => {
+    if (!streamError || casting || automaticSwitch.current === refreshKey) return;
+    const next = sourceChoices.choices.find(row => row.item && row.selection &&
+      !failedSourceIds.includes(row.sourceId));
+    if (!next?.item || !next.selection) return;
+    automaticSwitch.current = refreshKey;
+    const time = videoRef.current?.currentTime || currentTime || initialResumeTime || 0;
+    persistProgress(time, videoRef.current?.duration ?? duration);
+    onSwitchSourceItem(next.item, next.selection, time, true);
+  }, [streamError, casting, refreshKey, sourceChoices.choices, failedSourceIds, currentTime, initialResumeTime]);
   const switchTo = (target: MediaItem, selection?: EpisodeSelection) => {
     if (!selection) return;
     const time = videoRef.current?.currentTime || currentTime;
@@ -808,9 +824,12 @@ export function PlayerView({
       : 0;
 
   return (
-    <div className={mini
-      ? `fixed z-[60] ${positions[corner]} w-[min(55vw,22rem,72vh)] overflow-hidden rounded-xl border border-white/20 bg-black text-white shadow-2xl`
+    <div aria-label={mini ? '停靠播放器' : '播放器'} style={mini && dockWidth ? { width: dockWidth } : undefined}
+      className={mini
+      ? dockWidth ? 'fixed inset-y-0 left-0 z-[60] overflow-y-auto border-r border-hairline bg-surface text-ink'
+        : `fixed z-[60] ${positions[corner]} w-[min(55vw,22rem,72vh)] overflow-hidden rounded-xl border border-white/20 bg-black text-white shadow-2xl`
       : 'mx-auto max-w-[1440px] px-4 py-6 sm:px-8'}>
+      {mini && dockWidth > 0 && <div className="flex h-16 items-center border-b border-hairline px-4 text-sm font-semibold">正在播放</div>}
       {!mini && <>
       {/* Top breadcrumb & quick actions */}
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
@@ -1255,14 +1274,19 @@ export function PlayerView({
               </button>
               <button type="button" onClick={onRestore} className="min-w-0 flex-1 truncate text-left text-xs hover:text-accent"
                 title={item.title}>{item.title}</button>
-              <button type="button" onClick={() => setCorner(c => (c + 1) % positions.length)}
+              {!dockWidth && <button type="button" onClick={() => setCorner(c => (c + 1) % positions.length)}
                 aria-label="移动小窗" title="换个角落" className="grid size-9 shrink-0 place-items-center hover:text-accent"><Move size={15} /></button>
+              }
               <button type="button" onClick={onRestore} aria-label="还原播放器" title="还原播放器"
                 className="grid size-9 shrink-0 place-items-center hover:text-accent"><Maximize size={15} /></button>
               <button type="button" onClick={onStop} aria-label="停止播放并关闭小窗" title="停止播放"
                 className="grid size-9 shrink-0 place-items-center hover:text-accent"><X size={17} /></button>
             </div>
           )}
+          {mini && dockWidth > 0 && <div className="p-4">
+            <p className="mb-3 text-xs text-ink-muted">{activeEpisode?.name} · {item.sourceName}</p>
+            <SourceSwitcher state={sourceChoices} onSelect={switchTo} sidebar />
+          </div>}
           {!mini && <>
           {/* Below player bar: danmaku note composer + proxy/skip toolbar */}
           <div className="mt-3 flex flex-col gap-3 rounded-xl border border-hairline bg-surface p-3 sm:flex-row sm:items-center sm:justify-between">
