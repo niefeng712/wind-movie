@@ -35,8 +35,11 @@ def signer(sdk):
 
 
 def check_identity(report, badging, version):
-    fingerprints = re.findall(r'^Signer #\d+ certificate SHA-256 digest: ([0-9a-fA-F]+)\s*$', report, re.M)
-    if [s.lower() for s in fingerprints] != [CERT_SHA256]:
+    fingerprints = re.findall(
+        r'^(?:Signer #\d+|V[123]\.\d+ Signer:) certificate SHA-256 digest: ([0-9a-fA-F]+)\s*$',
+        report, re.M)
+    signer_counts = re.findall(r'^Number of signers: (\d+)\s*$', report, re.M)
+    if signer_counts != ['1'] or {s.lower() for s in fingerprints} != {CERT_SHA256}:
         # Certificate digests and signer counts are public. Keep this diagnostic
         # independent of keystore paths, passwords and private key material.
         observed = '\n'.join(line for line in report.splitlines()

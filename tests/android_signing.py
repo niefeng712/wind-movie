@@ -14,6 +14,31 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts/android'))
 import sign_apk
 
 
+class SigningReports(unittest.TestCase):
+    def report(self, label, count=1, digest=None):
+        return (f'Number of signers: {count}\n'
+                'Verified using v2 scheme (APK Signature Scheme v2): true\n'
+                f'{label} certificate SHA-256 digest: {digest or sign_apk.CERT_SHA256}\n')
+
+    def badging(self):
+        return "package: name='com.niefeng712.windmovie' versionCode='3002007' versionName='3.2.7' platformBuildVersionName='16'\n"
+
+    def test_old_and_current_sdk_signer_reports(self):
+        for label in ['Signer #1', 'V3.0 Signer:']:
+            with self.subTest(label=label):
+                sign_apk.check_identity(self.report(label), self.badging(), '3.2.7')
+
+    def test_rejects_other_certificates_multiple_signers_and_non_signer_digests(self):
+        reports = [self.report('V3.0 Signer:', digest='0'*64),
+                   self.report('V3.0 Signer:', count=2),
+                   self.report('Source Stamp Signer:'),
+                   self.report('Signer #1').replace('Number of signers: 1\n', ''),
+                   self.report('Signer #1') + f'Signer #2 certificate SHA-256 digest: {"0"*64}\n']
+        for report in reports:
+            with self.subTest(report=report), self.assertRaisesRegex(SystemExit, 'certificate mismatch'):
+                sign_apk.check_identity(report, self.badging(), '3.2.7')
+
+
 class AndroidSigning(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
