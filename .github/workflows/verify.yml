@@ -21,8 +21,10 @@ jobs:
       - run: npm install --legacy-peer-deps --no-audit --no-fund
       - run: npx tsx --test tests/*.test.ts
       - run: npm run lint
+        if: ${{ !cancelled() }}
       - run: npm run build
         id: web-build
+        if: ${{ !cancelled() }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
