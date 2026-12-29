@@ -22,6 +22,7 @@ jobs:
       - run: npx tsx --test tests/*.test.ts
       - run: npm run lint
       - run: npm run build
+        id: web-build
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -31,9 +32,13 @@ jobs:
       - run: python tests/release_gate.py
       - run: python tests/android_signing.py
       - run: python tests/switch_player.py
+        if: ${{ !cancelled() && steps.web-build.outcome == 'success' }}
       - run: python tests/mini_player.py
+        if: ${{ !cancelled() && steps.web-build.outcome == 'success' }}
       - run: python tests/catalog_channels.py
+        if: ${{ !cancelled() && steps.web-build.outcome == 'success' }}
       - run: python tests/source_files.py
+        if: ${{ !cancelled() && steps.web-build.outcome == 'success' }}
   native:
     runs-on: windows-latest
     timeout-minutes: 35

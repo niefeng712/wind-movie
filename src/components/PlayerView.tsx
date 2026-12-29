@@ -410,6 +410,9 @@ export function PlayerView({
     // before metadata exists, and a third source must still inherit settings.
     video.volume = volume;
     video.muted = muted;
+    // Loading a new resource resets playbackRate to defaultPlaybackRate.
+    // Keep both in sync, including sources that fail before metadata arrives.
+    video.defaultPlaybackRate = playbackRate;
     video.playbackRate = playbackRate;
 
     setStreamError(null);
@@ -793,7 +796,10 @@ export function PlayerView({
     (rate: number) => {
       const video = videoRef.current;
       setPlaybackRate(rate);
-      if (video) video.playbackRate = rate;
+      if (video) {
+        video.defaultPlaybackRate = rate;
+        video.playbackRate = rate;
+      }
       showToast(`倍速切换至 ${rate}x`);
     },
     [showToast]
@@ -1036,7 +1042,12 @@ export function PlayerView({
               }}
               onPause={() => { if (!cancelPendingRefill.current) setIsPlaying(false); }}
               onVolumeChange={event => { setVolume(event.currentTarget.volume); setMuted(event.currentTarget.muted); }}
-              onRateChange={event => setPlaybackRate(event.currentTarget.playbackRate)}
+              onRateChange={event => {
+                const video = event.currentTarget;
+                if (video.readyState === 0) return;
+                if (video.defaultPlaybackRate !== video.playbackRate) video.defaultPlaybackRate = video.playbackRate;
+                setPlaybackRate(video.playbackRate);
+              }}
               onWaiting={() => setIsBuffering(true)}
               onPlaying={() => setIsBuffering(false)}
               onCanPlay={() => { if (!cancelPendingRefill.current) setIsBuffering(false); }}

@@ -8,7 +8,10 @@ let commands: Promise<unknown> = Promise.resolve();
 export function usePlayerDock(enabled: boolean) {
   const [layout, setLayout] = useState(CLOSED);
   const [ratio, setRatio] = useState(() => {
-    try { return Math.max(.1, Math.min(.8, Number(localStorage.getItem('wind_movie_player_dock_ratio_v1')) || .5)); }
+    try {
+      const saved = Number(localStorage.getItem('wind_movie_player_dock_ratio_v1'));
+      return saved > 0 && saved < 1 ? saved : .5;
+    }
     catch { return .5; }
   });
   useEffect(() => {
@@ -30,11 +33,13 @@ export function usePlayerDock(enabled: boolean) {
     window.addEventListener('resize', resize);
     return () => window.removeEventListener('resize', resize);
   }, []);
+  const clampWidth = (width: number) => Math.max(Math.min(280, viewport * .4),
+    Math.min(viewport - Math.min(360, viewport * .6), width));
   const resize = (x: number) => {
-    const next = Math.max(Math.min(280, viewport * .4), Math.min(viewport - 360, x)) / viewport;
+    const next = clampWidth(x) / viewport;
     setRatio(next);
     try { localStorage.setItem('wind_movie_player_dock_ratio_v1', String(next)); } catch { /* optional preference */ }
   };
-  const width = layout.width ? Math.max(280, Math.min(viewport - 360, Math.round(viewport * ratio))) : 0;
+  const width = layout.width ? Math.round(clampWidth(viewport * ratio)) : 0;
   return { width, browserWidth: viewport - width, resize };
 }
