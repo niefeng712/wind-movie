@@ -70,9 +70,9 @@ def exercise(browser, size, folder):
         assert page.evaluate("original===document.querySelector('video') && !original.paused")
     page.get_by_text("返回", exact=True).first.click()
     video = page.locator("video")
-    assert video.count() == 1 and video.is_visible(), "Browsing must show a floating video"
+    assert video.count() == 1 and video.is_visible(), "Browsing must keep the video visible"
     box = video.bounding_box()
-    assert box["x"] > 0 and box["y"] > 0 and box["width"] < size["width"] * .75
+    assert box["x"] >= 0 and box["y"] > 0 and box["width"] < size["width"] * .75, box
     if desktop:
         dock = page.locator('[aria-label="停靠播放器"]')
         assert dock.bounding_box()['x'] == 0
@@ -90,6 +90,14 @@ def exercise(browser, size, folder):
         page.mouse.up()
         assert abs(dock.bounding_box()['width'] - 340) < 3
         assert page.locator('[aria-label="浏览区域"]').bounding_box()['width'] > size['width']/2
+        for width in [960, 1920, size['width']]:
+            page.set_viewport_size(dict(width=width, height=size['height']))
+            page.wait_for_function("""() => {
+              const p=document.querySelector('[aria-label="停靠播放器"]').getBoundingClientRect();
+              const b=document.querySelector('[aria-label="浏览区域"]').getBoundingClientRect();
+              return Math.abs(p.right-b.left)<2 && Math.abs(b.right-innerWidth)<2 && p.width>=280 && b.width>=360;
+            }""")
+            assert dock.bounding_box()['height'] == size['height']
     else:
         assert 0 <= size["width"] - box["x"] - box["width"] < 40
         assert 0 <= size["height"] - box["y"] - box["height"] < 96
@@ -133,6 +141,17 @@ def exercise(browser, size, folder):
     assert video.count() == 0
     page.keyboard.press("Escape")
     assert page.locator('[aria-label="播放 Demo1"]').first.is_visible(), "Stopping during search must return to browsing"
+    if desktop:
+        saved = page.evaluate("Number(localStorage.wind_movie_player_dock_ratio_v1)")
+        assert abs(saved - 340/size['width']) < .002, saved
+        page.reload()
+        page.locator('[aria-label="播放 Demo1"]').first.evaluate('el=>el.click()')
+        page.get_by_text('返回', exact=True).first.click()
+        page.wait_for_function("""ratio => {
+          const p=document.querySelector('[aria-label="停靠播放器"]');
+          return p && Math.abs(p.getBoundingClientRect().width-innerWidth*ratio)<2;
+        }""", arg=saved)
+        page.get_by_role('button', name='停止播放并关闭小窗').click()
     print("OK", size)
     page.close()
 
