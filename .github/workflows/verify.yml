@@ -1,7 +1,7 @@
 name: Playback verification
 on:
   push:
-    branches: [fix/playback-328, fix/player-shell-329, fix/catalog-pagination-330, fix/player-detail-3210]
+    branches: [fix/playback-328, fix/player-shell-329, fix/catalog-pagination-330, fix/player-detail-3210, fix/player-controls-330]
   workflow_call:
   workflow_dispatch:
 permissions:
@@ -37,6 +37,8 @@ jobs:
         if: ${{ !cancelled() && steps.web-build.outcome == 'success' }}
       - run: python tests/release_gate.py
       - run: python tests/android_signing.py
+      - run: python tests/player_controls.py
+        if: ${{ !cancelled() && steps.web-build.outcome == 'success' }}
       - run: python tests/switch_player.py
         if: ${{ !cancelled() && steps.web-build.outcome == 'success' }}
       - run: python tests/mini_player.py
