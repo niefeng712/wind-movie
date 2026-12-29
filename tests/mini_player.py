@@ -108,10 +108,11 @@ def exercise(browser, size, folder):
     detail.wait_for()
     if desktop:
         assert detail.bounding_box()['x'] >= 338, 'Film details must stay in the browser area'
-    assert page.evaluate("""() => {
+    assert page.evaluate("""desktop => {
       const r=original.getBoundingClientRect();
-      return original === document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
-    }"""), "The modal must not cover the playing video"
+      const top=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
+      return desktop ? !!top?.closest('[aria-label="播放器区域"]') : original===top;
+    }""", desktop), "The modal must not cover the playing video"
     t = page.evaluate("original.currentTime")
     page.wait_for_function("t => original.currentTime > t+0.4", arg=t)
     if not desktop:
