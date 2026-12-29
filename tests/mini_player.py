@@ -57,6 +57,8 @@ def exercise(browser, size, folder):
         }, true);
       }""")
     page.goto(ORIGIN)
+    if desktop:
+        page.get_by_role('region', name='播放器区域').get_by_text('从右侧选择影片开始播放', exact=True).wait_for()
     page.locator('[aria-label="播放 Demo1"]').first.evaluate("el=>el.click()")
     page.wait_for_function("document.querySelector('video')?.currentTime>0.4")
     page.evaluate("window.original=document.querySelector('video')")
@@ -64,17 +66,17 @@ def exercise(browser, size, folder):
         page.wait_for_function("original.currentTime > 9 && !original.paused", timeout=26000)
         assert delayed, "Delayed fragment must be requested"
         page.keyboard.press("Control+k")
-        page.get_by_role("button", name="还原播放器").wait_for()
+        page.get_by_role('region', name='播放器区域').get_by_role('button', name='投屏', exact=True).wait_for()
         page.keyboard.press("Escape")
-        page.get_by_text("返回", exact=True).first.wait_for()
         assert page.evaluate("original===document.querySelector('video') && !original.paused")
-    page.get_by_text("返回", exact=True).first.click()
+    if not desktop:
+        page.get_by_text("返回", exact=True).first.click()
     video = page.locator("video")
     assert video.count() == 1 and video.is_visible(), "Browsing must keep the video visible"
     box = video.bounding_box()
     assert box["x"] >= 0 and box["y"] > 0 and box["width"] < size["width"] * .75, box
     if desktop:
-        dock = page.locator('[aria-label="停靠播放器"]')
+        dock = page.get_by_role('region', name='播放器区域')
         assert dock.bounding_box()['x'] == 0
         assert dock.bounding_box()['height'] == size['height']
         assert abs(dock.bounding_box()['width'] - size['width']/2) < 2
@@ -93,7 +95,7 @@ def exercise(browser, size, folder):
         for width in [960, 1920, size['width']]:
             page.set_viewport_size(dict(width=width, height=size['height']))
             page.wait_for_function("""() => {
-              const p=document.querySelector('[aria-label="停靠播放器"]').getBoundingClientRect();
+              const p=document.querySelector('[aria-label="播放器区域"]').getBoundingClientRect();
               const b=document.querySelector('[aria-label="浏览区域"]').getBoundingClientRect();
               return Math.abs(p.right-b.left)<2 && Math.abs(b.right-innerWidth)<2 && p.width>=280 && b.width>=360;
             }""")
@@ -120,24 +122,27 @@ def exercise(browser, size, folder):
     assert video.evaluate("el => el===original"), page.evaluate("videoEvents")
     t = page.evaluate("original.currentTime")
     page.wait_for_function("t => original.currentTime > t+0.4", arg=t)
-    page.get_by_role("button", name="小窗暂停").click()
+    page.get_by_role("button", name="暂停" if desktop else "小窗暂停", exact=True).click()
     assert page.evaluate("original.paused")
-    page.get_by_role("button", name="小窗播放").click()
+    page.get_by_role("button", name="播放" if desktop else "小窗播放", exact=True).click()
     page.wait_for_function("!original.paused")
-    video.click()
-    page.get_by_text("返回", exact=True).first.wait_for()
-    assert video.evaluate("el=>el===original && !el.paused")
-    page.get_by_text("返回", exact=True).first.click()
+    if desktop:
+        page.get_by_role('button', name='关闭详情').click()
+    else:
+        video.click()
+        page.get_by_text("返回", exact=True).first.wait_for()
+        assert video.evaluate("el=>el===original && !el.paused")
+        page.get_by_text("返回", exact=True).first.click()
     browser_area = page.locator('[aria-label="浏览区域"]')
     browser_area.evaluate('el=>el.scrollTop=280')
     before = browser_area.evaluate('el=>el.scrollTop')
     page.locator('[aria-label="播放 Demo2"]').first.evaluate("el=>el.parentElement.parentElement.click()")
     detail.get_by_text("立即播放").first.click()
     page.wait_for_function("original.paused && document.querySelector('video')!==original && document.querySelector('video')?.currentTime>0.4")
-    assert page.get_by_role('button', name='还原播放器').is_visible(), 'Replacing a docked film must keep browsing open'
+    assert page.get_by_role('button', name='停止播放' if desktop else '还原播放器', exact=True).is_visible(), 'Replacing a film must keep browsing open'
     assert abs(browser_area.evaluate('el=>el.scrollTop') - before) < 4
     page.keyboard.press("Control+k")
-    page.get_by_role("button", name="停止播放并关闭小窗").click()
+    page.get_by_role("button", name="停止播放" if desktop else "停止播放并关闭小窗", exact=True).click()
     assert video.count() == 0
     page.keyboard.press("Escape")
     assert page.locator('[aria-label="播放 Demo1"]').first.is_visible(), "Stopping during search must return to browsing"
@@ -145,13 +150,11 @@ def exercise(browser, size, folder):
         saved = page.evaluate("Number(localStorage.wind_movie_player_dock_ratio_v1)")
         assert abs(saved - 340/size['width']) < .002, saved
         page.reload()
-        page.locator('[aria-label="播放 Demo1"]').first.evaluate('el=>el.click()')
-        page.get_by_text('返回', exact=True).first.click()
         page.wait_for_function("""ratio => {
-          const p=document.querySelector('[aria-label="停靠播放器"]');
+          const p=document.querySelector('[aria-label="播放器区域"]');
           return p && Math.abs(p.getBoundingClientRect().width-innerWidth*ratio)<2;
         }""", arg=saved)
-        page.get_by_role('button', name='停止播放并关闭小窗').click()
+        page.get_by_role('region',name='播放器区域').get_by_text('从右侧选择影片开始播放',exact=True).wait_for()
     print("OK", size)
     page.close()
 

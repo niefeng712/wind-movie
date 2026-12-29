@@ -108,6 +108,7 @@ export function PlayerView({
   const [corner, setCorner] = useState(0);
   const positions = ['right-3 bottom-3', 'left-3 bottom-3', 'left-3 top-3', 'right-3 top-3'];
   const containerRef = useRef<HTMLDivElement>(null);
+  const playerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const hlsRef = useRef<Hls | null>(null);
   const cancelPendingRefill = useRef<(() => void) | null>(null);
@@ -819,6 +820,10 @@ export function PlayerView({
     if (!shortcutsEnabled) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
+      // In the permanent desktop layout the browser and splitter keep their
+      // own keyboard actions. Playback shortcuts belong to the player pane.
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey ||
+          (dockWidth > 0 && (!target || !playerRef.current?.contains(target)))) return;
       if (
         target &&
         (target.tagName === 'INPUT' ||
@@ -881,6 +886,7 @@ export function PlayerView({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     shortcutsEnabled,
+    dockWidth,
     togglePlay,
     seekBy,
     toggleMute,
@@ -929,17 +935,20 @@ export function PlayerView({
       : 0;
 
   return (
-    <div aria-label={mini ? '停靠播放器' : '播放器'} style={mini && dockWidth ? { width: dockWidth } : undefined}
+    <div ref={playerRef} aria-label={mini ? '停靠播放器' : '播放器'} tabIndex={-1}
+      onPointerDown={event => {
+        if (dockWidth && !(event.target as HTMLElement).closest('button,input,select,textarea')) {
+          playerRef.current?.focus({ preventScroll: true });
+        }
+      }}
       className={mini
-      ? dockWidth ? 'fixed inset-y-0 left-0 z-[60] overflow-y-auto border-r border-hairline bg-surface text-ink'
-        : `fixed z-[60] ${positions[corner]} w-[min(55vw,22rem,72vh)] overflow-hidden rounded-xl border border-white/20 bg-black text-white shadow-2xl`
-      : 'mx-auto max-w-[1440px] px-4 py-6 sm:px-8'}>
-      {mini && dockWidth > 0 && <div className="flex h-16 items-center border-b border-hairline px-4 text-sm font-semibold">正在播放</div>}
+      ? `fixed z-[60] ${positions[corner]} w-[min(55vw,22rem,72vh)] overflow-hidden rounded-xl border border-white/20 bg-black text-white shadow-2xl`
+      : dockWidth ? '@container min-w-0 p-3 outline-none' : 'mx-auto max-w-[1440px] px-4 py-6 sm:px-8'}>
       {!mini && <>
       {/* Top breadcrumb & quick actions */}
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex min-w-0 items-center gap-3">
-          <button
+        <div className="flex min-w-0 flex-1 items-center gap-3">
+          {!dockWidth && <button
             type="button"
             onClick={() => {
               persistProgress();
@@ -949,7 +958,7 @@ export function PlayerView({
           >
             <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
             <span>返回</span>
-          </button>
+          </button>}
           <div className="min-w-0">
             <h1 className="truncate font-display text-lg font-bold text-ink sm:text-xl">
               {item.title}
@@ -960,13 +969,11 @@ export function PlayerView({
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
-          {canCast && (
-            <button type="button" onClick={() => setCastOpen(true)}
-              className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-hairline bg-surface px-3 py-1.5 text-xs font-medium text-ink hover:bg-surface-hover">
-              <Cast className="size-4 text-accent" />{casting ? '投屏中' : '投屏'}
-            </button>
-          )}
+        <div className="flex flex-wrap items-center gap-2">
+          {dockWidth > 0 && <button type="button" onClick={onStop} aria-label="停止播放"
+            className="cursor-pointer rounded-lg border border-hairline p-2 text-ink-muted hover:text-ink" title="停止播放">
+            <X className="size-4" aria-hidden="true" />
+          </button>}
           <button
             type="button"
             onClick={() => onToggleBookmark(item)}
@@ -983,13 +990,13 @@ export function PlayerView({
             <span>{isBookmarked ? '已追剧' : '追剧'}</span>
           </button>
 
-          <button
+          {!dockWidth && <button
             type="button"
             onClick={() => setTheaterMode((v) => !v)}
             className="hidden cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-hairline bg-surface px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-surface-hover lg:inline-flex"
           >
             <span>{theaterMode ? '退出剧场模式' : '剧场模式'}</span>
-          </button>
+          </button>}
 
           <button
             type="button"
@@ -1018,17 +1025,17 @@ export function PlayerView({
       </>}
       {/* The video stays mounted across navigation, search and detail overlays. */}
       <div
-        className={mini ? '' : `grid gap-6 ${theaterMode ? 'grid-cols-1' : 'grid-cols-1 lg:grid-cols-[1fr_320px]'
+        className={mini ? '' : dockWidth ? 'grid min-w-0 grid-cols-1 gap-4' : `grid gap-6 ${theaterMode ? 'grid-cols-1' : 'grid-cols-1 lg:grid-cols-[1fr_320px]'
           }`}
       >
         {/* Video Column */}
-        <div className="flex flex-col">
+        <div className="flex min-w-0 flex-col">
           <div
             ref={containerRef}
             onMouseMove={revealControls}
             onMouseLeave={() => isPlaying && setShowControls(false)}
             className={mini ? 'relative aspect-video w-full bg-black' :
-              'relative aspect-video w-full overflow-hidden rounded-2xl border border-hairline bg-black shadow-xl select-none'}
+              `relative aspect-video w-full ${dockWidth ? 'min-h-[220px] ' : ''}overflow-hidden rounded-2xl border border-hairline bg-black shadow-xl select-none`}
           >
             <video
               ref={videoRef}
@@ -1164,7 +1171,7 @@ export function PlayerView({
 
             {/* Control bar */}
             <div
-              className={`absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/55 to-transparent px-4 pb-3 pt-10 transition-opacity duration-200 ${showControls || !isPlaying ? 'opacity-100' : 'pointer-events-none opacity-0'
+              className={`absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/55 to-transparent px-4 pb-3 pt-10 transition-opacity duration-200 ${dockWidth || showControls || !isPlaying ? 'opacity-100' : 'pointer-events-none opacity-0'
                 }`}
             >
               {/* Seekbar */}
@@ -1203,7 +1210,7 @@ export function PlayerView({
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-2 text-white">
-                <div className="flex items-center gap-2 sm:gap-3">
+                <div className="flex flex-wrap items-center gap-2 @[480px]:gap-3">
                   <button
                     type="button"
                     aria-label={isPlaying ? '暂停' : '播放'}
@@ -1257,7 +1264,7 @@ export function PlayerView({
                           videoRef.current.muted = v === 0;
                         }
                       }}
-                      className="hidden h-1 w-16 cursor-pointer accent-[#f5b742] sm:block"
+                      className="hidden h-1 w-16 cursor-pointer accent-[#f5b742] @[480px]:block"
                     />
                   </div>
 
@@ -1266,7 +1273,12 @@ export function PlayerView({
                   </span>
                 </div>
 
-                <div className="flex items-center gap-1.5 sm:gap-2">
+                <div className="flex flex-wrap items-center gap-1.5 @[480px]:gap-2">
+                  {canCast && <button type="button" onClick={() => setCastOpen(true)}
+                    aria-label={casting ? '投屏中' : '投屏'} title={casting ? '投屏中' : '投屏'}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-md p-1.5 text-xs hover:bg-white/15">
+                    <Cast className="size-4" aria-hidden="true" />{casting ? '投屏中' : '投屏'}
+                  </button>}
                   {/* Quality selector */}
                   {levels.length > 1 && (
                     <select
@@ -1307,7 +1319,7 @@ export function PlayerView({
                     onChange={(e) =>
                       setAspectRatio(e.target.value as AppSettings['rememberAspectRatio'])
                     }
-                    className="hidden cursor-pointer rounded bg-white/10 px-2 py-1 text-xs text-white sm:block focus:outline-none"
+                    className="hidden cursor-pointer rounded bg-white/10 px-2 py-1 text-xs text-white @[480px]:block focus:outline-none"
                   >
                     <option value="contain" className="bg-zinc-900">适应</option>
                     <option value="cover" className="bg-zinc-900">铺满</option>
@@ -1331,7 +1343,7 @@ export function PlayerView({
                     type="button"
                     aria-label="画中画"
                     onClick={togglePip}
-                    className="hidden cursor-pointer rounded-md p-1.5 hover:bg-white/15 sm:block"
+                    className="hidden cursor-pointer rounded-md p-1.5 hover:bg-white/15 @[480px]:block"
                   >
                     <PictureInPicture2 className="h-4 w-4" aria-hidden="true" />
                   </button>
@@ -1353,14 +1365,9 @@ export function PlayerView({
               </div>
             </div>
             </>}
-            {canCast && !mini && isFullscreen && (
-              <button type="button" onClick={() => setCastOpen(true)}
-                className="absolute right-4 top-4 flex cursor-pointer items-center gap-2 rounded-lg bg-black/60 px-3 py-2 text-sm text-white">
-                <Cast className="size-4" />{casting ? '投屏中' : '投屏'}
-              </button>
-            )}
             {canCast && (
               <DlnaPanel key={refreshKey} open={castOpen && !mini} close={() => setCastOpen(false)}
+                inPlayer={dockWidth > 0 && !isFullscreen}
                 title={item.title + ' · ' + (activeEpisode?.name || '正片')} hls={isHls} url={activeEpisode?.url || ''}
                 position={() => videoRef.current?.currentTime || 0}
                 onConnected={() => {
@@ -1396,20 +1403,16 @@ export function PlayerView({
                 className="grid size-9 shrink-0 place-items-center hover:text-accent"><X size={17} /></button>
             </div>
           )}
-          {mini && dockWidth > 0 && <div className="p-4">
-            <p className="mb-3 text-xs text-ink-muted">{activeEpisode?.name} · {item.sourceName}</p>
-            <SourceSwitcher state={sourceChoices} onSelect={switchTo} sidebar speeds={speeds} />
-          </div>}
           {!mini && <>
           {/* Below player bar: danmaku note composer + proxy/skip toolbar */}
-          <div className="mt-3 flex flex-col gap-3 rounded-xl border border-hairline bg-surface p-3 sm:flex-row sm:items-center sm:justify-between">
-            <form onSubmit={handleSendDanmaku} className="flex flex-1 items-center gap-2">
+          <div className="mt-3 flex flex-col gap-3 rounded-xl border border-hairline bg-surface p-3 @[640px]:flex-row @[640px]:items-center @[640px]:justify-between">
+            <form onSubmit={handleSendDanmaku} className="flex min-w-0 flex-1 items-center gap-2">
               <input
                 type="text"
                 value={danmakuInput}
                 onChange={(e) => setDanmakuInput(e.target.value)}
                 placeholder={`在 ${formatTime(currentTime)} 添加本地弹幕笔记...`}
-                className="flex-1 rounded-lg border border-hairline bg-canvas px-3 py-1.5 text-xs text-ink placeholder:text-ink-subtle focus:border-accent focus:outline-none"
+                className="min-w-0 flex-1 rounded-lg border border-hairline bg-canvas px-3 py-1.5 text-xs text-ink placeholder:text-ink-subtle focus:border-accent focus:outline-none"
               />
               <button
                 type="submit"

@@ -79,7 +79,7 @@ async def exercise(browser, folder):
     await left.get_by_role('button',name='投屏',exact=True).click()
     await panel.get_by_role('button',name='关闭投屏面板',exact=True).click()
     await page.keyboard.press('Control+k')
-    await expect(page.get_by_role('dialog',name='搜索影片',exact=True)).to_be_visible()
+    await expect(page.get_by_role('dialog',name='多源聚合搜索',exact=True)).to_be_visible()
     assert await page.locator('video').evaluate('v=>v===original')
     await page.keyboard.press('Escape')
     await left.get_by_role('button',name='停止播放',exact=True).click()

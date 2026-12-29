@@ -11,9 +11,10 @@ type Props = {
   position: () => number;
   onConnected: () => void;
   onDisconnected: () => void;
+  inPlayer?: boolean;
 };
 
-export function DlnaPanel({ open, close, url, title, hls, position, onConnected, onDisconnected }: Props) {
+export function DlnaPanel({ open, close, url, title, hls, position, onConnected, onDisconnected, inPlayer = false }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [devices, setDevices] = useState<Renderer[]>([]);
   const active = useRef<Renderer | undefined>(undefined);
@@ -51,9 +52,13 @@ export function DlnaPanel({ open, close, url, title, hls, position, onConnected,
       dialog.current?.close();
       return;
     }
-    dialog.current?.showModal();
+    // Desktop keeps discovery and controls within the left video area.
+    // Native modal dialogs remain available for mobile and fullscreen video.
+    if (dialog.current?.open) dialog.current.close();
+    if (inPlayer) dialog.current?.show();
+    else dialog.current?.showModal();
     if (!active.current && !busy && castable(url)) void scan();
-  }, [open]);
+  }, [open, inPlayer]);
 
   async function connect(target: Renderer) {
     const { signal } = session.current;
@@ -97,7 +102,9 @@ export function DlnaPanel({ open, close, url, title, hls, position, onConnected,
   const button = 'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-hairline px-3 py-2 text-sm hover:bg-surface-hover disabled:opacity-50';
   return (
     <dialog ref={dialog} aria-label="DLNA 投屏" onCancel={close}
-      className="fixed inset-0 m-auto max-h-[85dvh] w-[min(24rem,92vw)] overflow-y-auto rounded-2xl border border-hairline bg-surface p-5 text-ink shadow-xl backdrop:bg-black/65">
+      className={(inPlayer ? 'absolute inset-2 z-50 max-h-[calc(100%-1rem)] w-[calc(100%-1rem)] max-w-sm p-3 ' :
+        'fixed inset-0 max-h-[85dvh] w-[min(24rem,92vw)] p-5 ') +
+        'm-auto overflow-y-auto rounded-2xl border border-hairline bg-surface text-ink shadow-xl backdrop:bg-black/65'}>
       <div className="flex items-center justify-between gap-2">
         <h3 className="flex items-center gap-2 font-semibold"><Cast className="size-5 text-accent" />DLNA 投屏</h3>
         <button type="button" aria-label="关闭投屏面板" onClick={close} className="cursor-pointer p-2"><X className="size-4" /></button>

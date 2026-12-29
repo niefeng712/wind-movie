@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { ArrowRight, Play } from 'lucide-react';
+import { ArrowRight, Cast, Play } from 'lucide-react';
 import { CatalogView } from './components/CatalogView';
 import { DetailModal } from './components/DetailModal';
 import { Footer } from './components/Footer';
@@ -40,6 +40,7 @@ import {
   clearCatalogPageCache,
   fetchAggregatedMacCmsCatalog,
   isRealMacCmsSource,
+  isTauriRuntime,
 } from './services/vodAdapter';
 import type { EpisodeSelection, PlaybackHandoff } from './services/playback';
 import type {
@@ -64,6 +65,7 @@ interface ActivePlayback {
 }
 
 export default function App() {
+  const desktop = useMemo(() => isTauriRuntime(), []);
   const [view, setView] = useState<AppView>('discover');
   const [hasVisitedCatalog, setHasVisitedCatalog] = useState(false);
   const [previousView, setPreviousView] = useState<AppView>('discover');
@@ -89,8 +91,8 @@ export default function App() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [detailItem, setDetailItem] = useState<MediaItem | null>(null);
   const [playback, setPlayback] = useState<ActivePlayback | null>(null);
-  const mini = Boolean(playback && (view !== 'player' || searchOpen || detailItem));
-  const dock = usePlayerDock(mini);
+  const mini = Boolean(!desktop && playback && (view !== 'player' || searchOpen || detailItem));
+  const dock = usePlayerDock(desktop);
   const browserRef = useRef<HTMLDivElement>(null);
   const scrollPositions = useRef<Partial<Record<AppView, number>>>({});
   useLayoutEffect(() => {
@@ -234,13 +236,13 @@ export default function App() {
       });
       // Selecting another film while browsing replaces the docked playback,
       // leaving the catalog, filters, page and scroll position in place.
-      if (!playback || view === 'player') {
+      if (!desktop && (!playback || view === 'player')) {
         scrollPositions.current[view] = browserRef.current?.scrollTop ?? 0;
         setView('player');
         scrollPositions.current.player = 0;
       }
     },
-    [historyMap, view, playback]
+    [historyMap, view, playback, desktop]
   );
 
   const handleSwitchSourceItem = useCallback(
@@ -358,9 +360,62 @@ export default function App() {
     setDanmakuNotes([]);
   }, []);
 
+  const player = playback && (
+    <PlayerView
+      key={JSON.stringify([playback.item.id, playback.lineId, playback.episodeId])}
+      mini={mini}
+      dockWidth={dock.width}
+      onRestore={() => {
+        setSearchOpen(false);
+        if (view !== 'player') setPreviousView(view);
+        navigate('player');
+      }}
+      onStop={() => {
+        setPlayback(null);
+        if (view === 'player') navigate(previousView);
+      }}
+      item={playback.item}
+      sources={browsingSources}
+      initialLineId={playback.lineId}
+      initialEpisodeId={playback.episodeId}
+      initialResumeTime={playback.resumeTime}
+      failedSourceIds={playback.failedSourceIds ?? []}
+      initialPreferences={playback.preferences}
+      isBookmarked={bookmarkMap.has(playback.item.id)}
+      skipConfig={skipConfigs[playback.item.id] || {
+        introSeconds: settings.defaultSkipIntro,
+        outroSeconds: settings.defaultSkipOutro,
+      }}
+      settings={settings}
+      danmakuNotes={danmakuNotes}
+      onBack={() => navigate(previousView)}
+      onToggleBookmark={handleToggleBookmark}
+      onUpdateSkipConfig={handleUpdateSkipConfig}
+      onSaveHistory={handleSaveHistory}
+      onAddDanmaku={handleAddDanmaku}
+      onSwitchSourceItem={handleSwitchSourceItem}
+    />
+  );
+
   return (
-    <div ref={browserRef} aria-label="浏览区域" className="@container h-dvh overflow-auto bg-canvas text-ink"
-      style={{ '--player-dock-width': `${dock.width}px`, ...(dock.width ? { marginLeft: dock.width, width: `calc(100% - ${dock.width}px)` } : {}) } as CSSProperties}>
+    <div className="h-dvh overflow-hidden bg-canvas text-ink"
+      style={{ '--player-dock-width': `${dock.width}px` } as CSSProperties}>
+      {desktop && <section aria-label="播放器区域" style={{ width: dock.width }}
+        className="fixed inset-y-0 left-0 z-[60] overflow-y-auto border-r border-hairline bg-surface">
+        {player || <div className="flex min-h-full flex-col">
+          <div className="flex h-16 shrink-0 items-center border-b border-hairline px-4 text-sm font-semibold">播放器</div>
+          <div className="flex flex-1 flex-col items-center justify-center gap-4 bg-black p-6 text-center text-white/60">
+            <Play className="size-12" aria-hidden="true" />
+            <p>从右侧选择影片开始播放</p>
+          </div>
+          <div className="flex h-14 shrink-0 items-center justify-between px-4 text-sm text-ink-muted">
+            <span>尚未选择影片</span>
+            <button type="button" disabled className="inline-flex items-center gap-2 opacity-50"><Cast className="size-4" />投屏</button>
+          </div>
+        </div>}
+      </section>}
+    <div ref={browserRef} role="region" aria-label="浏览区域" className="@container h-dvh overflow-auto"
+      style={dock.width ? { marginLeft: dock.width, width: `calc(100% - ${dock.width}px)` } : undefined}>
     <div className="flex min-h-full flex-col">
       {dock.width > 0 && <div role="separator" aria-label="调整播放器和浏览区宽度" aria-orientation="vertical"
         aria-valuenow={Math.round(dock.width / window.innerWidth * 100)}
@@ -704,46 +759,7 @@ export default function App() {
           />
         )}
 
-        {playback && (
-          <PlayerView
-            key={JSON.stringify([playback.item.id, playback.lineId, playback.episodeId])}
-            mini={mini}
-            dockWidth={dock.width}
-            onRestore={() => {
-              setSearchOpen(false);
-              if (view !== 'player') setPreviousView(view);
-              navigate('player');
-            }}
-            onStop={() => {
-              setPlayback(null);
-              if (view === 'player') {
-                navigate(previousView);
-              }
-            }}
-            item={playback.item}
-            sources={browsingSources}
-            initialLineId={playback.lineId}
-            initialEpisodeId={playback.episodeId}
-            initialResumeTime={playback.resumeTime}
-            failedSourceIds={playback.failedSourceIds ?? []}
-            initialPreferences={playback.preferences}
-            isBookmarked={bookmarkMap.has(playback.item.id)}
-            skipConfig={
-              skipConfigs[playback.item.id] || {
-                introSeconds: settings.defaultSkipIntro,
-                outroSeconds: settings.defaultSkipOutro,
-              }
-            }
-            settings={settings}
-            danmakuNotes={danmakuNotes}
-            onBack={() => navigate(previousView)}
-            onToggleBookmark={handleToggleBookmark}
-            onUpdateSkipConfig={handleUpdateSkipConfig}
-            onSaveHistory={handleSaveHistory}
-            onAddDanmaku={handleAddDanmaku}
-            onSwitchSourceItem={handleSwitchSourceItem}
-          />
-        )}
+        {!desktop && player}
       </main>
 
       <Footer onNavigate={navigate} />
@@ -778,6 +794,7 @@ export default function App() {
         onSetBookmarkStatus={handleSetBookmarkStatus}
         onUpdateSkipConfig={handleUpdateSkipConfig}
       />
+    </div>
     </div>
     </div>
   );
