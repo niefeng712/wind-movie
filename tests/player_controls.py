@@ -119,6 +119,10 @@ async def exercise(browser, folder, mobile):
         await page.get_by_role('button', name='退出全屏', exact=True).click()
     else:
         await page.locator('video').tap()
+        await assert_controls(page, True)
+        # Some touch devices consume the first tap to reveal the controls.
+        if not await page.locator('video').evaluate('video => video.paused'):
+            await page.get_by_role('button', name='暂停', exact=True).click()
         await page.clock.fast_forward(5000)
         await assert_controls(page, True)
     assert not errors, errors

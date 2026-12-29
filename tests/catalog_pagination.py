@@ -37,6 +37,18 @@ window.fetch=(url,...rest)=>String(url).startsWith('https://pages.invalid/')
   ? getFeed(url).then(data=>new Response(data)) : rawFetch(url,...rest);
 """
 
+def page_names(page,count=80):
+    # Read completion, count and identities in one browser turn. Separate
+    # protocol calls can straddle the render that clears a previous filter.
+    snapshot=page.wait_for_function("""count=>{
+      if (!COMPLETED) return false;
+      const buttons=[...document.querySelectorAll('article button[aria-label^="播放 "]')]
+        .filter(button=>button.getClientRects().length);
+      return buttons.length===count ? buttons.map(button=>button.getAttribute('aria-label')) : false;
+    }""".replace('COMPLETED',FINISHED),arg=count)
+    return set(snapshot.json_value())
+
+
 def open_catalog(browser,init=INIT,android=False):
     page=browser.new_page(viewport=dict(width=390 if android else 1366,height=850))
     page.set_default_timeout(8000)
@@ -59,7 +71,7 @@ def check(browser,android=False):
         page.wait_for_function(FINISHED)
         expect(titles()).to_have_count(count)
         if check_peak:assert page.evaluate('peakCatalog')<=80,'Even partial previews must obey the page limit'
-    def names():return set(titles().evaluate_all('a=>a.map(b=>b.getAttribute("aria-label"))'))
+    def names(count=80):return page_names(page,count)
     cases=[ [('地区','中国大陆')], [('年份','2026')], [('语言','国语')], [('类型','动作')] ]
     cases += [[('频道',c)] for c in ['电影','剧集','动漫','综艺','纪录片','短剧','体育']]
     cases += [[('频道','剧集'),f] for f in [('地区','中国大陆'),('年份','2026'),('语言','国语'),('类型','动作')]]
@@ -76,7 +88,7 @@ def check(browser,android=False):
         page.get_by_role('button',name='下一页',exact=True).click();settled()
         second=names();assert not seen&second,(filters,'duplicate second page');seen|=second
         page.get_by_role('button',name='下一页',exact=True).click();settled(9)
-        third=names();assert not seen&third,(filters,'duplicate last page');seen|=third
+        third=names(9);assert not seen&third,(filters,'duplicate last page');seen|=third
         assert len(seen)==169,(filters,len(seen))
         page.get_by_role('button',name='上一页',exact=True).click();settled()
         assert names()==second,(filters,'cached page changed')
@@ -96,8 +108,8 @@ def check(browser,android=False):
         for group,label in filters:choose(group,label)
         settled();front=names()
         page.get_by_role('button',name='下一页',exact=True).click();settled(10)
-        assert not front&names()
-        assert len(front|names())==90
+        assert not front&names(10)
+        assert len(front|names(10))==90
         page.get_by_role('button',name='上一页',exact=True).click();settled()
     print('Android' if android else 'Desktop', 'PASS aggregate filters, all channels, combinations, sorting, previews, 80/80/9 overflow and restored queries')
     page.close()
@@ -117,7 +129,7 @@ def check_edges(browser):
             expect(titles).to_have_count(count)
             page.wait_for_function(FINISHED)
             expect(titles).to_have_count(count)
-            names=set(titles.evaluate_all('a=>a.map(b=>b.getAttribute("aria-label"))'))
+            names=page_names(page,count)
             assert not seen&names,(group,label,'duplicate page')
             seen|=names
             if count!=9:page.get_by_role('button',name='下一页',exact=True).click()
@@ -136,7 +148,7 @@ def check_year246(browser):
         expect(titles).to_have_count(count)
         page.wait_for_function(FINISHED)
         expect(titles).to_have_count(count)
-        names=set(titles.evaluate_all('a=>a.map(b=>b.getAttribute("aria-label"))'))
+        names=page_names(page,count)
         assert not seen&names,'2026 year filter repeats a page'
         seen|=names
         if count!=6:page.get_by_role('button',name='下一页',exact=True).click()
