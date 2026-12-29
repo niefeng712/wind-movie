@@ -36,6 +36,8 @@ async def exercise(browser, folder):
         if url.path == '/' or url.path.startswith('/assets/'):
             return await route.fulfill(path=DIST / (url.path.strip('/') or 'index.html'))
         if url.path.endswith('.m3u8'):
+            if '/0/1/' in url.path:
+                await asyncio.sleep(.8)
             return await route.fulfill(path=folder/'test.m3u8',content_type='application/vnd.apple.mpegurl')
         if url.path.endswith('.ts'):
             return await route.fulfill(path=folder/Path(url.path).name,content_type='video/mp2t')
@@ -71,6 +73,7 @@ async def exercise(browser, folder):
     await page.evaluate('window.original=document.querySelector("video")')
     await expect(left.get_by_role('slider',name='播放进度',exact=True)).to_be_visible()
     await left.get_by_role('combobox',name='倍速',exact=True).select_option('1.5')
+    await page.wait_for_function("document.querySelector('video')?.currentTime>.2 && document.querySelector('video')?.readyState>=2")
     assert await page.locator('video').evaluate('v=>v.playbackRate')==1.5
     # Browsing keyboard actions must not seek or pause playback.
     await left.get_by_role('button',name='暂停',exact=True).click()

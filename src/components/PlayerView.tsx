@@ -446,9 +446,9 @@ export function PlayerView({
           showToast(`已自动跳过片头 ${target} 秒`);
         }
       }
-      video.playbackRate = playbackRate;
-      video.volume = volume;
-      video.muted = muted;
+      // The user can change controls while this resource is loading. The
+      // default rate tracks that choice; volume and mute already live on video.
+      video.playbackRate = video.defaultPlaybackRate;
       if (castSession.current === refreshKey) return;
       video.play().catch(() => {
         // Autoplay might be blocked; user can press play

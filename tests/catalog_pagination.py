@@ -124,7 +124,26 @@ def check_edges(browser):
         page.close()
     print('PASS decades, other region/language and silent language preserve 80/80/9 pages')
 
+def check_year246(browser):
+    fixture=INIT.replace('count=index===0?90:79','count=index===0?167:79').replace('first=index===0?1:91','first=index===0?1:168')
+    page=open_catalog(browser,fixture)
+    titles=page.locator('article:visible button[aria-label^="播放 "]')
+    expect(titles).to_have_count(80)
+    page.get_by_role('group',name='年份',exact=True).get_by_role('button',name='2026',exact=True).click()
+    seen=set()
+    for count in (80,80,80,6):
+        expect(titles).to_have_count(count)
+        page.wait_for_function("!document.body.textContent.includes('正在从资源库深度检索')")
+        expect(titles).to_have_count(count)
+        names=set(titles.evaluate_all('a=>a.map(b=>b.getAttribute("aria-label"))'))
+        assert not seen&names,'2026 year filter repeats a page'
+        seen|=names
+        if count!=6:page.get_by_role('button',name='下一页',exact=True).click()
+    assert len(seen)==246,'2026 year filter lost overflow'
+    print('PASS 2026 year filter preserves 246 rows as 80/80/80/6 pages')
+    page.close()
+
 if __name__=='__main__':
     with sync_playwright() as pw:
         browser=pw.chromium.launch(channel='chrome',headless=True)
-        check(browser);check(browser,android=True);check_edges(browser);browser.close()
+        check(browser);check(browser,android=True);check_edges(browser);check_year246(browser);browser.close()
