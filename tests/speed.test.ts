@@ -1,0 +1,33 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { probeMediaSpeed, formatTransferSpeed } from '../src/services/sourceSpeed';
+
+test('speed follows playlists and measures video bytes with a bounded Range', async () => {
+  const calls: string[] = [];
+  let cancelled = false;
+  const fetcher = (async (url, options) => {
+    calls.push(String(url));
+    assert.equal((options?.headers as Record<string, string>).Range, 'bytes=0-262143');
+    if (calls.length === 1) return new Response('#EXTM3U\nsub/index.m3u8\n');
+    if (calls.length === 2) return new Response('#EXTM3U\n#EXTINF:4,\nsegment.ts?key=x%2By\n');
+    return new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new Uint8Array(300000).fill(0x47)); },
+      cancel() { cancelled = true; },
+    }));
+  }) as typeof fetch;
+  assert.ok(await probeMediaSpeed('https://media.invalid/main.m3u8', new AbortController().signal, fetcher) > 0);
+  assert.deepEqual(calls, ['https://media.invalid/main.m3u8', 'https://media.invalid/sub/index.m3u8', 'https://media.invalid/sub/segment.ts?key=x%2By']);
+  assert.ok(cancelled, 'Range ignored by server still cancels at the sample budget');
+});
+
+test('errors and cancellation do not become a speed reading', async () => {
+  await assert.rejects(probeMediaSpeed('https://media.invalid/a.ts', new AbortController().signal,
+    (async () => new Response('Bad Gateway', { status: 502 })) as typeof fetch));
+  await assert.rejects(probeMediaSpeed('https://media.invalid/a.ts', new AbortController().signal,
+    (async () => new Response('<html>denied</html>')) as typeof fetch));
+  const abort = new AbortController(); abort.abort();
+  await assert.rejects(probeMediaSpeed('https://media.invalid/a.ts', abort.signal,
+    (async (_url, options) => { assert.ok(options?.signal?.aborted); throw Error('cancelled'); }) as typeof fetch));
+  assert.equal(formatTransferSpeed(1024 * 1024), '1.0 MB/s');
+  assert.equal(formatTransferSpeed(1536), '2 KB/s');
+});

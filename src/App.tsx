@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowRight, Play } from 'lucide-react';
 import { CatalogView } from './components/CatalogView';
 import { DetailModal } from './components/DetailModal';
@@ -41,7 +41,7 @@ import {
   fetchAggregatedMacCmsCatalog,
   isRealMacCmsSource,
 } from './services/vodAdapter';
-import type { EpisodeSelection } from './services/playback';
+import type { EpisodeSelection, PlaybackHandoff } from './services/playback';
 import type {
   AppSettings,
   AppView,
@@ -60,6 +60,7 @@ interface ActivePlayback {
   episodeId?: string;
   resumeTime?: number;
   failedSourceIds?: string[];
+  preferences?: PlaybackHandoff;
 }
 
 export default function App() {
@@ -89,8 +90,12 @@ export default function App() {
   const [detailItem, setDetailItem] = useState<MediaItem | null>(null);
   const [playback, setPlayback] = useState<ActivePlayback | null>(null);
   const mini = Boolean(playback && (view !== 'player' || searchOpen || detailItem));
-  const dockWidth = usePlayerDock(mini);
+  const dock = usePlayerDock(mini);
+  const browserRef = useRef<HTMLDivElement>(null);
   const scrollPositions = useRef<Partial<Record<AppView, number>>>({});
+  useLayoutEffect(() => {
+    browserRef.current?.scrollTo({ top: scrollPositions.current[view] ?? 0, behavior: 'instant' });
+  }, [view]);
 
   // Sync Tailwind v4 dark class
   useEffect(() => {
@@ -193,10 +198,9 @@ export default function App() {
   }, [bookmarks]);
 
   const navigate = (nextView: AppView) => {
-    scrollPositions.current[view] = window.scrollY;
+    scrollPositions.current[view] = browserRef.current?.scrollTop ?? 0;
     setView(nextView);
     setDetailItem(null);
-    requestAnimationFrame(() => window.scrollTo({ top: scrollPositions.current[nextView] ?? 0, behavior: 'instant' }));
   };
 
   const handlePlay = useCallback(
@@ -231,20 +235,19 @@ export default function App() {
       // Selecting another film while browsing replaces the docked playback,
       // leaving the catalog, filters, page and scroll position in place.
       if (!playback || view === 'player') {
-        scrollPositions.current[view] = window.scrollY;
+        scrollPositions.current[view] = browserRef.current?.scrollTop ?? 0;
         setView('player');
-        window.scrollTo({ top: 0, behavior: 'instant' });
+        scrollPositions.current.player = 0;
       }
     },
     [historyMap, view, playback]
   );
 
   const handleSwitchSourceItem = useCallback(
-    (item: MediaItem, selection: EpisodeSelection, resumeTime: number, automatic = false) => {
-      setPlayback(previous => ({ item, ...selection, resumeTime,
-        failedSourceIds: automatic && previous
-          ? [...(previous.failedSourceIds ?? []), previous.item.sourceId] : [],
-      }));
+    (item: MediaItem, selection: EpisodeSelection, resumeTime: number, handoff?: PlaybackHandoff) => {
+      setPlayback({ item, ...selection, resumeTime,
+        failedSourceIds: handoff?.automatic ? handoff.failedSourceIds : [], preferences: handoff,
+      });
     },
     []
   );
@@ -356,7 +359,9 @@ export default function App() {
   }, []);
 
   return (
-    <div className="flex min-h-screen flex-col bg-canvas text-ink" style={dockWidth ? { marginLeft: dockWidth } : undefined}>
+    <div ref={browserRef} aria-label="浏览区域" className="h-dvh overflow-auto bg-canvas text-ink"
+      style={dock.width ? { marginLeft: dock.width, width: `calc(100% - ${dock.width}px)` } : undefined}>
+    <div className="flex min-h-full flex-col" style={dock.width ? { minWidth: dock.browserWidth } : undefined}>
       <Navbar
         activeView={view}
         onNavigate={navigate}
@@ -689,7 +694,7 @@ export default function App() {
           <PlayerView
             key={JSON.stringify([playback.item.id, playback.lineId, playback.episodeId])}
             mini={mini}
-            dockWidth={dockWidth}
+            dockWidth={dock.width}
             onRestore={() => {
               setSearchOpen(false);
               if (view !== 'player') setPreviousView(view);
@@ -698,8 +703,7 @@ export default function App() {
             onStop={() => {
               setPlayback(null);
               if (view === 'player') {
-                setView(previousView);
-                window.scrollTo({ top: 0, behavior: 'instant' });
+                navigate(previousView);
               }
             }}
             item={playback.item}
@@ -708,6 +712,7 @@ export default function App() {
             initialEpisodeId={playback.episodeId}
             initialResumeTime={playback.resumeTime}
             failedSourceIds={playback.failedSourceIds ?? []}
+            initialPreferences={playback.preferences}
             isBookmarked={bookmarkMap.has(playback.item.id)}
             skipConfig={
               skipConfigs[playback.item.id] || {
@@ -759,6 +764,7 @@ export default function App() {
         onSetBookmarkStatus={handleSetBookmarkStatus}
         onUpdateSkipConfig={handleUpdateSkipConfig}
       />
+    </div>
     </div>
   );
 }

@@ -3,7 +3,8 @@ import Hls from 'hls.js';
 import { DlnaPanel } from './DlnaPanel';
 import { supportsDlna } from '../services/dlna';
 import { SourceSwitcher, useSourceChoices } from './SourceSwitcher';
-import { resolveSwitchSourceEpisode, type EpisodeSelection, bufferedAhead, refillTarget, clientMediaUrl, isRegionBlocked, mediaDiagnostic, preferNativeHls } from '../services/playback';
+import { resolveSwitchSourceEpisode, type EpisodeSelection, type PlaybackHandoff, bufferedAhead, refillTarget, clientMediaUrl, isRegionBlocked, mediaDiagnostic, preferNativeHls } from '../services/playback';
+import { probeMediaSpeed, type SpeedReading } from '../services/sourceSpeed';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -57,6 +58,7 @@ interface PlayerViewProps {
   initialEpisodeId?: string;
   initialResumeTime?: number;
   failedSourceIds: string[];
+  initialPreferences?: PlaybackHandoff;
   isBookmarked: boolean;
   skipConfig: SkipConfig;
   settings: AppSettings;
@@ -70,7 +72,7 @@ interface PlayerViewProps {
     nextItem: MediaItem,
     selection: EpisodeSelection,
     resumeTimeSec: number,
-    automatic?: boolean
+    handoff?: PlaybackHandoff
   ) => void;
 }
 
@@ -87,6 +89,7 @@ export function PlayerView({
   initialEpisodeId,
   initialResumeTime,
   failedSourceIds,
+  initialPreferences,
   isBookmarked,
   skipConfig,
   settings,
@@ -108,6 +111,7 @@ export function PlayerView({
   const videoRef = useRef<HTMLVideoElement>(null);
   const hlsRef = useRef<Hls | null>(null);
   const cancelPendingRefill = useRef<(() => void) | null>(null);
+  const wantsPlayback = useRef(true);
   const retryCountRef = useRef(0);
   const triedModeFallbackRef = useRef(false);
   const autoSkippedEpRef = useRef<string | null>(null);
@@ -146,9 +150,9 @@ export function PlayerView({
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [bufferedEnd, setBufferedEnd] = useState(0);
-  const [volume, setVolume] = useState(1);
-  const [muted, setMuted] = useState(false);
-  const [playbackRate, setPlaybackRate] = useState(settings.defaultPlaybackRate || 1);
+  const [volume, setVolume] = useState(initialPreferences?.volume ?? 1);
+  const [muted, setMuted] = useState(initialPreferences?.muted ?? false);
+  const [playbackRate, setPlaybackRate] = useState(initialPreferences?.rate ?? settings.defaultPlaybackRate ?? 1);
   const [aspectRatio, setAspectRatio] = useState<AppSettings['rememberAspectRatio']>(
     settings.rememberAspectRatio || 'contain'
   );
@@ -309,22 +313,88 @@ export function PlayerView({
   const sourceChoices = useSourceChoices(item, sources, episodeName);
   const backup = sourceChoices.choices.find(row => row.item && row.selection);
   const automaticSwitch = useRef('');
+  const failures = activeEpisode?.id === initialEpisodeId ? failedSourceIds : [];
+  const recoveryKey = `${refreshKey}:${reloadNonce}`;
+  const handoff = (automatic: boolean): PlaybackHandoff => ({ automatic,
+    failedSourceIds: automatic ? [...new Set([...failures, item.sourceId])] : [],
+    volume: videoRef.current?.volume ?? volume, muted: videoRef.current?.muted ?? muted,
+    rate: videoRef.current?.playbackRate ?? playbackRate,
+  });
   useEffect(() => {
-    if (!streamError || casting || automaticSwitch.current === refreshKey) return;
+    if (!streamError || casting || !wantsPlayback.current || automaticSwitch.current === recoveryKey) return;
     const next = sourceChoices.choices.find(row => row.item && row.selection &&
-      !failedSourceIds.includes(row.sourceId));
+      !failures.includes(row.sourceId));
     if (!next?.item || !next.selection) return;
-    automaticSwitch.current = refreshKey;
+    automaticSwitch.current = recoveryKey;
     const time = videoRef.current?.currentTime || currentTime || initialResumeTime || 0;
     persistProgress(time, videoRef.current?.duration ?? duration);
-    onSwitchSourceItem(next.item, next.selection, time, true);
-  }, [streamError, casting, refreshKey, sourceChoices.choices, failedSourceIds, currentTime, initialResumeTime]);
+    onSwitchSourceItem(next.item, next.selection, time, handoff(true));
+  }, [streamError, casting, recoveryKey, sourceChoices.choices, failedSourceIds, currentTime, initialResumeTime]);
   const switchTo = (target: MediaItem, selection?: EpisodeSelection) => {
     if (!selection) return;
     const time = videoRef.current?.currentTime || currentTime;
     persistProgress(time, videoRef.current?.duration ?? duration);
-    onSwitchSourceItem(target, selection, time);
+    onSwitchSourceItem(target, selection, time, handoff(false));
   };
+
+  const [speeds, setSpeeds] = useState<Record<string, SpeedReading>>({});
+  const measured = useRef(new Map<string, SpeedReading>());
+  const sampleRequests = JSON.stringify(sourceChoices.choices.flatMap(choice => {
+    const line = choice.item?.lines.find(row => row.id === choice.selection?.lineId);
+    const episode = line?.episodes.find(row => row.id === choice.selection?.episodeId);
+    if (choice.current || !episode?.url) return [];
+    const mode = sources.find(source => source.id === choice.sourceId)?.playbackRoute;
+    const url = isDesktopApp ? clientMediaUrl(episode.url, line?.format === 'hls' || /\.m3u8(?:[?#]|$)/i.test(episode.url), localMediaProxyBase, mode) : episode.url;
+    return url ? [{ id: choice.sourceId, url }] : [];
+  }));
+  const canMeasure = !casting && !isBuffering && bufferedEnd - currentTime >= 10;
+  useEffect(() => {
+    if (!canMeasure) return;
+    const controller = new AbortController();
+    const requests = JSON.parse(sampleRequests) as { id: string; url: string }[];
+    void (async () => {
+      // One bounded sample at a time, and only while playback has spare buffer.
+      for (const sample of requests) {
+        if (controller.signal.aborted) break;
+        const cached = measured.current.get(sample.url);
+        if (cached) { setSpeeds(old => ({ ...old, [sample.id]: cached })); continue; }
+        setSpeeds(old => ({ ...old, [sample.id]: { state: 'measuring' } }));
+        try {
+          const bytesPerSecond = await probeMediaSpeed(sample.url, controller.signal);
+          const reading: SpeedReading = { state: 'ready', bytesPerSecond, sampledAt: Date.now(), sample: true };
+          if (!controller.signal.aborted) {
+            measured.current.set(sample.url, reading);
+            setSpeeds(old => ({ ...old, [sample.id]: reading }));
+          }
+        } catch {
+          if (!controller.signal.aborted) {
+            const reading: SpeedReading = { state: 'unavailable' };
+            measured.current.set(sample.url, reading);
+            setSpeeds(old => ({ ...old, [sample.id]: reading }));
+          }
+        }
+      }
+    })();
+    return () => controller.abort();
+  }, [sampleRequests, canMeasure]);
+  useEffect(() => { setSpeeds({}); measured.current.clear(); }, [refreshKey]);
+
+  useEffect(() => {
+    let lastTime = -1;
+    let lastProgress = performance.now();
+    const timer = window.setInterval(() => {
+      const video = videoRef.current;
+      if (!video || casting || !wantsPlayback.current || video.ended || video.seeking || document.hidden || streamError) {
+        lastProgress = performance.now(); return;
+      }
+      if (video.currentTime > lastTime + .05) { lastTime = video.currentTime; lastProgress = performance.now(); }
+      if (performance.now() - lastProgress > 30000) {
+        setStreamError('播放长时间无进展，正在寻找可用的同集片源。');
+        setIsBuffering(false);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [refreshKey, reloadNonce, casting, streamError]);
 
   // Mount HLS.js / native video stream with auto-recovery
   useEffect(() => {
@@ -347,7 +417,7 @@ export function PlayerView({
       const target =
         initialResumeTime &&
           initialEpisodeId === activeEpisode?.id &&
-          initialResumeTime > 5
+          initialResumeTime > 0
           ? initialResumeTime
           : skipConfig.introSeconds || settings.defaultSkipIntro || 0;
 
@@ -360,6 +430,8 @@ export function PlayerView({
         }
       }
       video.playbackRate = playbackRate;
+      video.volume = volume;
+      video.muted = muted;
       if (castSession.current === refreshKey) return;
       video.play().catch(() => {
         // Autoplay might be blocked; user can press play
@@ -411,6 +483,7 @@ export function PlayerView({
       const relayed = localMediaProxyBase && effectiveUrl.startsWith(`${localMediaProxyBase}/media?route=`);
       const hls = new Hls({
         enableWorker: true,
+        progressive: true,
         ...(packagedApp ? { fLoader: prefetch.FragmentLoader } : {}),
         lowLatencyMode: false,
         backBufferLength: 30,
@@ -420,7 +493,11 @@ export function PlayerView({
         manifestLoadingTimeOut: relayed ? 18000 : 10000,
         ...(relayed ? { levelLoadingTimeOut: 18000 } : {}),
         manifestLoadingMaxRetry: 1,
-        fragLoadingTimeOut: relayed ? 16000 : 18000,
+        fragLoadPolicy: { default: {
+          maxTimeToFirstByteMs: relayed ? 18000 : 16000, maxLoadTimeMs: 120000,
+          timeoutRetry: { maxNumRetry: 2, retryDelayMs: 500, maxRetryDelayMs: 2000 },
+          errorRetry: { maxNumRetry: 2, retryDelayMs: 500, maxRetryDelayMs: 2000 },
+        } },
         fragLoadingMaxRetry: 2,
         ...(settings.blockAds !== false
           ? {
@@ -434,6 +511,14 @@ export function PlayerView({
 
       hls.loadSource(effectiveUrl);
       hls.attachMedia(video);
+      hls.on(Hls.Events.FRAG_LOADED, (_event, data) => {
+        if (data.frag.type !== 'main') return;
+        const { loaded, loading } = data.frag.stats;
+        const elapsed = loading.end - loading.start;
+        if (loaded > 0 && elapsed > 0) setSpeeds(old => ({ ...old, [item.sourceId]: {
+          state: 'ready', bytesPerSecond: loaded * 1000 / elapsed, sampledAt: Date.now(), sample: false,
+        } }));
+      });
 
       hls.on(Hls.Events.MANIFEST_PARSED, (_evt, data) => {
         const parsedLevels = data.levels
@@ -637,13 +722,16 @@ export function PlayerView({
     const video = videoRef.current;
     if (!video) return;
     if (cancelPendingRefill.current) {
+      wantsPlayback.current = false;
       cancelPendingRefill.current();
       setIsPlaying(false);
       setIsBuffering(false);
       persistProgress();
     } else if (video.paused) {
+      wantsPlayback.current = true;
       video.play().catch(() => { });
     } else {
+      wantsPlayback.current = false;
       video.pause();
       persistProgress();
     }
@@ -931,6 +1019,7 @@ export function PlayerView({
               onClick={mini ? onRestore : togglePlay}
               onDoubleClick={mini ? undefined : toggleFullscreen}
               onPlay={() => {
+                wantsPlayback.current = true;
                 if (castSession.current && hlsRef.current && !hlsRef.current.loadingEnabled) hlsRef.current.startLoad();
                 setIsPlaying(true);
               }}
@@ -1010,7 +1099,7 @@ export function PlayerView({
                 <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
                   <button
                     type="button"
-                    onClick={() => setReloadNonce((n) => n + 1)}
+                    onClick={() => { wantsPlayback.current = true; setReloadNonce((n) => n + 1); }}
                     className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#f5b742] px-4 py-2 text-xs font-semibold text-[#0a0b0e]"
                   >
                     <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1285,7 +1374,7 @@ export function PlayerView({
           )}
           {mini && dockWidth > 0 && <div className="p-4">
             <p className="mb-3 text-xs text-ink-muted">{activeEpisode?.name} · {item.sourceName}</p>
-            <SourceSwitcher state={sourceChoices} onSelect={switchTo} sidebar />
+            <SourceSwitcher state={sourceChoices} onSelect={switchTo} sidebar speeds={speeds} />
           </div>}
           {!mini && <>
           {/* Below player bar: danmaku note composer + proxy/skip toolbar */}
@@ -1404,7 +1493,7 @@ export function PlayerView({
 
         {/* Right Sidebar: Multi-Source Switcher, Lines & Episodes */}
         {!mini && <aside className="flex flex-col rounded-2xl border border-hairline bg-surface p-4">
-          <SourceSwitcher state={sourceChoices} onSelect={switchTo} sidebar />
+          <SourceSwitcher state={sourceChoices} onSelect={switchTo} sidebar speeds={speeds} />
 
           <div className="flex items-center justify-between border-b border-hairline pb-3">
             <h2 className="text-sm font-semibold text-ink">播放线路与选集</h2>

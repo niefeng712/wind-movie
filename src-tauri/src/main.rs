@@ -696,7 +696,9 @@ struct MediaUpstreamResponse {
     final_url: reqwest::Url,
     content_type: String,
     content_range: Option<String>,
+    content_length: Option<u64>,
     body: Vec<u8>,
+    remaining: Option<reqwest::Response>,
 }
 
 fn media_request_error(e: reqwest::Error) -> String {
@@ -722,12 +724,10 @@ async fn send_media_get(
         .header("Accept", "*/*")
         .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
 
-    // Reserve time for fallback attempts inside the player's deadline.
-    if auto_playlist {
-        req = req.timeout(Duration::from_secs(8));
-    } else {
-        req = req.timeout(Duration::from_secs(12));
-    }
+    // Route selection limits time to the first bytes. Once selected, allow a
+    // large segment to keep progressing instead of imposing a whole-file 12s limit.
+    req = req.header("Accept-Encoding", "identity")
+        .timeout(Duration::from_secs(if auto_playlist { 8 } else { 120 }));
     if let Some(referer) = origin_referer(target) {
         req = req.header("Referer", referer);
     }
@@ -753,6 +753,10 @@ async fn send_media_get(
         .get(reqwest::header::CONTENT_RANGE)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
+    let content_length = resp.content_length();
+    let mut buffered = auto_playlist || !status.is_success()
+        || final_url.path().to_ascii_lowercase().ends_with(".m3u8")
+        || content_type.to_ascii_lowercase().contains("mpegurl");
 
     let mut body = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(media_request_error)? {
@@ -760,6 +764,18 @@ async fn send_media_get(
         if status.is_success() && !chunk.is_empty() {
             progress.store(true, Ordering::Relaxed);
         }
+        if body.len() < 8 { continue; }
+        if body.starts_with(b"#EXTM3U") || body.starts_with(b"\xef\xbb\xbf#EXTM3U") {
+            buffered = true;
+        }
+        if !buffered {
+            return Ok(MediaUpstreamResponse {
+                status_code: status.as_u16(), reason: status.canonical_reason().unwrap_or("OK"),
+                final_url, content_type, content_range, content_length, body, remaining: Some(resp),
+            });
+        }
+        // Playlists and diagnostic pages must not consume unbounded memory.
+        if body.len() > 8 * 1024 * 1024 { return Err("媒体列表过大".into()); }
     }
 
     Ok(MediaUpstreamResponse {
@@ -768,7 +784,9 @@ async fn send_media_get(
         final_url,
         content_type,
         content_range,
+        content_length,
         body,
+        remaining: None,
     })
 }
 
@@ -948,7 +966,9 @@ mod media_tests {
                     final_url: reqwest::Url::parse("https://demo.invalid/index.m3u8").unwrap(),
                     content_type: String::new(),
                     content_range: None,
+                    content_length: None,
                     body: body.to_vec(),
+                    remaining: None,
                 }).ok_or_else(|| "offline".to_string()))
             };
             let (res, selected) = tauri::async_runtime::block_on(
@@ -974,7 +994,9 @@ mod media_tests {
                     final_url: reqwest::Url::parse("https://example.org/seg.ts").unwrap(),
                     content_type: "video/mp2t".into(),
                     content_range: Some("bytes 0-2/6".into()),
+                    content_length: None,
                     body: b"seg".to_vec(),
+                    remaining: None,
                 })
             }
         };
@@ -1002,7 +1024,9 @@ mod media_tests {
                     final_url: reqwest::Url::parse("https://example.org/seg.ts").unwrap(),
                     content_type: "video/mp2t".into(),
                     content_range: None,
+                    content_length: None,
                     body: b"seg".to_vec(),
+                    remaining: None,
                 })
             }
         };
@@ -1255,6 +1279,11 @@ fn should_recover_fragment(playlist: bool, status: Option<u16>) -> bool {
     !playlist && matches!(status, None | Some(502..=504))
 }
 
+fn fragment_recovery() -> &'static std::sync::Mutex<FragmentRecovery> {
+    static RECOVERY: OnceLock<std::sync::Mutex<FragmentRecovery>> = OnceLock::new();
+    RECOVERY.get_or_init(Default::default)
+}
+
 async fn fetch_media(
     target: &str,
     range_header: Option<&str>,
@@ -1263,8 +1292,7 @@ async fn fetch_media(
     let playlist = route == MediaRoute::Auto || target.split(['?', '#']).next()
         .is_some_and(|path| path.to_ascii_lowercase().ends_with(".m3u8"));
     let auto_playlist = route != MediaRoute::Default && playlist;
-    static RECOVERY: OnceLock<std::sync::Mutex<FragmentRecovery>> = OnceLock::new();
-    let state = RECOVERY.get_or_init(Default::default);
+    let state = fragment_recovery();
     let origin = if !playlist && route != MediaRoute::Default {
         reqwest::Url::parse(target).ok().map(|url| url.origin().ascii_serialization())
     } else {
@@ -1372,6 +1400,56 @@ fn read_request_head(stream: &mut TcpStream) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
+// A tiny bounded peek detects an abandoned loopback request without taking
+// ownership of the socket. No upstream download should survive a player seek.
+async fn player_disconnected(stream: &TcpStream) {
+    loop {
+        let mut byte = [0];
+        match stream.peek(&mut byte) {
+            Ok(0) => return,
+            Err(e) if !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return,
+            _ => tokio::time::sleep(Duration::from_millis(150)).await,
+        }
+    }
+}
+
+async fn forward_media_stream(stream: &mut TcpStream, mut response: MediaUpstreamResponse) -> Result<u64, String> {
+    let mut upstream = response.remaining.take().ok_or("没有媒体流")?;
+    let mut header = format!(
+        "HTTP/1.1 {} {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: Range, Content-Type\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, X-Wind-Origin\r\nX-Wind-Origin: upstream\r\nAccept-Ranges: bytes\r\nContent-Type: {}\r\nConnection: close\r\n",
+        response.status_code, response.reason, response.content_type);
+    let chunked = response.content_length.is_none();
+    if let Some(length) = response.content_length { header.push_str(&format!("Content-Length: {length}\r\n")); }
+    else { header.push_str("Transfer-Encoding: chunked\r\n"); }
+    if let Some(range) = response.content_range { header.push_str(&format!("Content-Range: {range}\r\n")); }
+    header.push_str("\r\n");
+    stream.write_all(header.as_bytes()).map_err(|_| "播放器已关闭")?;
+    let write = |socket: &mut TcpStream, data: &[u8]| -> Result<(), String> {
+        if data.is_empty() { return Ok(()); }
+        if chunked { write!(socket, "{:x}\r\n", data.len()).map_err(|_| "播放器已关闭")?; }
+        socket.write_all(data).map_err(|_| "播放器已关闭")?;
+        if chunked { socket.write_all(b"\r\n").map_err(|_| "播放器已关闭")?; }
+        Ok(())
+    };
+    write(stream, &response.body)?;
+    let mut total = response.body.len() as u64;
+    loop {
+        let next = tokio::select! {
+            _ = player_disconnected(stream) => return Err("播放器已关闭".into()),
+            result = tokio::time::timeout(Duration::from_secs(12), upstream.chunk()) => {
+                result.map_err(|_| "分片传输停滞".to_string())?.map_err(media_request_error)?
+            },
+        };
+        let Some(data) = next else { break; };
+        write(stream, &data)?;
+        total += data.len() as u64;
+    }
+    if response.content_length.is_some_and(|expected| expected != total) { return Err("分片响应不完整".into()); }
+    if chunked { stream.write_all(b"0\r\n\r\n").map_err(|_| "播放器已关闭")?; }
+    let _ = stream.flush();
+    Ok(total)
+}
+
 fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
     let Some(head) = read_request_head(&mut stream) else {
         return;
@@ -1448,12 +1526,16 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
         }
     }
 
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_nodelay(true);
     let started = std::time::Instant::now();
-    let result = tauri::async_runtime::block_on(fetch_media(
-        &target_url,
-        range_header.as_deref(),
-        MediaRoute::from_query(query),
-    ));
+    let result = tauri::async_runtime::block_on(async {
+        tokio::select! {
+            result = fetch_media(&target_url, range_header.as_deref(), MediaRoute::from_query(query)) => result,
+            _ = player_disconnected(&stream) => Err("播放器已关闭".into()),
+        }
+    });
 
     // Log the host and stage only. Media paths and query parameters can contain signatures.
     let stage = if target_url.split('?').next().unwrap_or("").to_ascii_lowercase().ends_with(".m3u8")
@@ -1466,6 +1548,28 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
     };
     match result {
         Ok((res, route)) => {
+            if res.remaining.is_some() {
+                let first_byte_ms = started.elapsed().as_millis();
+                match tauri::async_runtime::block_on(forward_media_stream(&mut stream, res)) {
+                    Ok(bytes) if started.elapsed() >= Duration::from_secs(2) =>
+                        log_media(&format!("{route:?} 流式完成 {} KB，首批数据 {first_byte_ms}ms", bytes / 1024)),
+                    Err(reason) if reason != "播放器已关闭" => {
+                        if let Ok(url) = reqwest::Url::parse(&target_url) {
+                            if let Ok(mut state) = fragment_recovery().lock() {
+                                let key = url.origin().ascii_serialization();
+                                let now = std::time::Instant::now();
+                                let used = state.active(&key, now);
+                                state.failed(&key, used, now);
+                            }
+                        }
+                        log_media(&format!("{route:?} 流式中断 {reason}"));
+                    }
+                    _ => {},
+                }
+                // An interrupted response is closed without a successful end marker;
+                // never append a second HTTP response or replay bytes after headers.
+                return;
+            }
             let trimmed_text = std::str::from_utf8(&res.body)
                 .ok()
                 .map(|s| s.trim_start_matches('\u{feff}').trim_start());
@@ -1516,6 +1620,7 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
             );
         }
         Err(reason) => {
+            if reason == "播放器已关闭" { return; }
             log_media(&reason);
             write_marked_response(
                 &mut stream,

@@ -67,6 +67,14 @@ export interface EpisodeSelection {
     episodeId: string;
 }
 
+export interface PlaybackHandoff {
+    automatic: boolean;
+    failedSourceIds: string[];
+    volume: number;
+    muted: boolean;
+    rate: number;
+}
+
 // Keep edition and part labels. A bonus or second half on the same date is a different episode.
 function episodeKey(label: string): string {
     const text = label.normalize('NFKC').replace(/\s+/g, '').toLowerCase();

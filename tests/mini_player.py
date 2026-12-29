@@ -38,6 +38,15 @@ def exercise(browser, size, folder):
     page.route("**/*", serve)
     page.add_init_script("""localStorage.wind_movie_sources_v1=JSON.stringify([
       {id:"local",type:"maccms",name:"Local",enabled:true,url:"https://wind.test/api.php/provide/vod/"}]);""")
+    desktop = size['width'] > 1000
+    if desktop:
+        page.add_init_script("""
+        window.__TAURI_INTERNALS__ = {invoke:async(cmd,args)=>{
+          if(cmd==='native_fetch_text') return (await fetch(args.url)).text();
+          if(cmd==='set_player_dock') return {width:args.enabled?320:0,browserWidth:innerWidth,windowWidth:innerWidth};
+          return '';
+        }};
+        """)
     page.add_init_script("""window.videoEvents = [];
       for (const event of ['play', 'pause', 'playing', 'waiting', 'seeking', 'emptied', 'ended', 'error']) {
         document.addEventListener(event, e => {
@@ -63,8 +72,14 @@ def exercise(browser, size, folder):
     assert video.count() == 1 and video.is_visible(), "Browsing must show a floating video"
     box = video.bounding_box()
     assert box["x"] > 0 and box["y"] > 0 and box["width"] < size["width"] * .75
-    assert 0 <= size["width"] - box["x"] - box["width"] < 40
-    assert 0 <= size["height"] - box["y"] - box["height"] < 96
+    if desktop:
+        dock = page.locator('[aria-label="停靠播放器"]')
+        assert dock.bounding_box()['x'] == 0
+        assert dock.bounding_box()['height'] == size['height']
+        assert page.locator('[aria-label="浏览区域"] > div').evaluate('el=>el.getBoundingClientRect().width') >= size['width']
+    else:
+        assert 0 <= size["width"] - box["x"] - box["width"] < 40
+        assert 0 <= size["height"] - box["y"] - box["height"] < 96
     page.locator('[aria-label="播放 Demo2"]').first.evaluate("el=>el.parentElement.parentElement.click()")
     detail = page.locator('[aria-label="Demo2 详情"]')
     detail.wait_for()
@@ -74,8 +89,11 @@ def exercise(browser, size, folder):
     }"""), "The modal must not cover the playing video"
     t = page.evaluate("original.currentTime")
     page.wait_for_function("t => original.currentTime > t+0.4", arg=t)
-    page.get_by_role("button", name="移动小窗").click()
-    assert video.bounding_box()["x"] < 32
+    if not desktop:
+        page.get_by_role("button", name="移动小窗").click()
+        assert video.bounding_box()["x"] < 32
+    else:
+        assert page.get_by_role("button", name="移动小窗").count() == 0
     assert video.evaluate("el => el===original"), page.evaluate("videoEvents")
     t = page.evaluate("original.currentTime")
     page.wait_for_function("t => original.currentTime > t+0.4", arg=t)
@@ -87,9 +105,14 @@ def exercise(browser, size, folder):
     page.get_by_text("返回", exact=True).first.wait_for()
     assert video.evaluate("el=>el===original && !el.paused")
     page.get_by_text("返回", exact=True).first.click()
+    browser_area = page.locator('[aria-label="浏览区域"]')
+    browser_area.evaluate('el=>el.scrollTop=280')
+    before = browser_area.evaluate('el=>el.scrollTop')
     page.locator('[aria-label="播放 Demo2"]').first.evaluate("el=>el.parentElement.parentElement.click()")
     detail.get_by_text("立即播放").first.click()
     page.wait_for_function("original.paused && document.querySelector('video')!==original && document.querySelector('video')?.currentTime>0.4")
+    assert page.get_by_role('button', name='还原播放器').is_visible(), 'Replacing a docked film must keep browsing open'
+    assert abs(browser_area.evaluate('el=>el.scrollTop') - before) < 4
     page.keyboard.press("Control+k")
     page.get_by_role("button", name="停止播放并关闭小窗").click()
     assert video.count() == 0

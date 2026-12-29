@@ -1050,7 +1050,7 @@ export function CatalogView({
     const clamped = Math.max(1, Math.min(maxAllowed, target));
     if (clamped === page) return;
     setPage(clamped);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    document.querySelector('[aria-label="浏览区域"]')?.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const hasActiveFilters =

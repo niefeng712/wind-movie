@@ -3,6 +3,7 @@ import { Database, Loader2, RefreshCw } from 'lucide-react';
 import { resolveSwitchSourceEpisode, type EpisodeSelection } from '../services/playback';
 import { findAlternativeSourcesForMedia, isRealMacCmsSource, type SourceLookup } from '../services/vodAdapter';
 import type { MediaItem, VodSource } from '../types/movie';
+import { formatTransferSpeed, type SpeedReading } from '../services/sourceSpeed';
 
 interface Choice {
   sourceId: string;
@@ -53,6 +54,9 @@ export function useSourceChoices(item: MediaItem | null, sources: VodSource[], e
         if (episodeName !== undefined && !selection) {
           continue;
         } else {
+          const episode = selection && target.lines.find(line => line.id === selection.lineId)?.episodes.find(ep => ep.id === selection.episodeId);
+          if (selection && !episode?.url) continue;
+          if (!selection && !target.lines.some(line => line.episodes.some(ep => ep.url))) continue;
           row.item = target;
           row.selection = selection;
           const count = target.lines[0]?.episodes.length ?? 0;
@@ -67,10 +71,11 @@ export function useSourceChoices(item: MediaItem | null, sources: VodSource[], e
   return { choices, loading, reload: () => setRefresh(t => t + 1) };
 }
 
-export function SourceSwitcher({ state, onSelect, sidebar = false }: {
+export function SourceSwitcher({ state, onSelect, sidebar = false, speeds }: {
   state: ReturnType<typeof useSourceChoices>;
   onSelect: (item: MediaItem, selection?: EpisodeSelection) => void;
   sidebar?: boolean;
+  speeds?: Record<string, SpeedReading>;
 }) {
   const { choices, loading, reload } = state;
   if (!choices.length) return null;
@@ -98,6 +103,11 @@ export function SourceSwitcher({ state, onSelect, sidebar = false }: {
                   'border-hairline text-ink-muted')}>
             <span className="truncate" title={name}>{name}</span>
             {label && <span className="shrink-0 text-[11px] opacity-80">{label}</span>}
+            {speeds && <span className="shrink-0 text-[11px] opacity-80" title="实测视频下载速度；备用源为有限分片采样，受当前网络和缓存影响">
+              {speeds[sourceId]?.state === 'ready'
+                ? formatTransferSpeed((speeds[sourceId] as Extract<SpeedReading, { state: 'ready' }>).bytesPerSecond)
+                : speeds[sourceId]?.state === 'measuring' ? '测速中' : speeds[sourceId]?.state === 'unavailable' ? '暂无法测速' : current ? '等待视频数据' : '等待空闲测速'}
+            </span>}
           </button>
         ))}
       </div>

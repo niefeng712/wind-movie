@@ -103,25 +103,25 @@ async def exercise(browser, folder, mobile):
     await page.locator('[aria-label="播放 美凤有约"]').first.evaluate("el=>el.parentElement.parentElement.click()")
     panel = page.locator('section[aria-label="片源切换"]')
     await panel.get_by_text('非凡', exact=True).wait_for()
-    assert await panel.locator('button').count() == 7  # Six sources and refresh
+    assert await panel.get_by_text('无同名', exact=True).count() == 0
+    assert await panel.get_by_text('无地址', exact=True).count() == 0
     await page.get_by_role("button", name="20261224", exact=True).click()
     await panel.locator('button:enabled').filter(has_text='非凡').wait_for()
     assert await panel.get_by_text('同集可切换').count() == 0
-    assert await panel.get_by_role('button', name='非凡', exact=True).is_enabled()
-    assert await panel.get_by_text('检索中').count() > 0
-    for reason in ['未搜到同名影片', '未匹配到本集或本期', '无播放地址', '片单内未找到']:
-        await panel.get_by_text(reason, exact=True).wait_for()
-        assert await panel.get_by_text(reason, exact=True).locator('..').is_disabled()
+    assert await panel.get_by_role('button', name='非凡', exact=False).is_enabled()
+    for name in ['无同名', '无本期', '无地址', '禁搜索']:
+        assert await panel.get_by_text(name, exact=True).count() == 0
     await page.wait_for_function("document.querySelector('video')?.currentTime > 6")
-    assert playlists == ['/0/357/test.m3u8'], playlists
+    assert playlists[0] == '/0/357/test.m3u8', playlists
     assert requests[1][1] - requests[0][1] < .4, requests[:2]
     paths = [r[0] for r in requests]
-    assert len(set(paths)) == len(paths), paths
+    current_paths = [p for p in paths if p.startswith('/0/357/')]
+    assert len(set(current_paths)) == len(current_paths), current_paths
     print('Adjacent segment start gap (ms)', round((requests[1][1] - requests[0][1]) * 1000))
     await panel.get_by_text('非凡', exact=True).click()
     await page.get_by_text('20261224期 · 非凡 · 线路', exact=True).wait_for()
     await page.wait_for_function("document.querySelector('video')?.currentTime > 6", timeout=5000)
-    assert playlists[-1] == '/1/209/test.m3u8' and '/1/0/test.m3u8' not in playlists, playlists
+    assert '/1/209/test.m3u8' in playlists and '/1/0/test.m3u8' not in playlists, playlists
     assert await page.evaluate('window.discoveryCount === 0')
     async def click(name):
         await page.get_by_role('button', name=name, exact=True).click()
@@ -196,6 +196,7 @@ async def region_error(browser):
       window.refreshes = 0;
       const feeds = JSON.parse(localStorage.wind_movie_sources_v1);
       feeds[0].playbackRoute = 'direct';
+      feeds.splice(1);
       localStorage.wind_movie_sources_v1 = JSON.stringify(feeds);
       window.__TAURI_INTERNALS__.invoke = async (cmd, args) => {
         if (cmd === 'get_local_media_proxy_base') return 'http://127.0.0.1:31555';
@@ -228,6 +229,65 @@ async def region_error(browser):
     await page.close()
 
 
+async def automatic_failover(browser, folder):
+    page = await browser.new_page(viewport=dict(width=1366, height=850))
+    page.set_default_timeout(45000)
+    await page.add_init_script(INIT.replace('if (i === 1) labels[209]', 'if (i === 1 || i === 3) labels[209]'))
+    failures = set()
+    lists = []
+
+    async def serve(route):
+        url = urlsplit(route.request.url)
+        path = url.path
+        if url.hostname != 'wind.test':
+            return await route.abort()
+        if path == '/' or path.startswith('/assets/'):
+            return await route.fulfill(path=DIST / (path.strip('/') or 'index.html'))
+        source = path.split('/')[1]
+        if path.endswith('m3u8'):
+            lists.append(path)
+            if source in failures:
+                return await route.fulfill(status=502, body='temporary failure')
+            return await route.fulfill(path=folder/'test.m3u8', content_type='application/vnd.apple.mpegurl')
+        if path.endswith('.ts'):
+            index = int(Path(path).stem.removeprefix('test'))
+            if (source == '0' and index >= 12) or (source == '3' and index >= 16):
+                while source not in failures:
+                    await asyncio.sleep(.05)
+            if source in failures:
+                return await route.fulfill(status=502, body='temporary failure')
+            return await route.fulfill(path=folder/Path(path).name, content_type='video/mp2t')
+        return await route.abort()
+
+    await page.route('**/*', serve)
+    await page.goto('https://wind.test')
+    await page.locator('[aria-label="播放 美凤有约"]').first.evaluate('el=>el.parentElement.parentElement.click()')
+    await page.get_by_role('button', name='20261224', exact=True).click()
+    await page.wait_for_function("document.querySelector('video')?.currentTime > 6")
+    await page.evaluate("""() => {
+      const v=document.querySelector('video'); v.volume=.3; v.muted=true; v.playbackRate=1.5;
+    }""")
+    # A seek beyond a stopped load forces an actual failed fragment rather than
+    # merely firing a synthetic UI error.
+    failures.update({'0', '1'})
+    await page.evaluate("document.querySelector('video').currentTime=24")
+    await page.get_by_text('20261224期 · 无本期 · 线路', exact=True).wait_for()
+    await page.wait_for_function("document.querySelector('video')?.currentTime>=24")
+    state = await page.locator('video').evaluate('v=>[v.volume,v.muted,v.playbackRate]')
+    assert state == [.3, True, 1.5], state
+    assert '/3/209/test.m3u8' in lists and '/3/0/test.m3u8' not in lists, lists
+    assert '/1/209/test.m3u8' in lists, lists
+    failures.add('3')
+    await page.evaluate("document.querySelector('video').currentTime=34")
+    await page.get_by_role('button', name='重试播放', exact=True).wait_for()
+    await asyncio.sleep(2)
+    # No failed source may recur even after every matched source has failed.
+    after = lists[lists.index('/3/209/test.m3u8') + 1:]
+    assert not any(p.startswith(('/0/', '/1/')) for p in after), lists
+    print('OK automatic same-episode failover retains position, volume, mute and rate')
+    await page.close()
+
+
 async def main():
     with tempfile.TemporaryDirectory() as temp:
         async with async_playwright() as pw:
@@ -238,6 +298,7 @@ async def main():
             browser = await pw.chromium.launch(channel='chrome', headless=True, args=['--autoplay-policy=no-user-gesture-required'])
             await region_error(browser)
             await transient_segment_error(browser, folder)
+            await automatic_failover(browser, folder)
             for mobile in (False, True):
                 await exercise(browser, folder, mobile)
             await browser.close()
