@@ -73,6 +73,18 @@ def check(browser):
         choose('排序',order);settled();assert names()==first
     choose('地区','美国');settled()
     choose('地区','中国大陆');settled();assert names()==first
+    page.evaluate('trackCatalog=false')
+    page.get_by_label('选择数据源').select_option(label='分页源0');settled()
+    page.evaluate('peakCatalog=0;trackCatalog=true')
+    for filters in [[],[('频道','剧集')],[('地区','中国大陆')],[('年份','2026')],[('语言','国语')]]:
+        reset=page.get_by_role('button',name='重置',exact=True)
+        if reset.count():reset.click()
+        settled()
+        for group,label in filters:choose(group,label)
+        settled();front=names()
+        page.get_by_role('button',name='下一页',exact=True).click();settled(10)
+        assert not front&names()
+        assert len(front|names())==90
     print('PASS aggregate filters, all channels, combinations, sorting, previews, 80/80/9 overflow and restored queries')
     page.close()
 

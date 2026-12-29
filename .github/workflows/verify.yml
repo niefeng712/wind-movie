@@ -26,11 +26,15 @@ jobs:
         id: web-build
         if: ${{ !cancelled() }}
       - uses: actions/setup-python@v5
+        if: ${{ !cancelled() && steps.web-build.outcome == 'success' }}
         with:
           python-version: '3.12'
       - run: pip install playwright pyyaml imageio-ffmpeg==0.6.0
+        if: ${{ !cancelled() && steps.web-build.outcome == 'success' }}
       - run: command -v google-chrome >/dev/null || python -m playwright install --with-deps chrome
+        if: ${{ !cancelled() && steps.web-build.outcome == 'success' }}
       - run: echo "FFMPEG_BINARY=$(python -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')" >> "$GITHUB_ENV"
+        if: ${{ !cancelled() && steps.web-build.outcome == 'success' }}
       - run: python tests/release_gate.py
       - run: python tests/android_signing.py
       - run: python tests/switch_player.py
