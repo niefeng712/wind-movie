@@ -538,8 +538,7 @@ export function clearCatalogPageCache() {
   catalogFailures.clear();
   searchRestrictedUntil.clear();
   sourceCategoryCache.clear();
-  sourceUnfilteredTotalCache.clear();
-  sourceFilterSupportCache.clear();
+  categoryLimits.clear();
   alternativeSourceCache.clear();
 }
 
@@ -660,15 +659,11 @@ export async function fetchRemoteCatalog(
       .filter((c) => c.id && c.name)
     : [];
 
-  if (categories.length > 0) {
+  if (categories.length > 0 && generation === catalogGeneration && !signal?.aborted && !sourceCategoryCache.has(sourceNetworkKey(source))) {
     sourceCategoryCache.set(sourceNetworkKey(source), categories);
   }
 
   const total = Number(payload.total) || rawList.length;
-  if (!options.typeId && !options.keyword && !options.year && !options.area && total > 0) {
-    sourceUnfilteredTotalCache.set(source.id, Math.max(sourceUnfilteredTotalCache.get(source.id) || 0, total));
-  }
-
   const result: RemoteCatalogPage = {
     items: rawList.map((item) => mapMacCmsItem(item, source)),
     categories,
@@ -694,12 +689,6 @@ export function isRealMacCmsSource(source: VodSource): boolean {
 }
 
 const sourceCategoryCache = new Map<string, { id: string; name: string }[]>();
-const sourceUnfilteredTotalCache = new Map<string, number>();
-const sourceFilterSupportCache = new Map<string, 'supported' | 'unsupported'>();
-
-function getFilterSupportKey(sourceId: string, param: 'year' | 'area' | 'lang'): string {
-  return `${sourceId}::${param}`;
-}
 
 export async function fetchSourceCategories(
   source: VodSource,
@@ -709,6 +698,7 @@ export async function fetchSourceCategories(
   if (sourceCategoryCache.has(key)) {
     return sourceCategoryCache.get(key)!;
   }
+  const generation = catalogGeneration;
   try {
     const payload = await fetchJsonViaSource(
       source,
@@ -721,7 +711,7 @@ export async function fetchSourceCategories(
         .filter((c) => c.id && c.name)
       : [];
     if (cats.length > 0) {
-      sourceCategoryCache.set(key, cats);
+      if (generation === catalogGeneration && !signal?.aborted) sourceCategoryCache.set(key, cats);
       return cats;
     }
   } catch {
@@ -732,7 +722,6 @@ export async function fetchSourceCategories(
   try {
     const detail = await fetchRemoteCatalog(source, { page: 1 }, signal);
     if (detail.categories.length > 0) {
-      sourceCategoryCache.set(key, detail.categories);
       return detail.categories;
     }
   } catch {
@@ -742,13 +731,20 @@ export async function fetchSourceCategories(
 }
 
 const CHANNEL_KEYWORDS: Record<string, RegExp> = {
-  电影: /电影|动作片|喜剧片|爱情片|科幻片|恐怖片|剧情片|战争片|灾难片|奇幻片|悬疑片|惊悚片|犯罪片|动画片|记录片|纪录片|邵氏|歌舞片|传记片|冒险片|古装片|武侠片|伦理片/,
-  剧集: /连续剧|电视剧|国产剧|香港剧|港剧|台湾剧|台剧|韩国剧|韩剧|欧美剧|美剧|日本剧|日剧|泰国剧|泰剧|海外剧|剧集/,
-  动漫: /动漫|动画片|番剧|国漫|日漫|欧美动漫|港台动漫|国产动漫|日韩动漫/,
-  综艺: /综艺|真人秀|脱口秀|大陆综艺|港台综艺|日韩综艺|欧美综艺/,
-  纪录片: /纪录|记录|纪实/,
-  短剧: /短剧|微剧|爽文|反转|都市日常|现代言情|古装仙侠|重生|穿越|脑洞/,
+  电影: /电影|动作片|喜剧片|爱情片|科幻片|恐怖片|剧情片|战争片|灾难片|奇幻片|悬疑片|惊悚片|犯罪片|动画片|邵氏|歌舞片|传记片|冒险片|古装片|武侠片|伦理片|理论片|家庭片|故事片|院线片|魔幻片|枪战片|警匪片/,
+  剧集: /连续剧|电视剧|剧集|国产剧|大陆剧|内地剧|香港剧|港剧|台湾剧|台剧|韩国剧|韩剧|欧美剧|美剧|英剧|日本剧|日剧|泰国剧|泰剧|海外剧|港台剧|日韩剧|其他剧|其它剧|网剧|新马剧|马泰剧/,
+  动漫: /动漫|动画|番剧|国漫|日漫|卡通|漫剧/,
+  综艺: /综艺|真人秀|脱口秀/,
+  纪录片: /纪录|记录片|纪实/,
+  短剧: /短剧|微剧|爽文|反转|都市日常|现代言情|古装仙侠|重生|穿越|脑洞|女恋|总裁|闪婚|离婚|漫剧|逆袭|赘婿|甜宠|战神|萌宝/,
+  体育: /体育|足球|篮球|网球|斯诺克|排球|台球|乒乓球|羽毛球|奥运|中超|英超|西甲|欧冠|NBA/i,
 };
+
+function categoryMatches(name: string, channel: string) {
+  if (channel === '电影' && /解说|预告|花絮|纪录|记录片|综艺|动漫|短剧|连续剧|电视剧/.test(name)) return false;
+  if (channel === '剧集' && /短剧|微剧|漫剧|解说/.test(name)) return false;
+  return CHANNEL_KEYWORDS[channel]?.test(name) ?? name.toLowerCase().includes(channel.toLowerCase());
+}
 
 const GENRE_ALIASES: Record<string, RegExp> = {
   动作: /动作|武侠|功夫|枪战|警匪/,
@@ -780,27 +776,11 @@ export interface CatalogFilterCriteria {
 
 export function matchChannel(item: MediaItem, channel: string): boolean {
   if (!channel || channel === '全部') return true;
-  const cat = (item.category || '').toLowerCase();
-  const text = `${cat} ${item.tags.join(' ')}`.toLowerCase();
-  if (channel === '电影') {
-    if (/连续剧|电视剧|国产剧|香港剧|港剧|台湾剧|台剧|韩国剧|韩剧|欧美剧|美剧|日本剧|日剧|泰国剧|泰剧|海外剧|综艺|短剧|动漫|番剧/.test(cat)) {
-      return false;
-    }
-    return /电影|动作片|喜剧片|爱情片|科幻片|恐怖片|剧情片|战争片|灾难片|奇幻片|悬疑片|惊悚片|犯罪片|动画片|记录片|纪录片|邵氏|歌舞片|传记片|冒险片|古装片|武侠片|伦理片|微电影|片/.test(
-      text
-    );
-  }
-  if (channel === '剧集') {
-    if (/短剧|微剧/.test(cat) && !/连续剧|电视剧|剧集/.test(cat)) return false;
-    return /连续剧|电视剧|剧集|国产剧|香港剧|港剧|台湾剧|台剧|韩国剧|韩剧|欧美剧|美剧|日本剧|日剧|泰国剧|泰剧|海外剧/.test(
-      text
-    );
-  }
-  if (channel === '动漫') return /动漫|动画|番剧|国漫|日漫|卡通/.test(text);
-  if (channel === '综艺') return /综艺|真人秀|脱口秀/.test(text);
-  if (channel === '纪录片') return /纪录|记录|自然|人文|纪实/.test(text);
-  if (channel === '短剧') return /短剧|微剧|爽文|重生|穿越|脑洞|现代言情|古装仙侠|都市日常/.test(text);
-  return text.includes(channel.toLowerCase());
+  const category = item.category || '';
+  if (categoryMatches(category, channel)) return true;
+  if (/解说|预告|花絮/.test(category) ||
+      Object.keys(CHANNEL_KEYWORDS).some(key => categoryMatches(category, key))) return false;
+  return item.tags.some(tag => categoryMatches(tag, channel));
 }
 
 export function matchGenre(item: MediaItem, genre: string): boolean {
@@ -889,60 +869,16 @@ export function findMatchingTypeIdsDetailed(
       ? GENRE_ALIASES[genre] || new RegExp(genre.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i')
       : null;
 
-  const channelRe =
-    channel !== '全部'
-      ? CHANNEL_KEYWORDS[channel] || new RegExp(channel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i')
-      : null;
-
-  // 1. Combined match (channel + genre)
-  if (genreRe && channelRe) {
-    const both = categories.filter((c) => channelRe.test(c.name) && genreRe.test(c.name));
-    if (both.length > 0) {
-      return {
-        typeIds: both.slice(0, 8).map((c) => c.id),
-        matchedChannel: true,
-        matchedGenre: true,
-      };
-    }
-  }
-
-  // 2. Channel match first if both specified (keeps movie vs drama separation intact!)
-  if (channelRe) {
-    const byChannel = categories.filter((c) => channelRe.test(c.name));
-    if (byChannel.length > 0) {
-      const leafCats = byChannel.filter(
-        (c) => !/^(电影|电影片|连续剧|电视剧|剧集|动漫|综艺)$/.test(c.name)
-      );
-      const chosen = leafCats.length > 0 ? leafCats : byChannel;
-      const genreMatches = genreRe ? chosen.filter((c) => genreRe.test(c.name)) : [];
-      if (genreRe && genreMatches.length > 0) {
-        return {
-          typeIds: genreMatches.slice(0, 8).map((c) => c.id),
-          matchedChannel: true,
-          matchedGenre: true,
-        };
-      }
-      return {
-        typeIds: chosen.slice(0, 8).map((c) => c.id),
-        matchedChannel: true,
-        matchedGenre: false,
-      };
-    }
-  }
-
-  // 3. Genre match across categories (e.g. 动作 -> 动作片)
-  if (genreRe) {
-    const byGenre = categories.filter((c) => genreRe.test(c.name));
-    if (byGenre.length > 0) {
-      return {
-        typeIds: byGenre.slice(0, 8).map((c) => c.id),
-        matchedChannel: !channelRe,
-        matchedGenre: true,
-      };
-    }
-  }
-
-  return { typeIds: [], matchedChannel: false, matchedGenre: false };
+  // Some APIs file titles under both broad and narrow names. Never discard
+  // a parent or truncate the tail of the station's category list.
+  const byChannel = channel === '全部' ? categories : categories.filter(c => categoryMatches(c.name, channel));
+  const byGenre = genreRe ? byChannel.filter(c => genreRe.test(c.name)) : [];
+  const chosen = byGenre.length ? byGenre : channel === '全部' ? [] : byChannel;
+  return {
+    typeIds: [...new Set(chosen.map(c => c.id))],
+    matchedChannel: channel !== '全部' && chosen.length > 0,
+    matchedGenre: byGenre.length > 0,
+  };
 }
 
 export function findMatchingTypeIds(
@@ -982,7 +918,6 @@ export interface ScanCatalogResult extends AggregatedCatalogResult {
   nextPage: number;
   scannedPages: number;
   exhausted: boolean;
-  serverFiltered: boolean;
 }
 
 interface TaggedRequestMeta {
@@ -1073,16 +1008,17 @@ export async function fetchAggregatedMacCmsCatalog(
 
   const channel = filterOptions?.channel || '全部';
   const genre = filterOptions?.genre || '全部';
-  const needsCategoryLookup = channel !== '全部' || genre !== '全部';
-
+  if (channel !== '全部' || genre !== '全部') {
+    return scanCatalogWithFilters(macCmsSources,
+      { channel, genre, year: '全部', region: '全部', language: '全部' },
+      { startPage: page, maxRounds: 1, pagesPerSourcePerRound: 1, signal,
+        onPartialResult: filterOptions?.onPartialResult });
+  }
   const requests: Promise<RemoteCatalogPage>[] = [];
   const metas: TaggedRequestMeta[] = [];
-  let matchedByTypeId = false;
-  let allMatchedChannel = channel !== '全部';
-  let allMatchedGenre = genre !== '全部';
   // When 3+ sources are enabled on home feed, fetch 1 page per source (already 60–80+ items)
   // so slow direct connections aren't saturated by 2x parallel requests.
-  const pagesPerSource = !needsCategoryLookup && macCmsSources.length >= 3 ? 1 : 2;
+  const pagesPerSource = macCmsSources.length >= 3 ? 1 : 2;
 
   const buildSnapshot = (
     settledList: (PromiseSettledResult<RemoteCatalogPage> | null)[],
@@ -1151,7 +1087,7 @@ export async function fetchAggregatedMacCmsCatalog(
     );
     const dedupedItems = dedupeMediaItems(items);
     const pageCount =
-      matchedByTypeId || pagesPerSource === 1
+      pagesPerSource === 1
         ? maxPageCount
         : Math.max(1, Math.ceil(maxPageCount / 2));
 
@@ -1165,70 +1101,39 @@ export async function fetchAggregatedMacCmsCatalog(
         total: totalSum || dedupedItems.length,
         sourceTotals,
         failedSources: failedSources.length > 0 ? failedSources : undefined,
-        matchedByTypeId,
-        matchedChannelByTypeId: matchedByTypeId && allMatchedChannel,
-        matchedGenreByTypeId: matchedByTypeId && allMatchedGenre,
+        matchedByTypeId: false,
+        matchedChannelByTypeId: false,
+        matchedGenreByTypeId: false,
       },
     };
   };
 
-  if (needsCategoryLookup) {
-    const catLists = await Promise.all(
-      macCmsSources.map((src) => fetchSourceCategories(src, signal))
-    );
-    macCmsSources.forEach((src, idx) => {
-      const detail = findMatchingTypeIdsDetailed(catLists[idx], channel, genre);
-      if (detail.typeIds.length > 0) {
-        matchedByTypeId = true;
-        if (channel !== '全部' && !detail.matchedChannel) allMatchedChannel = false;
-        if (genre !== '全部' && !detail.matchedGenre) allMatchedGenre = false;
-        detail.typeIds.forEach((typeId) => {
-          requests.push(fetchRemoteCatalog(src, { page, typeId }, signal));
-          metas.push({ sourceId: src.id, sourceName: src.name, typeId });
+  let onFirstItems = filterOptions?.onFirstItems;
+  macCmsSources.forEach((src) => {
+    const p1 = pagesPerSource === 1 ? page : (page - 1) * 2 + 1;
+    const firstPage = fetchRemoteCatalog(src, { page: p1 }, signal);
+    // Preview the first non-empty front page without waiting for slower sources or page 2.
+    requests.push(onFirstItems ? firstPage.then((result) => {
+      if (onFirstItems && result.items.length && !signal?.aborted) {
+        onFirstItems(dedupeMediaItems(result.items), {
+          total: result.total,
+          pageCount:
+            pagesPerSource === 1
+              ? Math.max(1, result.pageCount)
+              : Math.max(1, Math.ceil(result.pageCount / 2)),
+          sourceTotals:
+            result.total > 0 ? [{ id: src.id, name: src.name, total: result.total }] : [],
         });
-      } else {
-        allMatchedChannel = false;
-        allMatchedGenre = false;
-        // Fallback: pull 2 pages in parallel so client-side filter has a bigger pool
-        const p1 = (page - 1) * 2 + 1;
-        const p2 = p1 + 1;
-        requests.push(fetchRemoteCatalog(src, { page: p1 }, signal));
-        metas.push({ sourceId: src.id, sourceName: src.name });
-        requests.push(fetchRemoteCatalog(src, { page: p2 }, signal));
-        metas.push({ sourceId: src.id, sourceName: src.name });
+        onFirstItems = undefined;
       }
-    });
-  } else {
-    allMatchedChannel = false;
-    allMatchedGenre = false;
-    let onFirstItems = filterOptions?.onFirstItems;
-    macCmsSources.forEach((src) => {
-      const p1 = pagesPerSource === 1 ? page : (page - 1) * 2 + 1;
-      const firstPage = fetchRemoteCatalog(src, { page: p1 }, signal);
-      // Preview the first non-empty front page without waiting for slower sources or page 2.
-      requests.push(onFirstItems ? firstPage.then((result) => {
-        if (onFirstItems && result.items.length && !signal?.aborted) {
-          onFirstItems(dedupeMediaItems(result.items), {
-            total: result.total,
-            pageCount:
-              pagesPerSource === 1
-                ? Math.max(1, result.pageCount)
-                : Math.max(1, Math.ceil(result.pageCount / 2)),
-            sourceTotals:
-              result.total > 0 ? [{ id: src.id, name: src.name, total: result.total }] : [],
-          });
-          onFirstItems = undefined;
-        }
-        return result;
-      }) : firstPage);
+      return result;
+    }) : firstPage);
+    metas.push({ sourceId: src.id, sourceName: src.name });
+    if (pagesPerSource === 2) {
+      requests.push(fetchRemoteCatalog(src, { page: p1 + 1 }, signal));
       metas.push({ sourceId: src.id, sourceName: src.name });
-      if (pagesPerSource === 2) {
-        requests.push(fetchRemoteCatalog(src, { page: p1 + 1 }, signal));
-        metas.push({ sourceId: src.id, sourceName: src.name });
-      }
-    });
-  }
-
+    }
+  });
   const onPartialResult = filterOptions?.onPartialResult;
   const liveSettled: (PromiseSettledResult<RemoteCatalogPage> | null)[] = Array(
     requests.length
@@ -1271,11 +1176,10 @@ export async function fetchAggregatedMacCmsCatalog(
   return result;
 }
 
-/**
- * Deep-scans MacCMS catalog when secondary filters (year / region / language / unmapped genre/channel)
- * are active. First tries server-side year/area params on sources that support them; otherwise scans
- * consecutive pages in parallel batches until enough matches are collected or maxRounds is reached.
- */
+// Page limits are tied to the actual endpoint, category and server-side filters.
+// A category ending on page 1 must neither be fetched again nor end its siblings.
+const categoryLimits = new Map<string, { pages: number; total: number; expires: number }>();
+
 export async function scanCatalogWithFilters(
   macCmsSources: VodSource[],
   criteria: CatalogFilterCriteria,
@@ -1288,364 +1192,168 @@ export async function scanCatalogWithFilters(
     existingIds?: Set<string>;
     signal?: AbortSignal;
     onProgress?: (info: { scannedPages: number; matchedCount: number; items: MediaItem[] }) => void;
+    onPartialResult?: (partial: AggregatedCatalogResult) => void;
   } = {}
 ): Promise<ScanCatalogResult> {
-  const startPage = Math.max(1, options.startPage || 1);
-  const targetCount = options.targetCount ?? 20;
-  const maxRounds = options.maxRounds ?? 4;
-  const pagesPerRound = options.pagesPerSourcePerRound ?? (macCmsSources.length > 1 ? 3 : 5);
+  const start = Math.max(1, options.startPage || 1);
   const signal = options.signal;
-
-  if (macCmsSources.length === 0) {
-    return {
-      items: [],
-      categories: [],
-      page: startPage,
-      nextPage: startPage,
-      pageCount: 1,
-      total: 0,
-      sourceTotals: [],
-      scannedPages: 0,
-      exhausted: true,
-      serverFiltered: false,
-      matchedByTypeId: false,
-      matchedChannelByTypeId: false,
-      matchedGenreByTypeId: false,
-    };
-  }
-
-  // Resolve real type_ids for every source first
-  const perSourcePlan: {
-    source: VodSource;
-    typeIds: string[];
-    matchedChannel: boolean;
-    matchedGenre: boolean;
-  }[] = [];
-
-  if (options.explicitTypeId && macCmsSources.length === 1) {
-    perSourcePlan.push({
-      source: macCmsSources[0],
-      typeIds: [options.explicitTypeId],
-      matchedChannel: true,
-      matchedGenre: criteria.genre === '全部',
-    });
-  } else {
-    const needsCat = criteria.channel !== '全部' || criteria.genre !== '全部';
-    const catLists = needsCat
-      ? await Promise.all(macCmsSources.map((src) => fetchSourceCategories(src, signal)))
-      : macCmsSources.map(() => []);
-
-    macCmsSources.forEach((src, idx) => {
-      if (!needsCat) {
-        perSourcePlan.push({
-          source: src,
-          typeIds: [],
-          matchedChannel: false,
-          matchedGenre: false,
-        });
-      } else {
-        const detail = findMatchingTypeIdsDetailed(
-          catLists[idx],
-          criteria.channel,
-          criteria.genre
-        );
-        perSourcePlan.push({
-          source: src,
-          typeIds: detail.typeIds,
-          matchedChannel: detail.matchedChannel,
-          matchedGenre: detail.matchedGenre,
-        });
-      }
-    });
-  }
-
-  const matchedIds = new Set<string>(options.existingIds || []);
+  const generation = catalogGeneration;
+  const { channel, genre, year, region, language } = criteria;
+  // Use the same hint on every page. Some feeds ignore it, so always verify locally.
+  const hint = /^\d{4}$/.test(year) ? { year }
+    : region !== '全部' && region !== '其他' ? { area: region.replace(/^中国/, '') }
+    : language !== '全部' && language !== '其他' ? { lang: language } : {};
+  const seen = new Set(options.existingIds);
   const collected: MediaItem[] = [];
-  const categoryMap = new Map<string, string>();
-  const sourceTotalsMap = new Map<string, SourceTotalBreakdown>();
-  let serverFilteredAny = false;
-  let totalScannedPages = 0;
+  const categories = new Map<string, string>();
+  const totals = new Map<string, SourceTotalBreakdown>();
+  const failures = new Map<string, FailedSourceInfo>();
   let maxPageCount = 1;
-  let cursorPage = startPage;
-  let firstError: string | null = null;
+  let cursor = start;
+  let hasTypes = false;
+  let allChannel = channel !== '全部';
+  let allGenre = genre !== '全部';
+  let success = false;
 
-  const isExactYear = /^\d{4}$/.test(criteria.year);
-  const hasRegionParam = criteria.region !== '全部' && criteria.region !== '其他';
-  const hasLangParam = criteria.language !== '全部' && criteria.language !== '其他';
-  const regionQueryParam = criteria.region === '中国大陆' ? '大陆' : criteria.region;
+  const snapshot = (): AggregatedCatalogResult => {
+    const items = macCmsSources.length > 1 ? dedupeMediaItems(collected) : [...collected];
+    const sourceTotals = [...totals.values()];
+    return {
+      items, page: start, pageCount: maxPageCount,
+      categories: Array.from(categories, ([id, name]) => ({ id, name })),
+      total: sourceTotals.reduce((sum, row) => sum + row.total, 0) || items.length,
+      sourceTotals,
+      failedSources: failures.size ? [...failures.values()] : undefined,
+      matchedByTypeId: hasTypes,
+      matchedChannelByTypeId: allChannel,
+      matchedGenreByTypeId: allGenre,
+    };
+  };
 
-  // Step 1: On initial scan (startPage === 1), try server-side year / area / lang filtering when supported
-  if ((isExactYear || hasRegionParam || hasLangParam) && startPage === 1) {
-    const paramKey: 'year' | 'area' | 'lang' = isExactYear
-      ? 'year'
-      : hasRegionParam
-        ? 'area'
-        : 'lang';
-    const probePromises: Promise<RemoteCatalogPage>[] = [];
-    const probeMetas: {
-      plan: (typeof perSourcePlan)[number];
-      typeId?: string;
-    }[] = [];
-
-    perSourcePlan.forEach((plan) => {
-      const cacheKey = getFilterSupportKey(plan.source.id, paramKey);
-      if (sourceFilterSupportCache.get(cacheKey) === 'unsupported') return;
-
-      const targets = plan.typeIds.length > 0 ? plan.typeIds.slice(0, 6) : [undefined];
-      targets.forEach((typeId) => {
-        probePromises.push(
-          fetchRemoteCatalog(
-            plan.source,
-            {
-              page: 1,
-              typeId,
-              year: isExactYear ? criteria.year : undefined,
-              area: !isExactYear && hasRegionParam ? regionQueryParam : undefined,
-              lang: !isExactYear && !hasRegionParam && hasLangParam ? criteria.language : undefined,
-            },
-            signal
-          )
-        );
-        probeMetas.push({ plan, typeId });
-      });
+  async function planFor(source: VodSource) {
+    const explicit = macCmsSources.length === 1 && options.explicitTypeId;
+    const cats = !explicit && (channel !== '全部' || genre !== '全部')
+      ? await fetchSourceCategories(source, signal) : [];
+    signal?.throwIfAborted();
+    cats.forEach(c => categories.set(c.id, c.name));
+    const match = explicit
+      ? { typeIds: [explicit], matchedChannel: true, matchedGenre: false }
+      : findMatchingTypeIdsDetailed(cats, channel, genre);
+    hasTypes ||= match.typeIds.length > 0;
+    allChannel &&= match.matchedChannel;
+    allGenre &&= match.matchedGenre;
+    const targets = (match.typeIds.length ? match.typeIds : [undefined]).map(typeId => {
+      const key = JSON.stringify([sourceNetworkKey(source), typeId, hint]);
+      const previous = categoryLimits.get(key);
+      const limit = start > 1 && previous && previous.expires > Date.now() ? previous : undefined;
+      if (limit) maxPageCount = Math.max(maxPageCount, limit.pages);
+      return { key, typeId, limit };
     });
-
-    if (probePromises.length > 0) {
-      const settled = await Promise.allSettled(probePromises);
-      const supportedSourceIds = new Set<string>();
-      const testedSourceIds = new Set<string>();
-
-      settled.forEach((res, idx) => {
-        const meta = probeMetas[idx];
-        testedSourceIds.add(meta.plan.source.id);
-        if (res.status !== 'fulfilled') {
-          if (!firstError) {
-            firstError = res.reason instanceof Error ? res.reason.message : '请求失败';
-          }
-          return;
-        }
-        const unfilteredTotal = sourceUnfilteredTotalCache.get(meta.plan.source.id) || 0;
-        const pageItems = res.value.items;
-        const paramMatchedCount = pageItems.filter((item) =>
-          paramKey === 'year'
-            ? matchYear(item, criteria.year)
-            : paramKey === 'area'
-              ? matchRegion(item, criteria.region)
-              : matchLanguage(item, criteria.language)
-        ).length;
-        const matchedItems = pageItems.filter((item) =>
-          matchesCatalogFilters(item, criteria, {
-            channel: Boolean(meta.typeId && meta.plan.matchedChannel),
-            genre: Boolean(meta.typeId && meta.plan.matchedGenre),
-          })
-        );
-        const paramRatio = pageItems.length > 0 ? paramMatchedCount / pageItems.length : 0;
-        const totalShrink =
-          unfilteredTotal > 0 && res.value.total > 0 && res.value.total < unfilteredTotal * 0.85;
-
-        const cacheKey = getFilterSupportKey(meta.plan.source.id, paramKey);
-        if (pageItems.length > 0 && (paramRatio >= 0.7 || (totalShrink && paramMatchedCount > 0))) {
-          sourceFilterSupportCache.set(cacheKey, 'supported');
-          supportedSourceIds.add(meta.plan.source.id);
-          serverFilteredAny = true;
-          maxPageCount = Math.max(maxPageCount, res.value.pageCount);
-          res.value.categories.forEach((c) => {
-            if (!categoryMap.has(c.name)) categoryMap.set(c.name, c.id);
-          });
-          matchedItems.forEach((item) => {
-            if (!matchedIds.has(item.id)) {
-              matchedIds.add(item.id);
-              collected.push(item);
-            }
-          });
-        } else {
-          sourceFilterSupportCache.set(cacheKey, 'unsupported');
-        }
-      });
-
-      const allSourcesSupported =
-        testedSourceIds.size > 0 &&
-        perSourcePlan.every((p) => supportedSourceIds.has(p.source.id));
-
-      if (allSourcesSupported && (collected.length >= targetCount || maxPageCount <= 1)) {
-        perSourcePlan.forEach((p) => {
-          const cached = sourceUnfilteredTotalCache.get(p.source.id) || 0;
-          sourceTotalsMap.set(p.source.id, {
-            id: p.source.id,
-            name: p.source.name,
-            total: cached,
-          });
-        });
-        const totalSum = Array.from(sourceTotalsMap.values()).reduce((s, x) => s + x.total, 0);
-        return {
-          items: collected,
-          categories: Array.from(categoryMap.entries()).map(([name, id]) => ({ id, name })),
-          page: startPage,
-          nextPage: 2,
-          pageCount: maxPageCount,
-          total: totalSum || collected.length,
-          sourceTotals: Array.from(sourceTotalsMap.values()),
-          scannedPages: 1,
-          exhausted: maxPageCount <= 1,
-          serverFiltered: true,
-          matchedByTypeId: perSourcePlan.some((p) => p.typeIds.length > 0),
-          matchedChannelByTypeId: perSourcePlan.every((p) => criteria.channel === '全部' || p.matchedChannel),
-          matchedGenreByTypeId: perSourcePlan.every((p) => criteria.genre === '全部' || p.matchedGenre),
-        };
-      }
-    }
+    return { source, targets, match };
   }
 
-  // Step 2: Parallel multi-page deep scan across sources/categories
-  let exhausted = false;
-  const knownPageCounts = new Map<string, number>();
+  const plans = macCmsSources.map(planFor);
+  const concurrency = macCmsSources.length === 1 ? 4 : 2;
+  // One cursor for every source. Mixing strides used to skip pages of the
+  // categorized feeds when another feed had no usable category list.
+  const multipleCategories = plans.length === 1
+    ? (await plans[0]).targets.length > 1
+    : channel !== '全部' || genre !== '全部';
+  const stride = Math.max(1, options.pagesPerSourcePerRound ?? (multipleCategories ? 1 : concurrency));
+  let progress = 0;
 
-  for (let round = 0; round < maxRounds; round += 1) {
-    if (signal?.aborted) break;
-
-    const batchPromises: Promise<RemoteCatalogPage>[] = [];
-    const batchMetas: (TaggedRequestMeta & { plan: (typeof perSourcePlan)[number] })[] = [];
-
-    perSourcePlan.forEach((plan) => {
-      const targets = plan.typeIds.length > 0 ? plan.typeIds : [undefined];
-      const pagesThisRound =
-        plan.typeIds.length > 0
-          ? Math.max(1, Math.min(2, Math.ceil(pagesPerRound / Math.min(targets.length, 3))))
-          : pagesPerRound;
-
-      for (let offset = 0; offset < pagesThisRound; offset += 1) {
-        const pg = cursorPage + offset;
-        targets.forEach((typeId) => {
-          const capKey = `${plan.source.id}::${typeId || 'all'}`;
-          const knownMax = knownPageCounts.get(capKey);
-          if (knownMax !== undefined && pg > knownMax) return;
-          batchPromises.push(
-            fetchRemoteCatalog(plan.source, { page: pg, typeId }, signal)
-          );
-          batchMetas.push({
-            sourceId: plan.source.id,
-            sourceName: plan.source.name,
-            typeId,
-            plan,
-          });
-        });
+  async function readRound(plan: Awaited<ReturnType<typeof planFor>>) {
+    const { source, targets, match } = plan;
+    const queue: { pg: number; target: typeof targets[number] }[] = [];
+    for (let pg = cursor; pg < cursor + stride; pg++) {
+      for (const target of targets) {
+        if (!target.limit || pg <= target.limit.pages) queue.push({ pg, target });
       }
-    });
-
-    if (batchPromises.length === 0) {
-      exhausted = true;
-      break;
     }
-
-    // Track the highest page advanced in this round
-    const maxPagesInRound = perSourcePlan.reduce((acc, plan) => {
-      const count =
-        plan.typeIds.length > 0
-          ? Math.max(1, Math.min(2, Math.ceil(pagesPerRound / Math.min(plan.typeIds.length, 3))))
-          : pagesPerRound;
-      return Math.max(acc, count);
-    }, 1);
-
-    const settled = await Promise.allSettled(batchPromises);
-    totalScannedPages += maxPagesInRound;
-    cursorPage += maxPagesInRound;
-
-    const roundTotals = summarizePerSourceTotals(settled, batchMetas);
-    maxPageCount = Math.max(maxPageCount, roundTotals.maxPageCount);
-    roundTotals.sourceTotals.forEach((st) => {
-      const prev = sourceTotalsMap.get(st.id);
-      if (!prev || st.total > prev.total) {
-        sourceTotalsMap.set(st.id, st);
-      }
+    const updateTotal = () => totals.set(source.id, {
+      id: source.id, name: source.name,
+      total: targets.reduce((sum, t) => sum + (t.limit?.total || 0), 0),
     });
-
-    settled.forEach((res, idx) => {
-      const meta = batchMetas[idx];
-      if (res.status !== 'fulfilled') {
-        if (!firstError) {
-          firstError = res.reason instanceof Error ? res.reason.message : '远端源加载失败';
+    if (!queue.length) {
+      updateTotal();
+      return;
+    }
+    let next = 0;
+    async function worker() {
+      while (next < queue.length) {
+        signal?.throwIfAborted();
+        const { pg, target } = queue[next++];
+        if (target.limit && pg > target.limit.pages) continue;
+        let result: RemoteCatalogPage;
+        try {
+          const pageOptions = { page: pg, typeId: target.typeId };
+          try {
+            result = await fetchRemoteCatalog(source, { ...pageOptions, ...hint }, signal);
+          } catch (error) {
+            signal?.throwIfAborted();
+            if (!Object.keys(hint).length || !(error instanceof Error) ||
+                !/业务错误|HTTP (400|422)\b/.test(error.message)) throw error;
+            result = await fetchRemoteCatalog(source, pageOptions, signal);
+          }
+        } catch (error) {
+          signal?.throwIfAborted();
+          failures.set(source.id, {
+            id: source.id, name: source.name,
+            error: error instanceof Error ? error.message : '分类请求失败',
+          });
+          continue;
         }
-        return;
-      }
-      const capKey = `${meta.sourceId}::${meta.typeId || 'all'}`;
-      knownPageCounts.set(capKey, res.value.pageCount);
-      res.value.categories.forEach((c) => {
-        if (!categoryMap.has(c.name)) categoryMap.set(c.name, c.id);
-      });
-
-      const skipChannel = Boolean(meta.typeId && meta.plan.matchedChannel);
-      const skipGenre = Boolean(meta.typeId && meta.plan.matchedGenre);
-
-      res.value.items.forEach((item) => {
-        if (matchedIds.has(item.id)) return;
-        if (
-          matchesCatalogFilters(item, criteria, {
-            channel: skipChannel,
-            genre: skipGenre,
-          })
-        ) {
-          matchedIds.add(item.id);
+        signal?.throwIfAborted();
+        success = true;
+        // An out-of-range empty page may report pagecount=0 and total=0.
+        if (pg === 1 || result.items.length || result.total) {
+          target.limit = { pages: result.pageCount, total: result.total, expires: Date.now() + 180_000 };
+          if (generation === catalogGeneration) {
+            categoryLimits.set(target.key, target.limit);
+            if (categoryLimits.size > 512) categoryLimits.delete(categoryLimits.keys().next().value!);
+          }
+        }
+        maxPageCount = Math.max(maxPageCount, result.pageCount);
+        updateTotal();
+        result.categories.forEach(c => categories.set(c.id, c.name));
+        const before = collected.length;
+        for (const item of result.items) {
+          if (seen.has(item.id) || !matchesCatalogFilters(item, criteria, {
+            channel: match.matchedChannel, genre: match.matchedGenre,
+          })) continue;
+          seen.add(item.id);
           collected.push(item);
         }
-      });
-    });
-
-    options.onProgress?.({
-      scannedPages: totalScannedPages,
-      matchedCount: collected.length,
-      items: [...collected],
-    });
-
-    if (cursorPage > maxPageCount) {
-      exhausted = true;
-      break;
-    }
-    if (collected.length >= targetCount) {
-      break;
-    }
-  }
-
-  if (collected.length === 0 && totalScannedPages === 0 && firstError) {
-    throw new Error(firstError);
-  }
-
-  // Ensure sources that weren't in the last round still report cached totals
-  perSourcePlan.forEach((p) => {
-    if (!sourceTotalsMap.has(p.source.id)) {
-      const cached = sourceUnfilteredTotalCache.get(p.source.id) || 0;
-      if (cached > 0) {
-        sourceTotalsMap.set(p.source.id, {
-          id: p.source.id,
-          name: p.source.name,
-          total: cached,
-        });
+        if (collected.length > before) {
+          progress = Math.max(progress, pg - start + 1);
+          options.onProgress?.({
+            scannedPages: progress, matchedCount: collected.length, items: [...collected],
+          });
+          options.onPartialResult?.(snapshot());
+        }
       }
     }
-  });
+    await Promise.all(Array.from({ length: Math.min(concurrency, queue.length) }, worker));
+  }
 
-  const sourceTotals = Array.from(sourceTotalsMap.values());
-  const totalSum = sourceTotals.reduce((acc, s) => acc + s.total, 0);
-  const dedupedCollected =
-    macCmsSources.length > 1 ? dedupeMediaItems(collected) : collected;
+  for (let round = 0; round < (options.maxRounds ?? 4); round++) {
+    signal?.throwIfAborted();
+    // A fast source can start sending posters while another source is still loading its index.
+    await Promise.all(plans.map(async plan => readRound(await plan)));
+    signal?.throwIfAborted();
+    if (!success && failures.size) throw new Error([...failures.values()][0].error);
+    cursor += stride;
+    options.onProgress?.({
+      scannedPages: Math.max(0, Math.min(cursor - 1, maxPageCount) - start + 1),
+      matchedCount: collected.length, items: [...collected],
+    });
+    if (cursor > maxPageCount || collected.length >= (options.targetCount ?? 20)) break;
+  }
 
   return {
-    items: dedupedCollected,
-    categories: Array.from(categoryMap.entries()).map(([name, id]) => ({ id, name })),
-    page: startPage,
-    nextPage: cursorPage,
-    pageCount: maxPageCount,
-    total: totalSum || dedupedCollected.length,
-    sourceTotals,
-    scannedPages: totalScannedPages,
-    exhausted,
-    serverFiltered: serverFilteredAny,
-    matchedByTypeId: perSourcePlan.some((p) => p.typeIds.length > 0),
-    matchedChannelByTypeId: perSourcePlan.every(
-      (p) => criteria.channel === '全部' || p.matchedChannel
-    ),
-    matchedGenreByTypeId: perSourcePlan.every(
-      (p) => criteria.genre === '全部' || p.matchedGenre
-    ),
+    ...snapshot(), nextPage: cursor,
+    scannedPages: Math.max(0, Math.min(cursor - 1, maxPageCount) - start + 1),
+    exhausted: cursor > maxPageCount,
   };
 }
 
@@ -2049,6 +1757,7 @@ export function parseSourceImportDetailed(raw: string, address?: string): Source
           id: `tvbox-${rawKey}-${Date.now()}-${idx}`,
           name: rawName,
           type: 'maccms',
+          provider: 'tvbox',
           url: rawApi,
           enabled: true,
           useProxy: true,
@@ -2064,6 +1773,7 @@ export function parseSourceImportDetailed(raw: string, address?: string): Source
           id: `tvbox-${rawKey}-${Date.now()}-${idx}`,
           name: rawName,
           type: 'maccms',
+          provider: 'tvbox',
           format: 'xml',
           url: rawApi,
           enabled: true,
@@ -2166,12 +1876,14 @@ export function parseSourceImportDetailed(raw: string, address?: string): Source
         name,
         type,
         ...(type === 'maccms' && (rawType === 'xml' || obj.format === 'xml') ? {format: 'xml' as const} : {}),
+        ...(type === 'maccms' && obj.provider === 'tvbox' ? {provider: 'tvbox' as const} : {}),
         url,
         enabled: obj.enabled !== false,
         useProxy: obj.useProxy !== false,
         ...(backupUrls.length ? { backupUrls } : {}),
         ...(obj.apiRoute === 'direct' || obj.apiRoute === 'system' || obj.apiRoute === 'auto'
           ? { apiRoute: obj.apiRoute } : {}),
+        ...(obj.playbackRoute === 'direct' ? { playbackRoute: 'direct' as const } : {}),
         priority: typeof obj.priority === 'number' ? obj.priority : 10 + idx,
         description: typeof obj.description === 'string' ? obj.description : undefined,
       };

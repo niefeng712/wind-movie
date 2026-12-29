@@ -62,11 +62,13 @@ export interface VodSource {
   name: string;
   type: VodSourceType;
   format?: 'xml';
+  provider?: 'tvbox';
   url: string;
   enabled: boolean;
   useProxy: boolean;
   backupUrls?: string[];
   apiRoute?: 'auto' | 'direct' | 'system';
+  playbackRoute?: 'auto' | 'direct';
   priority: number;
   description?: string;
   ruleMeta?: {

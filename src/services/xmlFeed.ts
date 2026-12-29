@@ -75,6 +75,10 @@ export function xmlSourceList(text: string, address?: string) {
       const type = field('type');
       const url = field('url') || field('api') || (el.children.length ? '' : el.textContent?.trim());
       const supported = ['', '0', '1', 'xml', 'json', 'maccms'].includes(type);
-      return { name: field('name'), url: supported ? url : '', format: ['1','json'].includes(type) ? undefined : 'xml' };
+      return {
+        name: field('name'), url: supported ? url : '',
+        format: ['1','json'].includes(type) ? undefined : 'xml',
+        ...(root.localName === 'sites' ? { provider: 'tvbox' } : {}),
+      };
     });
 }

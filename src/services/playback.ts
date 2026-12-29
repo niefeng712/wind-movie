@@ -1,10 +1,11 @@
 // 普通视频交给系统按需读取，避免本机 HLS 转发器缓存整个文件。
-export function clientMediaUrl(raw: string, hls: boolean, base: string | null | undefined, _sourceUrl?: string): string {
+export function clientMediaUrl(raw: string, hls: boolean, base: string | null | undefined, playbackRoute?: 'auto' | 'direct'): string {
     if (!hls || !/^https?:\/\//i.test(raw)) return raw;
     if (base === undefined) return '';
     if (!base) return raw;
-    // 所有导入的 HLS 入口均走本机自动网络选择，保留上游完整播放地址与签名参数。
-    return `${base}/media?route=auto&url=${encodeURIComponent(raw)}`;
+    // The relay treats extensionless URLs as playlists only with route=auto.
+    const route = playbackRoute === 'direct' && /\.m3u8$/i.test(raw.split(/[?#]/, 1)[0]) ? 'direct' : 'auto';
+    return `${base}/media?route=${route}&url=${encodeURIComponent(raw)}`;
 }
 
 export function preferNativeHls(mobile: boolean, support: CanPlayTypeResult): boolean {

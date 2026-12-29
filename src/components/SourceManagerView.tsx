@@ -66,6 +66,13 @@ const TYPE_LABELS: Record<VodSourceType, string> = {
   'js-rule': '声明式扩展',
 };
 
+function sourceTypeLabel(source: VodSource) {
+  if (source.type !== 'maccms') return TYPE_LABELS[source.type];
+  const tvbox = source.provider === 'tvbox' || source.id.startsWith('tvbox-');
+  const xml = source.format === 'xml' || source.lastProbe?.detectedFormat === 'maccms-xml';
+  return `${tvbox ? 'TVBox' : 'MacCMS'} ${xml ? 'XML' : 'JSON'}`;
+}
+
 function readBackupInput(form: HTMLFormElement, primary: string) {
   const input = form.elements.namedItem('backups') as HTMLTextAreaElement | null;
   if (!input) return [];
@@ -99,7 +106,7 @@ export function SourceManagerView({
   const isDesktopApp = useMemo(() => isTauriRuntime(), []);
 
   // In-app update check state
-  const CURRENT_VERSION = '3.2.4';
+  const CURRENT_VERSION = '3.2.5';
   const [pendingBackup, setPendingBackup] = useState<BackupPayload | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
@@ -357,7 +364,10 @@ export function SourceManagerView({
   // Add source form
   const [showAddForm, setShowAddForm] = useState(false);
   const [newName, setNewName] = useState('');
-  const [newType, setNewType] = useState<VodSourceType | 'xml'>('maccms');
+  const [newType, setNewType] = useState<VodSourceType | 'xml' | 'tvbox-json' | 'tvbox-xml' | 'tvbox-config'>('maccms');
+  const isConfig = newType === 'tvbox-config';
+  const isXml = newType === 'xml' || newType === 'tvbox-xml';
+  const isTvBoxSite = newType === 'tvbox-json' || newType === 'tvbox-xml';
   const [newUrl, setNewUrl] = useState('');
   const [newProxy, setNewProxy] = useState(true);
   const [newDesc, setNewDesc] = useState('');
@@ -417,11 +427,11 @@ export function SourceManagerView({
     flash('ok', '已完成全部已启用源的连通性测速');
   };
 
-  const handleAddSource = (e: React.FormEvent<HTMLFormElement>) => {
+  const handleAddSource = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const name = newName.trim();
     const url = newUrl.trim();
-    if (!name || !url) {
+    if ((!isConfig && !name) || !url) {
       flash('err', '请填写源名称与接口地址');
       return;
     }
@@ -429,13 +439,24 @@ export function SourceManagerView({
       flash('err', '接口地址必须以 http:// 或 https:// 开头');
       return;
     }
+    if (newType === 'tvbox-config') {
+      if (await handleImportTvboxUrl(url)) {
+        setShowAddForm(false);
+        setNewName('');
+        setNewUrl('');
+        setNewDesc('');
+        setNewType('maccms');
+      }
+      return;
+    }
     const backupUrls = readBackupInput(e.currentTarget, url);
     if (!backupUrls) return;
     const created: VodSource = {
       id: `src-${Date.now()}`,
       name,
-      type: newType === 'xml' ? 'maccms' : newType,
-      ...(newType === 'xml' ? { format: 'xml' } : {}),
+      type: isTvBoxSite || newType === 'xml' ? 'maccms' : newType,
+      ...(isXml ? { format: 'xml' } : {}),
+      ...(isTvBoxSite ? { provider: 'tvbox' } : {}),
       url,
       enabled: true,
       useProxy: newProxy,
@@ -443,7 +464,7 @@ export function SourceManagerView({
       priority: sources.length + 1,
       description: newDesc.trim() || undefined,
     };
-    onUpdateSources([...sources, created]);
+    onUpdateSources(prev => [...prev, { ...created, priority: prev.length + 1 }]);
     setNewName('');
     setNewUrl('');
     setNewDesc('');
@@ -509,15 +530,17 @@ export function SourceManagerView({
     }
   };
 
-  const handleImportTvboxUrl = async () => {
-    if (!importUrl.trim()) {
+  const handleImportTvboxUrl = async (address: string) => {
+    if (importingUrl) return false;
+    if (!address.trim()) {
       flash('err', '请输入 TVBox、JSON 或 XML 订阅地址');
       return;
     }
     setImportingUrl(true);
     try {
-      const summary = await fetchAndParseSourceImportUrl(importUrl);
+      const summary = await fetchAndParseSourceImportUrl(address);
       applyImportSummary(summary);
+      return summary.sources.length > 0;
     } catch (err) {
       flash('err', err instanceof Error && !(err instanceof SyntaxError) ? err.message : '无法解析订阅，请检查 JSON 或 XML 格式');
     } finally {
@@ -639,7 +662,7 @@ export function SourceManagerView({
           onSubmit={handleAddSource}
           className="mt-5 grid grid-cols-1 gap-4 rounded-2xl border border-hairline bg-surface p-5 md:grid-cols-2"
         >
-          <label className="flex flex-col gap-1.5 text-xs">
+          {!isConfig && <label className="flex flex-col gap-1.5 text-xs">
             <span className="font-medium text-ink">源名称</span>
             <input
               type="text"
@@ -649,36 +672,44 @@ export function SourceManagerView({
               placeholder="例如：我的高清 VOD 源"
               className="rounded-lg border border-hairline bg-canvas px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none"
             />
-          </label>
+          </label>}
 
           <label className="flex flex-col gap-1.5 text-xs">
             <span className="font-medium text-ink">源类型</span>
             <select
               value={newType}
+              disabled={importingUrl}
               onChange={(e) => setNewType(e.target.value as typeof newType)}
               className="rounded-lg border border-hairline bg-canvas px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none"
             >
               <option value="maccms">苹果 CMS v10 JSON 接口</option>
               <option value="xml">苹果 CMS v10 XML 接口</option>
+              <option value="tvbox-json">TVBox JSON 接口（type=1）</option>
+              <option value="tvbox-xml">TVBox XML 接口（type=0）</option>
+              <option value="tvbox-config">TVBox 配置订阅（JSON / XML）</option>
               <option value="m3u8">M3U8 播放列表</option>
               <option value="js-rule">声明式 JSON 扩展规则</option>
             </select>
           </label>
 
           <label className="flex flex-col gap-1.5 text-xs md:col-span-2">
-            <span className="font-medium text-ink">接口地址 (URL)</span>
+            <span className="font-medium text-ink">{isConfig ? '订阅地址 (URL)' : '接口地址 (URL)'}</span>
             <input
               type="url"
               required
               value={newUrl}
+              disabled={importingUrl}
               onInput={e => (e.currentTarget.form?.elements.namedItem('backups') as HTMLTextAreaElement | null)?.setCustomValidity('')}
               onChange={(e) => setNewUrl(e.target.value)}
-              placeholder={newType === 'xml' ? 'https://example.com/api.php/provide/vod/at/xml/' : 'https://example.com/api.php/provide/vod/'}
+              placeholder={isConfig ? 'https://example.com/tvbox.json' : isXml ? 'https://example.com/api.php/provide/vod/at/xml/' : 'https://example.com/api.php/provide/vod/'}
               className="rounded-lg border border-hairline bg-canvas px-3 py-2 font-mono text-sm text-ink focus:border-accent focus:outline-none"
             />
           </label>
 
-          {packagedApp && (newType === 'maccms' || newType === 'xml') && (
+          {isTvBoxSite && <p className="text-xs text-ink-muted md:col-span-2">
+            填写单个站点的采集接口。包含多个站点的链接请选择“TVBox 配置订阅”。
+          </p>}
+          {packagedApp && (newType === 'maccms' || isXml || isTvBoxSite) && (
             <label className="flex flex-col gap-1.5 text-xs md:col-span-2">
               <span className="font-medium text-ink">备用接口（可选，最多两个）</span>
               <textarea name="backups" rows={2}
@@ -689,7 +720,7 @@ export function SourceManagerView({
             </label>
           )}
 
-          <label className="flex flex-col gap-1.5 text-xs md:col-span-2">
+          {!isConfig && <label className="flex flex-col gap-1.5 text-xs md:col-span-2">
             <span className="font-medium text-ink">备注说明（可选）</span>
             <input
               type="text"
@@ -698,10 +729,14 @@ export function SourceManagerView({
               placeholder="记录清晰度、地区或接口特点"
               className="rounded-lg border border-hairline bg-canvas px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none"
             />
-          </label>
+          </label>}
 
           <div className="flex flex-wrap items-center justify-between gap-3 md:col-span-2">
-            {packagedApp ? (
+            {isConfig ? (
+              <span className="text-xs text-ink-muted">
+                一次导入 TVBox JSON 配置或 XML 源列表中的站点，自动跳过重复地址。不会运行 Spider 或 JAR。导入本地文件请用“批量导入源”。
+              </span>
+            ) : packagedApp ? (
               <span className="text-xs text-ink-muted">
                 {isDesktopApp ? '接口网络仅控制片库请求。仅直连仍受系统 TUN 路由影响。' : ''}
                 测播放会读取首页一个样本的播放列表和首个分片，可能消耗流量。
@@ -720,15 +755,17 @@ export function SourceManagerView({
               <button
                 type="button"
                 onClick={() => setShowAddForm(false)}
+                disabled={importingUrl}
                 className="cursor-pointer rounded-lg border border-hairline px-4 py-2 text-xs font-medium text-ink-muted hover:text-ink"
               >
                 取消
               </button>
               <button
                 type="submit"
+                disabled={importingUrl}
                 className="cursor-pointer rounded-lg bg-accent px-5 py-2 text-xs font-semibold text-accent-ink"
               >
-                保存数据源
+                {isConfig ? importingUrl ? '正在导入…' : '导入订阅' : '保存数据源'}
               </button>
             </div>
           </div>
@@ -767,7 +804,7 @@ export function SourceManagerView({
             <button
               type="button"
               disabled={importingUrl}
-              onClick={handleImportTvboxUrl}
+              onClick={() => handleImportTvboxUrl(importUrl)}
               className="cursor-pointer whitespace-nowrap rounded-lg bg-accent px-4 py-2 text-xs font-semibold text-accent-ink hover:opacity-90 disabled:opacity-50"
             >
               {importingUrl ? '正在拉取解析...' : '从链接导入'}
@@ -801,6 +838,11 @@ export function SourceManagerView({
       )}
 
       {/* Sources List */}
+      {isDesktopApp && (
+        <p className="mt-4 text-xs leading-relaxed text-ink-muted">
+          接口网络控制片库。播放网络控制 M3U8 播放，优先直连时仍会在超时或失败后尝试系统线路。TUN 可能接管两条线路。
+        </p>
+      )}
       <div className="mt-6 overflow-x-auto rounded-2xl border border-hairline bg-surface">
         <table className="w-full min-w-[760px] text-left text-xs">
           <thead>
@@ -808,7 +850,7 @@ export function SourceManagerView({
               <th className="px-4 py-3 font-medium">启用</th>
               <th className="px-4 py-3 font-medium">源名称与地址</th>
               <th className="px-4 py-3 font-medium">类型</th>
-              <th className="px-4 py-3 font-medium">{packagedApp ? '接口网络' : '跨域中转'}</th>
+              <th className="px-4 py-3 font-medium">{isDesktopApp ? '接口 / 播放网络' : packagedApp ? '接口网络' : '跨域中转'}</th>
               <th className="px-4 py-3 font-medium">最近测速</th>
               <th className="px-4 py-3 text-right font-medium">操作</th>
             </tr>
@@ -883,25 +925,40 @@ export function SourceManagerView({
                     )}
                   </td>
                   <td className="whitespace-nowrap px-4 py-4 text-ink-muted">
-                    {src.format === 'xml' || src.lastProbe?.detectedFormat === 'maccms-xml' ? 'MacCMS XML' : TYPE_LABELS[src.type]}
+                    {sourceTypeLabel(src)}
                   </td>
                   <td className="whitespace-nowrap px-4 py-4">
                     {src.type === 'builtin' ? (
                       <span className="text-ink-subtle">本地</span>
                     ) : isDesktopApp && src.type === 'maccms' ? (
-                      <select className="rounded border border-hairline bg-canvas p-1"
-                        aria-label={src.name + '接口网络'} value={src.apiRoute ?? 'auto'}
-                        disabled={testingMedia === src.id || probingId === src.id || probingAll}
-                        onChange={e => {
-                          const apiRoute = e.target.value as VodSource['apiRoute'];
-                          setMediaResults(prev => ({ ...prev, [src.id]: '' }));
-                          onUpdateSources(prev => prev.map(s => s.id === src.id
-                            ? { ...s, apiRoute, lastProbe: undefined } : s));
-                        }}>
-                        <option value="auto">自动</option>
-                        <option value="direct">仅直连</option>
-                        <option value="system">跟随系统</option>
-                      </select>
+                      <div className="grid grid-cols-[auto_1fr] items-center gap-1.5">
+                        <span>接口</span>
+                        <select className="rounded border border-hairline bg-canvas p-1"
+                          aria-label={src.name + '接口网络'} value={src.apiRoute ?? 'auto'}
+                          disabled={testingMedia === src.id || probingId === src.id || probingAll}
+                          onChange={e => {
+                            const apiRoute = e.target.value as VodSource['apiRoute'];
+                            setMediaResults(prev => ({ ...prev, [src.id]: '' }));
+                            onUpdateSources(prev => prev.map(s => s.id === src.id
+                              ? { ...s, apiRoute, lastProbe: undefined } : s));
+                          }}>
+                          <option value="auto">自动</option>
+                          <option value="direct">仅直连</option>
+                          <option value="system">跟随系统</option>
+                        </select>
+                        <span>播放</span>
+                        <select className="rounded border border-hairline bg-canvas p-1"
+                          aria-label={src.name + '播放网络'} value={src.playbackRoute ?? 'auto'}
+                          disabled={testingMedia === src.id}
+                          onChange={e => {
+                            const playbackRoute = e.target.value === 'direct' ? 'direct' : 'auto';
+                            setMediaResults(prev => ({ ...prev, [src.id]: '' }));
+                            onUpdateSources(prev => prev.map(s => s.id === src.id ? { ...s, playbackRoute } : s));
+                          }}>
+                          <option value="auto">自动</option>
+                          <option value="direct">优先直连</option>
+                        </select>
+                      </div>
                     ) : packagedApp ? (
                       <span className="text-emerald-600 dark:text-emerald-400">跟随系统</span>
                     ) : (

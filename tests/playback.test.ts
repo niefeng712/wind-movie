@@ -3,19 +3,17 @@ import assert from 'node:assert/strict';
 import { probeVodSource, fetchRemoteCatalog, fetchAndParseSourceImportUrl } from '../src/services/vodAdapter';
 import { bufferedAhead, refillTarget, clientMediaUrl, preferNativeHls, resolveSwitchSourceEpisode } from '../src/services/playback';
 
-test('所有导入的 HLS 入口均自动选择网络并保留签名参数', () => {
+test('HLS 默认自动选路，按源选择优先直连，保留签名参数', () => {
     const base = 'http://127.0.0.1:12000';
     const raw = 'https://demo.invalid/master.m3u8?k=a%2Bb&route=foo';
-    for (const api of [
-        'https://cj.ffzyapi.com/api.php/provide/vod/at/json/',
-        'https://other.example.org/api.php/provide/vod/',
-        undefined,
-    ]) {
-        const url = new URL(clientMediaUrl(raw, true, base, api));
-        assert.equal(url.searchParams.get('route'), 'auto');
+    for (const route of ['auto', 'direct', undefined] as const) {
+        const url = new URL(clientMediaUrl(raw, true, base, route));
+        assert.equal(url.searchParams.get('route'), route ?? 'auto');
         assert.equal(url.searchParams.get('url'), raw);
     }
     assert.equal(clientMediaUrl(raw, true, null), raw);
+    assert.equal(clientMediaUrl(raw, true, null, 'direct'), raw);
+    assert.equal(new URL(clientMediaUrl('https://demo.invalid/play?id=1', true, base, 'direct')).searchParams.get('route'), 'auto');
     assert.equal(clientMediaUrl(raw, false, base), raw);
 });
 

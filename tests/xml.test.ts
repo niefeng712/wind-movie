@@ -25,6 +25,11 @@ test('TVBox type=0 保留 XML 接口路径和查询参数，重新导入不丢�
   assert.equal(xml.url, 'https://xml.invalid/api.php/provide/vod/at/xml/');
   assert.equal(xml.format, 'xml');
   assert.equal(json.format, undefined);
+  const restored = parseSourceImportDetailed(JSON.stringify({ sources: [xml, json] })).sources;
+  assert.deepEqual(restored.map(s => [s.provider, s.format]), [['tvbox','xml'], ['tvbox',undefined]]);
+  const sites = parseSourceImportDetailed('<sites><site name="站点" type="0" api="https://site.invalid/xml"/></sites>');
+  assert.equal(sites.sources[0].provider, 'tvbox');
+  assert.equal(sites.sources[0].format, 'xml');
   const [saved] = parseSourceImportDetailed(JSON.stringify([source])).sources;
   assert.equal(saved.format, 'xml');
   assert.equal(saved.url, source.url);

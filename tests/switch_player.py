@@ -104,6 +104,9 @@ async def region_error(browser):
     await page.add_init_script(INIT + """
       const invoke = window.__TAURI_INTERNALS__.invoke;
       window.refreshes = 0;
+      const feeds = JSON.parse(localStorage.wind_movie_sources_v1);
+      feeds[0].playbackRoute = 'direct';
+      localStorage.wind_movie_sources_v1 = JSON.stringify(feeds);
       window.__TAURI_INTERNALS__.invoke = async (cmd, args) => {
         if (cmd === 'get_local_media_proxy_base') return 'http://127.0.0.1:31555';
         // Other feeds may request their own details to populate the switcher.
@@ -115,6 +118,7 @@ async def region_error(browser):
     async def serve(route):
         url = urlsplit(route.request.url)
         if url.hostname == '127.0.0.1' and url.path == '/media':
+            assert url.query.startswith('route=direct&'), url.query
             return await route.fulfill(status=404, body='restricted', headers={
                 'Access-Control-Allow-Origin': '*', 'Access-Control-Expose-Headers': 'X-Wind-Origin',
                 'X-Wind-Origin': 'geo-blocked'})

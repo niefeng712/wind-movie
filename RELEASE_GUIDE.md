@@ -18,7 +18,13 @@
 
 1. 统一 package.json、Cargo.toml、tauri.conf.json 和源管理页的版本号。推送到 main 时自动构建 Windows 和 Android，无需预先创建标签。
 2. 需要手动触发时，在 Actions → Build and Release Multi-Platform → Run workflow 中选择 main。标签留空或填写与 package.json 一致的稳定版标签。仅在需要发布 Apple 平台时启用 `include_apple`。
-3. 所选平台构建成功且必需附件均已上传后，流程会生成 latest.json 并公开 Release。失败时检查 Actions 日志，保留草稿以便重试。v3.2.4 仅发布 Windows 和 Android。
+3. 所选平台构建成功且必需附件均已上传后，流程会生成 latest.json 并公开 Release。失败时检查 Actions 日志，保留草稿以便重试。v3.2.5 仅发布 Windows 和 Android。
+
+## v3.2.5 的片库、播放网络与 TVBox
+
+- 在片库选择单个源后，从频道浏览电影、剧集、动漫、综艺、纪录片、短剧和体育。应用分批请求源站对应的分类，先显示已返回的片单。用“源站分类”选择电影解说、预告片等具体分类。标有“含子类”的大类会合并相关分类。未提供分类的源会按页查找匹配项。
+- Windows 在“源管理”中分别设置接口和播放网络。播放默认自动选路。选择“优先直连”后，应用优先直连该源的 `.m3u8` 播放列表，遇到慢响应或特定错误时会尝试系统线路。无扩展名的 HLS 入口保留自动模式，普通视频及 Android 播放跟随系统。应用无法控制系统 TUN 或改变源站的地区政策。
+- “添加数据源”支持 TVBox JSON 单站（type=1）、XML 单站（type=0），以及“TVBox 配置订阅”。后者按链接一次性导入配置中的站点，支持 JSON 配置和 XML 源列表。不会执行 Spider、JAR 或脚本。本地配置文件从“批量导入源”选择。
 
 ## v3.2.4 的源管理与数据迁移
 

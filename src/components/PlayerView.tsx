@@ -211,16 +211,16 @@ export function PlayerView({
   }, [danmakuEnabled, episodeDanmaku, currentTime]);
 
   const isHls = Boolean(activeEpisode?.url.toLowerCase().includes('.m3u8') || activeLine?.format === 'hls');
-  const sourceUrl = sources.find((source) => source.id === item.sourceId)?.url;
+  const playbackRoute = sources.find((source) => source.id === item.sourceId)?.playbackRoute;
   const effectiveUrl = useMemo(() => {
     const raw = activeEpisode?.url || '';
     if (!raw) return '';
-    if (isDesktopApp) return clientMediaUrl(raw, isHls, localMediaProxyBase, sourceUrl);
+    if (isDesktopApp) return clientMediaUrl(raw, isHls, localMediaProxyBase, playbackRoute);
     if (!packagedApp && useProxyStream && raw.toLowerCase().includes('.m3u8')) {
       return `/api/proxy/m3u8?url=${encodeURIComponent(raw)}`;
     }
     return raw;
-  }, [activeEpisode?.url, isHls, isDesktopApp, localMediaProxyBase, sourceUrl, useProxyStream, packagedApp]);
+  }, [activeEpisode?.url, isHls, isDesktopApp, localMediaProxyBase, playbackRoute, useProxyStream, packagedApp]);
 
   const persistProgress = useCallback(
     (timeOverride?: number, durOverride?: number) => {
@@ -378,7 +378,7 @@ export function PlayerView({
 
     const nativeHls = preferNativeHls(packagedApp && !isDesktopApp, video.canPlayType('application/vnd.apple.mpegurl'));
     if (isHls && !nativeHls && Hls.isSupported()) {
-      const autoRoute = localMediaProxyBase && effectiveUrl.startsWith(`${localMediaProxyBase}/media?route=auto&`);
+      const relayed = localMediaProxyBase && effectiveUrl.startsWith(`${localMediaProxyBase}/media?route=`);
       const hls = new Hls({
         enableWorker: true,
         ...(packagedApp ? { fLoader: prefetch.FragmentLoader } : {}),
@@ -387,10 +387,10 @@ export function PlayerView({
         maxBufferLength: isDesktopApp ? 90 : 45,
         maxMaxBufferLength: isDesktopApp ? 150 : 90,
         capLevelToPlayerSize: true,
-        manifestLoadingTimeOut: autoRoute ? 18000 : 10000,
-        ...(autoRoute ? { levelLoadingTimeOut: 18000 } : {}),
+        manifestLoadingTimeOut: relayed ? 18000 : 10000,
+        ...(relayed ? { levelLoadingTimeOut: 18000 } : {}),
         manifestLoadingMaxRetry: 1,
-        fragLoadingTimeOut: autoRoute ? 16000 : 18000,
+        fragLoadingTimeOut: relayed ? 16000 : 18000,
         fragLoadingMaxRetry: 2,
         ...(settings.blockAds !== false
           ? {

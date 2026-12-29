@@ -56,6 +56,9 @@ def exercise(browser, platform):
     page.get_by_label('接口地址 (URL)').fill(URL)
     click('保存数据源')
     page.get_by_text('本地 XML', exact=True).wait_for()
+    if platform == 'desktop':
+        page.get_by_label('本地 XML播放网络').select_option(label='优先直连')
+        assert page.get_by_label('本地 XML接口网络').input_value() == 'auto'
     if platform == 'web':
         with page.expect_download() as download:
             click('导出源')
@@ -85,6 +88,8 @@ def exercise(browser, platform):
     chooser.value.set_files(dict(name='wind-movie-sources.json', mimeType='application/json', buffer=contents))
     page.get_by_text('本地 XML', exact=True).wait_for()
     assert page.get_by_text('已有源', exact=True).count() == 1
+    if platform == 'desktop':
+        assert page.get_by_label('本地 XML播放网络').input_value() == 'direct'
     assert page.get_by_text('MacCMS XML', exact=True).count() == 1
     click('批量导入源')
     def upload(name, mime, data):
@@ -95,15 +100,46 @@ def exercise(browser, platform):
     page.get_by_text('源配置解析失败', exact=False).wait_for()
     assert 'private-data' not in page.locator('body').inner_text()
     upload('list.json', 'application/json', json.dumps({'sites': [
-        {'name': 'TVBox XML', 'type': 0, 'api': 'https://tv.invalid/xml'}]}).encode())
-    page.get_by_text('TVBox XML', exact=True).wait_for()
+        {'name': '文件中的站点', 'type': 0, 'api': 'https://tv.invalid/xml'}]}).encode())
+    page.get_by_text('文件中的站点', exact=True).wait_for()
     click('批量导入源')
     upload('list.xml', 'application/xml',
            '<sources><source name="文件源" url="https://file.invalid/xml"/></sources>'.encode())
     page.get_by_text('文件源', exact=True).wait_for()
-    assert page.get_by_text('MacCMS XML', exact=True).count() == 3
+    assert page.get_by_text('MacCMS XML', exact=True).count() == 2
+    assert page.get_by_text('TVBox XML', exact=True).count() == 1
+    for fmt, kind in [('JSON', 1), ('XML', 0)]:
+        click('添加数据源')
+        page.get_by_role('combobox', name='源类型').select_option(label=f'TVBox {fmt} 接口（type={kind}）')
+        page.get_by_label('源名称', exact=True).fill('单站' + fmt)
+        page.get_by_label('接口地址 (URL)').fill('https://single.invalid/' + fmt)
+        click('保存数据源')
+        page.get_by_text('单站' + fmt, exact=True).wait_for()
+        assert page.get_by_text('TVBox ' + fmt, exact=True).count() == 2 - kind
+    config = json.dumps({'sites': [
+        {'name': '订阅站点甲', 'type': 0, 'api': 'https://config.invalid/a'},
+        {'name': '订阅站点乙', 'type': 1, 'api': 'https://config.invalid/b'},
+        {'name': '重复站点', 'type': 0, 'api': 'https://single.invalid/XML'}]})
+    def subscription(route):
+        route.fulfill(body=config, content_type='application/json', headers={'Access-Control-Allow-Origin': '*'})
+    page.route('**/tvbox.json', subscription)
+    page.route('**/api/proxy/config?*', subscription)
+    if platform == 'desktop':
+        page.evaluate('''config=>{
+          const orig=__TAURI_INTERNALS__.invoke;
+          __TAURI_INTERNALS__.invoke=async(cmd,args)=>args?.url?.endsWith('/tvbox.json') ? config : orig(cmd,args)
+        }''', config)
+    click('添加数据源')
+    page.get_by_role('combobox', name='源类型').select_option(label='TVBox 配置订阅（JSON / XML）')
+    page.get_by_label('订阅地址 (URL)').fill('https://config.invalid/tvbox.json')
+    click('导入订阅')
+    page.get_by_text('订阅站点甲', exact=True).wait_for()
+    page.get_by_text('订阅站点乙', exact=True).wait_for()
+    assert page.get_by_text('重复站点', exact=True).count() == 0
+    assert page.get_by_text('TVBox XML', exact=True).count() == 3
+    assert page.get_by_text('TVBox JSON', exact=True).count() == 2
     assert not errors, errors
-    print(platform, 'XML source created, exported, removed and restored')
+    print(platform, 'XML round-trip, TVBox JSON/XML sites and subscription import passed')
     page.close()
 
 

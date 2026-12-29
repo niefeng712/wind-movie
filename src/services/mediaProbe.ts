@@ -15,7 +15,7 @@ export async function probePlayback(source: VodSource): Promise<string> {
     stage = '播放列表';
     const base = await getTauriLocalMediaProxyBase();
     if (isTauriRuntime() && !base) return '本机播放服务未就绪';
-    let url = clientMediaUrl(sample, true, base);
+    let url = clientMediaUrl(sample, true, base, source.playbackRoute);
     for (let level = 0; level < 4; level++) {
       const fragment = stage === '首个分片';
       const parsed = new URL(url);
