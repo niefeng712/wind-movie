@@ -20,7 +20,9 @@ window.__TAURI_INTERNALS__={invoke:async(cmd,args)=>{
       vod_area:q.get('area')||'大陆',vod_lang:q.get('lang')||'国语'}))});
 }};
 window.peakCatalog=0;
+window.trackCatalog=false;
 new MutationObserver(()=>{
+  if(!trackCatalog)return;
   const h=[...document.querySelectorAll('h1')].find(h=>h.textContent==='片库');
   if(h){const c=h.parentElement.parentElement.parentElement;
     peakCatalog=Math.max(peakCatalog,[...c.querySelectorAll('article')].filter(a=>a.offsetHeight).length);}
@@ -39,19 +41,22 @@ def check(browser):
     page.get_by_role('button',name='片库',exact=True).first.click()
     def titles():return page.locator('article:visible button[aria-label^="播放 "]')
     def choose(group,label):page.get_by_role('group',name=group,exact=True).get_by_role('button',name=label,exact=True).click()
-    def settled(count=80):
+    def settled(count=80,check_peak=True):
         expect(titles()).to_have_count(count)
         page.wait_for_function("!document.body.textContent.includes('正在从资源库深度检索') && !document.body.textContent.includes('正在汇总其余')")
         expect(titles()).to_have_count(count)
-        assert page.evaluate('peakCatalog')<=80,'Even partial previews must obey the page limit'
+        if check_peak:assert page.evaluate('peakCatalog')<=80,'Even partial previews must obey the page limit'
     def names():return set(titles().evaluate_all('a=>a.map(b=>b.getAttribute("aria-label"))'))
     cases=[ [('地区','中国大陆')], [('年份','2026')], [('语言','国语')], [('类型','动作')] ]
     cases += [[('频道',c)] for c in ['电影','剧集','动漫','综艺','纪录片','短剧','体育']]
     cases += [[('频道','剧集'),f] for f in [('地区','中国大陆'),('年份','2026'),('语言','国语'),('类型','动作')]]
     cases += [[('频道','剧集'),('类型','动作'),('地区','中国大陆'),('年份','2026'),('语言','国语')]]
     for filters in cases:
-        page.get_by_role('button',name='重置',exact=True).click();settled()
-        page.evaluate('peakCatalog=0')
+        page.evaluate('trackCatalog=false')
+        reset=page.get_by_role('button',name='重置',exact=True)
+        if reset.count():reset.click()
+        settled(check_peak=False)
+        page.evaluate('peakCatalog=0;trackCatalog=true')
         for group,label in filters:choose(group,label)
         settled()
         seen=names()

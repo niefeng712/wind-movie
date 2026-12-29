@@ -160,3 +160,34 @@ test('多源混合分类按同一步长翻页，慢源的分类索引不会挡�
   assert.equal(res.exhausted, true);
   assert.deepEqual(pages,['1','2','3','4']);
 });
+
+test('不支持地区或语言提示参数的接口退回普通分类，在本地严格筛选并记住兼容性', async t => {
+  const calls:URLSearchParams[] = [];
+  mock(t, async q => {
+    if (q.get('ac')==='list') return list;
+    calls.push(q);
+    if(q.has('area') || q.has('lang')) throw new Error('HTTP 403');
+    const result=details(q.get('t')!,Number(q.get('pg')),4);
+    result.list.push({...result.list[0],vod_id:'foreign-'+q.get('pg'),vod_name:'Other',vod_area:'美国',vod_lang:'英语'});
+    return result;
+  });
+  const filters={...all,region:'中国大陆',language:'国语'};
+  const a=await vod.scanCatalogWithFilters([source],filters,{targetCount:1,pagesPerSourcePerRound:1});
+  const b=await vod.scanCatalogWithFilters([source],filters,{targetCount:1,pagesPerSourcePerRound:1,startPage:a.nextPage});
+  assert.equal(a.items.length,1);
+  assert.equal(b.items.length,1);
+  assert.ok([...a.items,...b.items].every(i=>i.region==='大陆'&&i.language==='国语'));
+  assert.equal(calls.filter(q=>q.has('area')).length,1,'后续页不反复提交已确认不支持的提示');
+  assert.ok(calls.some(q=>q.get('pg')==='2'&&!q.has('area')));
+  vod.clearCatalogPageCache();
+  await vod.scanCatalogWithFilters([source],{...all,language:'国语'},{targetCount:1,pagesPerSourcePerRound:1});
+  assert.equal(calls.filter(q=>q.has('lang')).length,1);
+});
+
+test('普通分类也返回403时保留连接失败，不把源不可用当作参数不支持', async t => {
+  mock(t, async q => {
+    if(q.get('ac')==='list') return list;
+    throw new Error('HTTP 403');
+  });
+  await assert.rejects(vod.scanCatalogWithFilters([source],{...all,region:'中国大陆'}),/403/);
+});
