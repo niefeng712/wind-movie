@@ -68,11 +68,25 @@ class ReleaseGate(unittest.TestCase):
         self.assertIn('CODE_SIGNING_ALLOWED=NO', commands('build-ios'))
         self.assertNotIn('environment', JOBS['build-ios'])
 
-    def test_legacy_build_and_disclosures(self):
-        self.assertIn('assembleDebug', commands('build-android'))
-        self.assertIn('app-debug.apk', commands('build-android'))
-        self.assertNotIn('secrets.', str(JOBS))
-        for warning in ('手动更新', '调试签名', '覆盖安装', '另行签名'):
+    def test_pinned_android_release(self):
+        build = commands('build-android')
+        self.assertIn('assembleRelease', build)
+        self.assertNotIn('assembleDebug', build)
+        self.assertNotIn('app-debug.apk', build)
+        self.assertNotIn('secrets.', str(JOBS['build-android']))
+        self.assertNotIn('gh release upload', build)
+        sign = JOBS['sign-android']
+        self.assertIn('build-android', sign['needs'])
+        steps = sign['steps']
+        private = [s for s in steps if 'secrets.' in str(s)]
+        self.assertEqual(len(private), 1)
+        self.assertIn('sign_apk.py sign', private[0]['run'])
+        self.assertNotIn('GH_TOKEN', private[0].get('env', {}))
+        self.assertLess(commands('sign-android').index('sign_apk.py sign'),
+                        commands('sign-android').index('gh release upload'))
+        self.assertIn('sign-android', JOBS['publish-update-manifest']['needs'])
+        self.assertIn("needs.sign-android.result == 'success'", JOBS['publish-update-manifest']['if'])
+        for warning in ('手动更新', '覆盖安装', '另行签名'):
             self.assertIn(warning, commands('prepare-release'))
 
 

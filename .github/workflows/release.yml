@@ -98,7 +98,7 @@ jobs:
             exit 1
           fi
           test -z "$(git ls-remote origin "refs/tags/$TAG")"
-          NOTES="Windows 和 macOS 请下载对应安装包手动更新，不支持签名自动升级。Android APK 为调试签名，签名不一致时无法覆盖安装，请先备份数据。iOS IPA 未签名，需另行签名后安装。"
+          NOTES="Windows 和 macOS 请下载对应安装包手动更新。Android 使用固定签名，旧包签名不同无法覆盖安装，请先导出并确认完整备份可用。iOS IPA 未签名，需另行签名后安装。"
           if [[ "$TAG" == 'v3.1.8' ]]; then
             NOTES="Windows 和 Android：修复部分导入源超时后持续缺席、片库跳页和搜索误报。片库自动重试，资源管理新增播放样本检测。Windows 增加接口线路选择和网络诊断。未添加资源 API。Android 使用调试签名，覆盖安装前请备份数据。"
           fi
@@ -128,6 +128,9 @@ jobs:
           fi
           if [[ "$TAG" == 'v3.2.6' ]]; then
             NOTES=$'Windows 和 Android 新增 DLNA 投屏。请在同一局域网开启电视的 DLNA 功能，再从播放器选择可信设备。电视会直接读取本集播放地址，需支持相应格式并能访问片源。\n\n源站分类改为全部平铺。无尽及新添加的 MacCMS、TVBox JSON 和 XML 接口遇到关键词限制时可用片单匹配，结果可能不全。优化慢速点播分片预取及 Windows 连接复用。\n\n安装包不包含个人片源。Android 使用调试签名，签名不同时无法覆盖安装。请先导出并确认完整备份可用，再考虑卸载旧版。'
+          fi
+          if [[ "$TAG" == 'v3.2.7' ]]; then
+            NOTES=$'Windows 和 Android：视频分片失败或超时时暂停提前下载，优先重试当前分片，连续成功两片后恢复预取。修复适用于已有源及以后添加的源。Windows 的分片连接失败或返回 502/503/504 后，下次重试会临时使用兼容连接；不改变影片、集数或签名地址。错误提示区分网络连接失败与上游网关错误。源站不可用或网络受限时仍可能失败。\n\nAndroid 从本版起使用固定的长期签名，并校验证书、包名、版本和非调试标志。此前 v3.2.5、v3.2.6 的临时调试签名不同，无法覆盖安装。请先导出并确认完整备份可用，再迁移至本版；安装包不包含个人片源。'
           fi
           gh release create "$TAG" --draft \
             --target "${{ github.sha }}" \
@@ -347,6 +350,8 @@ jobs:
 
   build-android:
     needs: prepare-release
+    permissions:
+      contents: read
     if: needs.prepare-release.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:
@@ -400,26 +405,58 @@ jobs:
           IFS=. read -r major minor patch <<< "$VERSION"
           CODE=$((major * 1000000 + minor * 1000 + patch))
           sed -i -E "s/versionCode [0-9]+/versionCode $CODE/; s/versionName .*/versionName \"$VERSION\"/" app/build.gradle
-          ./gradlew assembleDebug
+          ./gradlew :app:assembleRelease
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-android
+          path: android/app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  sign-android:
+    needs: [prepare-release, build-android]
+    if: needs.build-android.result == 'success'
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.prepare-release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: actions/download-artifact@v4
+        with:
+          name: unsigned-android
+          path: unsigned
+      - name: Sign and verify the pinned Android release identity
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          python3 scripts/android/sign_apk.py sign unsigned/app-release-unsigned.apk "${TAG#v}" \
+            --out "wind-movie-${TAG}-android.apk"
 
       - name: Upload APK to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${{ needs.prepare-release.outputs.tag }}"
-          APK_OUT="wind-movie-${TAG}-android.apk"
-          cp android/app/build/outputs/apk/debug/app-debug.apk "$APK_OUT"
-          test -s "$APK_OUT"
-          gh release upload "$TAG" "$APK_OUT" --clobber
+          gh release upload "$TAG" "wind-movie-${TAG}-android.apk" --clobber
 
   publish-update-manifest:
-    needs: [prepare-release, build-windows, build-macos, build-ios, build-android]
+    needs: [prepare-release, build-windows, build-macos, build-ios, build-android, sign-android]
     if: |
       !cancelled() &&
       needs.prepare-release.result == 'success' &&
       needs.prepare-release.outputs.should_release == 'true' &&
       needs.build-windows.result == 'success' &&
       needs.build-android.result == 'success' &&
+      needs.sign-android.result == 'success' &&
       (needs.prepare-release.outputs.include_apple != 'true' ||
        (needs.build-macos.result == 'success' && needs.build-ios.result == 'success'))
     runs-on: ubuntu-latest

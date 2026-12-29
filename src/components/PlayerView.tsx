@@ -459,7 +459,7 @@ export function PlayerView({
         }
         if (isDesktopApp && statusCode >= 400 && statusCode < 600 &&
           (statusCode < 500 || retryCountRef.current >= 1)) {
-          setStreamError(mediaDiagnostic(statusCode, Boolean(data.frag), localMediaProxyBase ? data.networkDetails : null));
+          setStreamError(mediaDiagnostic(statusCode, Boolean(data.frag), localMediaProxyBase ? data.networkDetails : null, localMediaProxyBase));
           setIsBuffering(false);
           return;
         }

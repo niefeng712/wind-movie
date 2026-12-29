@@ -154,6 +154,40 @@ async def exercise(browser, folder, mobile):
     await page.close()
 
 
+async def transient_segment_error(browser, folder):
+    page = await browser.new_page()
+    page.set_default_timeout(15000)
+    await page.add_init_script(INIT)
+    requests, lists = [], []
+
+    async def serve(route):
+        url = urlsplit(route.request.url)
+        path = url.path
+        if url.hostname != 'wind.test':
+            return await route.abort()
+        if path == '/' or path.startswith('/assets/'):
+            return await route.fulfill(path=DIST / (path.strip('/') or 'index.html'))
+        if path.endswith('m3u8'):
+            lists.append(path)
+            return await route.fulfill(path=folder/'test.m3u8', content_type='application/vnd.apple.mpegurl')
+        if path.endswith('.ts'):
+            requests.append(path)
+            if path.endswith('/test0.ts') and requests.count(path) == 1:
+                return await route.fulfill(status=502, body='Bad Gateway')
+            return await route.fulfill(path=folder/Path(path).name, content_type='video/mp2t')
+        return await route.abort()
+
+    await page.route('**/*', serve)
+    await page.goto('https://wind.test')
+    await page.locator('[aria-label="播放 美凤有约"]').first.evaluate("el=>el.click()")
+    await page.wait_for_function("document.querySelector('video')?.currentTime > 4")
+    assert lists == ['/0/0/test.m3u8'], lists
+    assert requests.count('/0/0/test0.ts') == 2, requests
+    assert all(p.startswith('/0/0/') for p in requests), requests
+    print('OK transient 502 retried the same fragment without changing episodes')
+    await page.close()
+
+
 async def region_error(browser):
     page = await browser.new_page()
     page.set_default_timeout(10000)
@@ -203,6 +237,7 @@ async def main():
                             '-hls_list_size', '0', str(folder/'test.m3u8')], check=True)
             browser = await pw.chromium.launch(channel='chrome', headless=True, args=['--autoplay-policy=no-user-gesture-required'])
             await region_error(browser)
+            await transient_segment_error(browser, folder)
             for mobile in (False, True):
                 await exercise(browser, folder, mobile)
             await browser.close()

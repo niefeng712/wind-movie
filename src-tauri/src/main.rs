@@ -112,7 +112,7 @@ fn feed_tls_config() -> Result<rustls::ClientConfig, String> {
         .with_root_certificates(roots)
         .with_no_client_auth();
     // Some direct connections reset during the default handshake. Limit outgoing
-    // record size only on this fallback, never on media or update downloads.
+    // record size only on the compatibility client. Updates use separate clients.
     config.max_fragment_size = Some(128);
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(config)
@@ -239,12 +239,15 @@ fn clear_cached_route(host: &str) {
     }
 }
 
-fn media_proxy_client(refresh: bool) -> Result<reqwest::Client, String> {
+fn media_proxy_client(refresh: bool, recovery: bool) -> Result<reqwest::Client, String> {
     // Reuse pooled media connections for a minute (and immediately on retry)
     // so toggling proxy ON/OFF takes effect during playback without restarting.
     static CLIENT: std::sync::Mutex<Option<(std::time::Instant, reqwest::Client)>> =
         std::sync::Mutex::new(None);
-    let mut slot = CLIENT.lock().map_err(|_| "媒体客户端不可用".to_string())?;
+    static NATIVE: std::sync::Mutex<Option<(std::time::Instant, reqwest::Client)>> =
+        std::sync::Mutex::new(None);
+    let pool = if recovery { &NATIVE } else { &CLIENT };
+    let mut slot = pool.lock().map_err(|_| "媒体客户端不可用".to_string())?;
     if !refresh {
         if let Some((created_at, client)) = slot.as_ref() {
             if created_at.elapsed() < Duration::from_secs(60) {
@@ -252,7 +255,11 @@ fn media_proxy_client(refresh: bool) -> Result<reqwest::Client, String> {
             }
         }
     }
-    let client = build_client(false, 25)?;
+    let client = if recovery {
+        build_client_with_options(false, 25, 8, true, true, false)?
+    } else {
+        build_client(false, 25)?
+    };
     *slot = Some((std::time::Instant::now(), client.clone()));
     Ok(client)
 }
@@ -955,6 +962,36 @@ mod media_tests {
     }
 
     #[test]
+    fn fragment_recovery_is_temporary_and_scoped_to_the_failed_origin() {
+        let mut recovery = FragmentRecovery::default();
+        let now = std::time::Instant::now();
+        let a = "https://video.invalid:85";
+        let b = "https://video.invalid";
+        assert!(!recovery.active(a, now));
+        recovery.failed(a, false, now);
+        assert!(recovery.active(a, now));
+        assert!(!recovery.active(b, now));
+        // A second failed request from the original pool must not undo recovery.
+        recovery.failed(a, false, now);
+        assert!(recovery.active(a, now));
+        assert!(!recovery.active(a, now + Duration::from_secs(61)));
+        recovery.failed(b, false, now);
+        recovery.failed(b, true, now);
+        assert!(!recovery.active(b, now));
+    }
+
+    #[test]
+    fn fragment_recovery_only_for_transport_and_transient_gateway_failures() {
+        for code in [None, Some(502), Some(503), Some(504)] {
+            assert!(should_recover_fragment(false, code));
+            assert!(!should_recover_fragment(true, code));
+        }
+        for code in [200, 206, 401, 403, 404, 410, 429] {
+            assert!(!should_recover_fragment(false, Some(code)));
+        }
+    }
+
+    #[test]
     fn stalled_segment_routes_share_a_deadline() {
         let failed = tauri::async_runtime::block_on(fetch_raced(
             MediaRoute::Direct, false, &AtomicBool::new(false), Duration::from_millis(5), Duration::from_millis(50),
@@ -1141,6 +1178,32 @@ where
     fetch_raced(preferred, playlist, progress, stagger, budget, get).await
 }
 
+// Keep the playlist's routing order. A failed fragment changes only the TLS
+// clients used for that media origin on the next player retry, never the URL.
+#[derive(Default)]
+struct FragmentRecovery(std::collections::HashMap<String, std::time::Instant>);
+
+impl FragmentRecovery {
+    fn active(&self, origin: &str, now: std::time::Instant) -> bool {
+        self.0.get(origin).is_some_and(|until| now < *until)
+    }
+
+    fn failed(&mut self, origin: &str, used_recovery: bool, now: std::time::Instant) {
+        if used_recovery {
+            self.0.remove(origin);
+        } else {
+            self.0.retain(|_, until| now < *until);
+            if self.0.len() < 64 {
+                self.0.insert(origin.to_owned(), now + Duration::from_secs(60));
+            }
+        }
+    }
+}
+
+fn should_recover_fragment(playlist: bool, status: Option<u16>) -> bool {
+    !playlist && matches!(status, None | Some(502..=504))
+}
+
 async fn fetch_media(
     target: &str,
     range_header: Option<&str>,
@@ -1149,21 +1212,44 @@ async fn fetch_media(
     let playlist = route == MediaRoute::Auto || target.split(['?', '#']).next()
         .is_some_and(|path| path.to_ascii_lowercase().ends_with(".m3u8"));
     let auto_playlist = route != MediaRoute::Default && playlist;
+    static RECOVERY: OnceLock<std::sync::Mutex<FragmentRecovery>> = OnceLock::new();
+    let state = RECOVERY.get_or_init(Default::default);
+    let origin = if !playlist && route != MediaRoute::Default {
+        reqwest::Url::parse(target).ok().map(|url| url.origin().ascii_serialization())
+    } else {
+        None
+    };
+    let recovery = origin.as_deref().is_some_and(|key| {
+        state.lock().is_ok_and(|s| s.active(key, std::time::Instant::now()))
+    });
     let mut attempt: u8 = 0;
     let progress = &AtomicBool::new(false);
-    fetch_with_fallback(route, playlist, progress, |direct| {
+    let result = fetch_with_fallback(route, playlist, progress, |direct| {
         // Parallel segments should share established connections, even on the alternate route.
         let refresh = playlist && attempt > 0;
         attempt = attempt.saturating_add(1);
         async move {
-            let client = if direct {
+            let client = if direct && recovery {
+                direct_ipv4_client()
+            } else if direct {
                 media_direct_client().cloned()
             } else {
-                media_proxy_client(refresh)
+                media_proxy_client(refresh, recovery)
             }.map_err(|_| "媒体客户端不可用".to_string())?;
             send_media_get(&client, target, range_header, auto_playlist, progress).await
         }
-    }).await
+    }).await;
+    let status = result.as_ref().ok().map(|(response, _)| response.status_code);
+    if let Some(key) = origin {
+        if should_recover_fragment(playlist, status) {
+            if let Ok(mut s) = state.lock() {
+                s.failed(&key, recovery, std::time::Instant::now());
+            }
+            let next = if recovery { "常规" } else { "兼容" };
+            append_app_log(&format!("[媒体] {key} 分片下次请求使用{next}连接"));
+        }
+    }
+    result
 }
 
 fn write_http_response(

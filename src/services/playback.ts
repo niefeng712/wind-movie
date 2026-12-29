@@ -50,6 +50,9 @@ export function mediaDiagnostic(status: number, fragment: boolean, details: unkn
     const source = marker === 'local' ? '本机转发'
             : marker === 'upstream' ? '上游响应'
                 : marker === 'transport' ? '网络连接' : '来源未确认';
+    const host = fragment && status === 502 ? relayMediaHost(details, base) : undefined;
+    if (host && marker === 'transport') return `${source} · ${stage} · ${host} 连接失败，请重试或切换片源。`;
+    if (host && marker === 'upstream') return `${source} · ${stage} · ${host} 返回网关错误，请稍后重试。`;
     return `${source} · ${stage}`;
 }
 

@@ -14,12 +14,21 @@ type Download = {
 export function createVodPrefetch(player: () => Hls | null) {
   const pending = new Map<Context['frag'], Download>();
   let boost = 0;
-  function onStall() { boost = 6; }
+  let recovery = 0;
+  function onStall() { if (!recovery) boost = 6; }
 
   function reset() {
-    for (const job of pending.values()) job.loader.destroy();
+    const discarded = [...pending.values()];
     pending.clear();
     boost = 0;
+    for (const job of discarded) job.loader.destroy();
+  }
+
+  // A slow but working connection can benefit from lookahead. After a failure
+  // reserve bandwidth for HLS retries until two main fragments have completed.
+  function backOff() {
+    recovery = 2;
+    reset();
   }
 
   function nextContext(context: Context): Context | undefined {
@@ -56,19 +65,31 @@ export function createVodPrefetch(player: () => Hls | null) {
         !context.rangeEnd && !context.rangeStart && !context.resetIV ? job : undefined;
       const started = performance.now();
       const success: Callbacks['onSuccess'] = (...args) => {
-        if (main && !this.cancelled && performance.now() - started > Math.max(800, context.frag.duration * 650)) {
-          onStall();
+        if (main && !this.cancelled) {
+          if (recovery) recovery--;
+          else if (performance.now() - started > Math.max(800, context.frag.duration * 650)) onStall();
         }
         callbacks.onSuccess(...args);
       };
+      const loadCurrent = () => this.normal.load(context, options, {
+        ...callbacks, onSuccess: success,
+        onError: (...args) => {
+          if (main && !this.cancelled) backOff();
+          callbacks.onError(...args);
+        },
+        onTimeout: (...args) => {
+          if (main && !this.cancelled) backOff();
+          callbacks.onTimeout(...args);
+        },
+      });
       if (hit) {
         this.claimed = hit;
         pending.delete(context.frag);
         // If the player skipped straight to the second job, discard the older one.
         for (const [frag, other] of pending) {
           if (frag !== nextContext(context)?.frag) {
-            other.loader.destroy();
             pending.delete(frag);
+            other.loader.destroy();
           }
         }
         this.cancelWait = () => callbacks.onAbort?.(this.stats, context, null);
@@ -76,7 +97,8 @@ export function createVodPrefetch(player: () => Hls | null) {
           if (this.cancelled) return;
           this.cancelWait = undefined;
           if (!result) {
-            this.normal.load(context, options, { ...callbacks, onSuccess: success });
+            backOff();
+            loadCurrent();
             return;
           }
           const [response, stats, , network] = result;
@@ -86,10 +108,10 @@ export function createVodPrefetch(player: () => Hls | null) {
         });
       } else {
         if (main && pending.size) reset();
-        this.normal.load(context, options, { ...callbacks, onSuccess: success });
+        loadCurrent();
       }
 
-      if (!main || this.cancelled) return;
+      if (!main || this.cancelled || recovery) return;
       const depth = boost > 0 ? 2 : 1;
       if (boost > 0) boost--;
       let previous = context;
@@ -104,9 +126,12 @@ export function createVodPrefetch(player: () => Hls | null) {
     private prefetch(next: Context, options: LoaderConfiguration) {
       const loader = new this.config.loader(this.config) as Loader<Context>;
       const result = new Promise<Parameters<Callbacks['onSuccess']> | null>(resolve => {
-        const fail = () => resolve(null);
+        const fail = () => {
+          resolve(null);
+          if (pending.get(next.frag)?.loader === loader) backOff();
+        };
         loader.load(next, { ...options }, {
-          onSuccess: (...args) => resolve(args), onError: fail, onTimeout: fail, onAbort: fail,
+          onSuccess: (...args) => resolve(args), onError: fail, onTimeout: fail, onAbort: () => resolve(null),
         });
       }).catch(() => null);
       pending.set(next.frag, { context: next, loader, result });

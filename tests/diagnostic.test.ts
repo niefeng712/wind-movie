@@ -26,3 +26,13 @@ test('地区限制只提示本机转发的播放域名，分片也不泄露签�
     assert.doesNotMatch(diagnostic(relay.replace('32123','54321')), /fengbao/);
     assert.doesNotMatch(diagnostic(relay, 'upstream'), /fengbao|地区限制/);
 });
+
+test('本机网络异常和源站 502 分开提示，分片地址只展示域名', () => {
+    const base = 'http://127.0.0.1:32123';
+    const responseURL = base + '/media?route=system&url=' + encodeURIComponent('https://video.example/private.ts?token=hidden');
+    const explain = (marker: string) => mediaDiagnostic(502, true, { responseURL, getResponseHeader: () => marker }, base);
+    assert.match(explain('transport'), /网络连接.*视频分片.*502.*video\.example.*连接失败/);
+    assert.match(explain('upstream'), /上游响应.*视频分片.*502.*video\.example/);
+    assert.doesNotMatch(explain('upstream'), /连接失败|private|hidden|127\.0\.0\.1/);
+    assert.doesNotMatch(explain('transport'), /private|hidden|127\.0\.0\.1/);
+});
