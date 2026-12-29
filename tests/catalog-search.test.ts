@@ -20,7 +20,8 @@ function mockFeed(t: import('node:test').TestContext, read: (url: URL) => unknow
       if (cmd !== 'native_fetch_text') return;
       const request = new URL(url);
       calls.push(request);
-      return JSON.stringify(read(request));
+      const value = read(request);
+      return typeof value === 'string' ? value : JSON.stringify(value);
     }},
   }});
   t.after(() => {
@@ -89,4 +90,91 @@ test('中止片单匹配后不再请求分类或详情', async t => {
   const results = await findAlternativeSourcesForMedia(current, [bf, mt], { signal: controller.signal });
   assert.equal(results.length, 1);
   assert.equal(calls.length, 2);
+});
+
+test('新导入的任意接口拒绝关键词时自动查本源，换源复用结果，修改接口立即重试', async t => {
+  const requests = mockFeed(t, u => {
+    if (u.host === 'normal.invalid' || u.host === 'bf.invalid') return { list: [show] };
+    if (u.searchParams.has('wd')) throw '系统默认:HTTP 403(120ms)';
+    return feed(u);
+  });
+  const added = { ...bf, id: 'new', url: 'https://new.invalid/vod/' };
+  const [limited, normal] = await searchAllSources('美凤有约', [added, bf]);
+  assert.equal(limited.catalogOnly, true);
+  assert.equal(limited.items[0]?.sourceId, 'new');
+  const matches = await findAlternativeSourcesForMedia(normal.items[0], [bf, added]);
+  assert.equal(matches.length, 2);
+  assert.equal(requests.filter(u => u.host === 'new.invalid' && u.searchParams.has('wd')).length, 1);
+  const [edited] = await searchAllSources('美凤', [{...added, url: 'https://normal.invalid/'}]);
+  assert.equal(edited.catalogOnly, false);
+  const [backup] = await searchAllSources('美凤', [{...added, backupUrls:['https://normal.invalid/']}]);
+  assert.equal(backup.catalogOnly, false);
+});
+
+test('新源的 XML、TVBox、验证页与业务拒绝共用回退，正常空结果与整站故障仍可区分', async t => {
+  const calls = mockFeed(t, u => {
+    if (u.host === 'down.invalid') throw new Error('HTTP 403');
+    if (u.host === 'empty.invalid') return { list: [] };
+    if (u.searchParams.has('wd')) {
+      if (u.host === 'tv.invalid') return '<html><title>Just a moment...</title></html>';
+      if (u.host === 'xml.invalid') return '<rss><msg>接口禁止搜索</msg></rss>';
+      return { code: 403, msg: '禁止访问' };
+    }
+    return '<rss><list><video><id>9</id><name>你最想做的事</name></video></list></rss>';
+  });
+  const results = await searchAllSources('你最想做的事', ['tv','xml','new','empty','down'].map(id => ({
+    ...bf, id, url: 'https://' + id + '.invalid/', format: id === 'xml' ? 'xml' : undefined,
+    provider: id === 'tv' ? 'tvbox' : undefined,
+  })));
+  for (const r of results.slice(0,3)) {
+    assert.equal(r.catalogOnly, true);
+    assert.equal(r.items[0]?.sourceId, r.sourceId);
+  }
+  assert.equal(results[3].catalogOnly, false);
+  assert.equal(calls.filter(u => u.hostname === 'empty.invalid').length, 1);
+  assert.match(results[4].error!, /403/);
+});
+
+test('新源常见的非字符串字段不导致整页崩溃，可用其它站分类别名匹配本源节目', async t => {
+  mockFeed(t, u => {
+    if (u.host === 'bf.invalid') return { list: [show] };
+    if (u.searchParams.has('wd')) throw new Error('HTTP 403');
+    if (u.searchParams.get('ac') === 'list') return { class: [
+      { type_id: 9, type_name: '台湾综艺' }, { type_id: 10, type_name: '大陆综艺' },
+    ] };
+    return { list: u.searchParams.get('t') === '9' ? [
+      { ...show, vod_id: 22, vod_name: '节目预告', vod_play_from: null, vod_play_url: null },
+      { ...show, vod_class: ['综艺'], vod_actor: ['甲','乙'], vod_director: null, vod_duration: 45 },
+    ] : [] };
+  });
+  const [result] = await searchAllSources('美凤有约', [{...bf, id: 'new', url:'https://new.invalid/'}, bf]);
+  assert.deepEqual(result.items[0].actors, ['甲', '乙']);
+  assert.equal(result.items[0].durationLabel, '45');
+  assert.equal(result.items[0].lines.length, 1);
+});
+
+test('Android 自动识别新增 TVBox XML 站点的 HTTP 403，无需预置域名', async t => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', {configurable: true, value: {
+    location: {protocol:'https:', hostname:'localhost'}, Capacitor: {isNativePlatform: () => true},
+  }});
+  clearCatalogPageCache();
+  t.after(() => {
+    clearCatalogPageCache();
+    if (original) Object.defineProperty(globalThis, 'window', original);
+    else Reflect.deleteProperty(globalThis, 'window');
+  });
+  const calls: URL[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    const u = new URL(url);
+    calls.push(u);
+    if (u.searchParams.has('wd')) return new Response('Forbidden', {status:403});
+    return new Response('<rss><list><video><id>42</id><name>美凤有约</name></video></list></rss>');
+  });
+  const [result] = await searchAllSources('美凤', [
+    {...bf, id:'xml', provider:'tvbox', format:'xml', url:'https://new.invalid/at/xml/'},
+  ]);
+  assert.equal(result.catalogOnly, true);
+  assert.equal(result.items[0].id, 'xml::42');
+  assert.deepEqual(calls.map(u=>u.searchParams.get('wd')), ['美凤',null]);
 });

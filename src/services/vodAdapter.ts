@@ -117,18 +117,27 @@ function parsePlayLines(playFrom = '', playUrl = '', fallbackId: string): PlaySo
     .map(({ isDirectMedia: _ignore, ...line }) => line);
 }
 
+// A few feeds send arrays, numbers or null for optional text. Keep the other rows playable.
+function fieldText(value: unknown): string {
+  if (Array.isArray(value)) return value.filter(v => typeof v === 'string').join(',');
+  return typeof value === 'string' || typeof value === 'number' ? String(value).trim() : '';
+}
+
 function mapMacCmsItem(raw: MacCmsRawItem, source: VodSource): MediaItem {
   const rawId = String(raw.vod_id ?? Math.random().toString(36).slice(2));
   const id = `${source.id}::${rawId}`;
   const score = Number(raw.vod_douban_score || raw.vod_score || 0);
   const yearMatch = String(raw.vod_year ?? '').match(/(19|20)\d{2}/);
   const year = yearMatch ? Number(yearMatch[0]) : 0;
-  const actors = (raw.vod_actor || '')
+  const category = fieldText(raw.type_name);
+  const remarks = fieldText(raw.vod_remarks);
+  const poster = fieldText(raw.vod_pic);
+  const actors = fieldText(raw.vod_actor)
     .split(/[,，/]/)
     .map((a) => a.trim())
     .filter(Boolean)
     .slice(0, 8);
-  const tags = (raw.vod_class || raw.type_name || '')
+  const tags = (fieldText(raw.vod_class) || category)
     .split(/[,，/\s]+/)
     .map((t) => t.trim())
     .filter(Boolean)
@@ -139,21 +148,22 @@ function mapMacCmsItem(raw: MacCmsRawItem, source: VodSource): MediaItem {
     sourceId: source.id,
     sourceName: source.name,
     title: raw.vod_name || '未命名影片',
-    subtitle: raw.vod_sub || undefined,
-    category: raw.type_name || '影视',
+    subtitle: fieldText(raw.vod_sub) || undefined,
+    category: category || '影视',
     year,
-    region: raw.vod_area || '未知地区',
-    language: raw.vod_lang || '未知语言',
+    region: fieldText(raw.vod_area) || '未知地区',
+    language: fieldText(raw.vod_lang) || '未知语言',
     rating: Number.isFinite(score) && score > 0 ? Math.min(10, Number(score.toFixed(1))) : 0,
-    durationLabel: raw.vod_duration || raw.vod_remarks || '在线点播',
-    remarks: raw.vod_remarks || undefined,
-    director: raw.vod_director || '未知',
+    durationLabel: fieldText(raw.vod_duration) || remarks || '在线点播',
+    remarks: remarks || undefined,
+    director: fieldText(raw.vod_director) || '未知',
     actors,
     tags,
-    synopsis: stripHtmlText(raw.vod_content || raw.vod_blurb) || '暂无剧情简介。',
-    posterUrl: raw.vod_pic && /^https?:\/\//i.test(raw.vod_pic) ? raw.vod_pic : undefined,
+    synopsis: stripHtmlText(fieldText(raw.vod_content) || fieldText(raw.vod_blurb)) || '暂无剧情简介。',
+    posterUrl: /^https?:\/\//i.test(poster) ? poster : undefined,
     accentTone: 'from-slate-800 via-zinc-900 to-neutral-950',
-    lines: parsePlayLines(raw.vod_play_from, raw.vod_play_url, id),
+    lines: parsePlayLines(typeof raw.vod_play_from === 'string' ? raw.vod_play_from : '',
+      typeof raw.vod_play_url === 'string' ? raw.vod_play_url : '', id),
     isRemote: true,
   };
 }
@@ -282,6 +292,12 @@ function looksLikeHtml(text: string) {
   return /^\s*<(?!\?xml\b|rss\b|sites\b|sources\b|!--)/i.test(text);
 }
 
+const searchDenied = /接口禁止关键词搜索|HTTP\s*(403|405)\b/i;
+function searchChallenge(url: string, text: string) {
+  return new URL(url).searchParams.has('wd') && looksLikeHtml(text) &&
+    /Just a moment|cf-chl-|captcha|安全验证|人机验证/i.test(text.slice(0, 8192));
+}
+
 function redactDiagnostic(raw: string): string {
   return raw
     .replace(/https?:\/\/[^\s"'<>]+/gi, (match) => {
@@ -331,6 +347,9 @@ async function readClientText(url: string, signal?: AbortSignal, apiRoute: VodSo
         }
         // Skip WebView2 fallback when every native route already timed out to avoid adding extra hang to dead hosts.
         const nativeMsg = nativeErr instanceof Error ? nativeErr.message : String(nativeErr);
+        if (new URL(url).searchParams.has('wd') && searchDenied.test(nativeMsg)) {
+          throw new Error('接口禁止关键词搜索');
+        }
         const allTimedOut =
           nativeMsg.includes('超时') &&
           nativeMsg
@@ -375,6 +394,7 @@ async function readClientText(url: string, signal?: AbortSignal, apiRoute: VodSo
       });
       text = await Promise.race([request, stopped]);
     }
+    if (searchChallenge(url, text)) throw new Error('接口禁止关键词搜索');
     if (!text.trim() || looksLikeHtml(text)) throw new Error('源未返回有效数据，请检查接口地址及格式');
     return text;
   } catch (error) {
@@ -1365,7 +1385,7 @@ async function keywordSearch(source: VodSource, keyword: string, signal?: AbortS
   try {
     return (await fetchRemoteCatalog(source, { keyword, page: 1 }, signal)).items;
   } catch (err) {
-    if (signal?.aborted || !(err instanceof Error && err.message.includes('接口禁止关键词搜索'))) throw err;
+    if (signal?.aborted || !(err instanceof Error && searchDenied.test(err.message))) throw err;
     if (generation === catalogGeneration) {
       if (searchRestrictedUntil.size >= 128) searchRestrictedUntil.clear();
       searchRestrictedUntil.set(key, Date.now() + 10 * 60_000);
@@ -1394,6 +1414,13 @@ async function matchCatalog(
     const categories = await fetchSourceCategories(source, signal);
     signal?.throwIfAborted();
     typeId = categories.find(c => c.name === hint.category)?.id;
+    if (!typeId) {
+      const aliases = [['台湾综艺', '香港综艺', '港台综艺'], ['内地综艺', '大陆综艺'],
+        ['日剧', '日本剧'], ['港剧', '香港剧'], ['韩剧', '韩国剧'], ['台剧', '台湾剧'],
+        ['国产剧', '大陆剧', '内地剧']].find(group => group.includes(hint.category));
+      const related = categories.filter(c => aliases?.includes(c.name));
+      if (related.length === 1) typeId = related[0].id;
+    }
     if (!typeId) {
       const channel = Object.keys(CHANNEL_KEYWORDS).find(name => matchChannel(hint, name));
       const possible = findMatchingTypeIds(categories, channel ?? hint.category);

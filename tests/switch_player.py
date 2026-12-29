@@ -50,6 +50,35 @@ async def exercise(browser, folder, mobile):
     window.fetch = async (url, options) => String(url).includes('/vod/') ?
       new Response(await invoke('native_fetch_text', {url})) : nativeFetch(url, options);
     """ if mobile else ''))
+    await page.add_init_script("""
+    window.castCommands = [];
+    window.accept = false;
+    window.discoveryCount = 0;
+    window.renderer = async (method, args) => {
+      if (method === 'discover') {
+        window.discoveryCount++;
+        return {devices:[{id:'demo',name:'模拟电视',host:'192.168.1.5',service:'urn:schemas-upnp-org:service:AVTransport:1'}]};
+      }
+      if (method !== 'command' || args.id !== 'demo') throw Error('unexpected bridge arguments');
+      window.castCommands.push(args);
+      return {status:window.accept ? 200 : 500};
+    };
+    """)
+    await page.add_init_script("""
+    window.addEventListener('DOMContentLoaded', () => {
+      if (window.Capacitor) {
+        window.Capacitor.getPlatform = ()=>'android';
+        window.Capacitor.nativePromise = (plugin, method, args) => {
+          if (plugin !== 'WindDlna') throw Error(plugin);
+          return window.renderer(method, args);
+        };
+      } else {
+        const original = window.__TAURI_INTERNALS__.invoke;
+        window.__TAURI_INTERNALS__.invoke = (cmd,args) => cmd.startsWith('dlna_') ?
+          window.renderer(cmd.slice(5),args) : original(cmd,args);
+      }
+    });
+    """)
     requests, playlists, errors = [], [], []
     page.on("pageerror", lambda err: errors.append(str(err)))
 
@@ -93,6 +122,33 @@ async def exercise(browser, folder, mobile):
     await page.get_by_text('20261224期 · 非凡 · 线路', exact=True).wait_for()
     await page.wait_for_function("document.querySelector('video')?.currentTime > 6", timeout=5000)
     assert playlists[-1] == '/1/209/test.m3u8' and '/1/0/test.m3u8' not in playlists, playlists
+    assert await page.evaluate('window.discoveryCount === 0')
+    async def click(name):
+        await page.get_by_role('button', name=name, exact=True).click()
+    await click('投屏')
+    tv = page.get_by_role('button', name='模拟电视', exact=False)
+    await tv.click()
+    await page.get_by_text('电视未接受投屏', exact=False).wait_for()
+    assert await page.evaluate("!document.querySelector('video').paused")
+    await page.evaluate('window.accept = true; window.castCommands = []')
+    await tv.click()
+    await click('暂停投屏')
+    assert await page.evaluate("document.querySelector('video').paused")
+    await click('关闭投屏面板')
+    await click('投屏中')
+    await click('继续投屏')
+    await click('停止投屏')
+    commands = await page.evaluate('window.castCommands')
+    assert await page.evaluate('window.discoveryCount === 1')
+    assert [c['action'] for c in commands] == ['SetAVTransportURI','Play','Seek','Pause','Play','Stop'], commands
+    assert '<CurrentURI>https://wind.test/1/209/test.m3u8</CurrentURI>' in commands[0]['body']
+    await click('投屏')
+    await tv.click()
+    await page.get_by_role('button', name='暂停投屏').wait_for()
+    await click('关闭投屏面板')
+    await click('20221101期')
+    await page.wait_for_function("window.castCommands.at(-1).action === 'Stop'")
+    print('DLNA selection, failure, playback, seek, controls and episode switch passed')
     assert not errors, errors
     print('OK', viewport, playlists)
     await page.close()

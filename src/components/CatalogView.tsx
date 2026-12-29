@@ -156,19 +156,20 @@ function FilterRow({
   onChange: (next: string) => void;
 }) {
   return (
-    <div className="flex flex-col gap-2 py-2.5 sm:flex-row sm:items-start sm:gap-4">
+    <div role="group" aria-label={label} className="flex flex-col gap-2 py-2.5 sm:flex-row sm:items-start sm:gap-4">
       <span className="w-12 shrink-0 pt-1 text-xs font-medium text-ink-subtle">
         {label}
       </span>
-      <div className="flex flex-1 flex-wrap items-center gap-1.5">
+      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
         {options.map((opt) => {
           const active = value === opt.value;
           return (
             <button
               key={opt.value}
               type="button"
+              aria-pressed={active}
               onClick={() => onChange(opt.value)}
-              className={`cursor-pointer whitespace-nowrap rounded-md px-2.5 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${active
+              className={`max-w-full cursor-pointer break-all rounded-md px-2.5 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${active
                   ? 'bg-accent font-semibold text-accent-ink'
                   : 'text-ink-muted hover:bg-surface-hover hover:text-ink'
                 }`}
@@ -1260,26 +1261,19 @@ export function CatalogView({
             }}
           />
           {!isHomeAggregate && remoteCategories && remoteCategories.length > 0 && (
-            <label className="flex flex-wrap items-center gap-3 py-2.5 text-xs text-ink-subtle sm:gap-4">
-              <span className="w-12 shrink-0 font-medium">源站分类</span>
-              <select
-                aria-label="源站分类"
-                className="max-w-full cursor-pointer rounded-lg border border-hairline bg-canvas px-3 py-1.5 text-ink"
-                value={nativeSelection}
-                onChange={e => {
-                  const id = e.target.value;
-                  const name = remoteCategories.find(c => c.id === id)?.name || '';
-                  setNativeSelection(id);
-                  setChannel(PARENT_CHANNELS[name] || '全部');
-                  setPage(1);
-                }}
-              >
-                <option value="">按频道浏览</option>
-                {remoteCategories.map(c => (
-                  <option key={c.id} value={c.id}>{c.name}{PARENT_CHANNELS[c.name] ? '（含子类）' : ''}</option>
-                ))}
-              </select>
-            </label>
+            <FilterRow
+              label="源站分类"
+              options={[{ value: '', label: '按频道浏览' }, ...remoteCategories.map(c => ({
+                value: c.id, label: c.name + (PARENT_CHANNELS[c.name] ? '（含子类）' : ''),
+              }))]}
+              value={nativeSelection}
+              onChange={id => {
+                const name = remoteCategories.find(c => c.id === id)?.name || '';
+                setNativeSelection(id);
+                setChannel(PARENT_CHANNELS[name] || '全部');
+                setPage(1);
+              }}
+            />
           )}
           <FilterRow
             label="类型"

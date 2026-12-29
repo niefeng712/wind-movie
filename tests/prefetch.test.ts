@@ -33,8 +33,35 @@ function fixture(live = false) {
     });
     return loader;
   };
-  return { load, events, requests, reset: prefetch.reset };
+  return { load, events, requests, reset: prefetch.reset, onStall: prefetch.onStall, fragments };
 }
+
+test('任意点播源卡顿后最多预取两片，滑动复用，跳播或跨不连续点时不多取', () => {
+  const { load, requests, reset, onStall, fragments } = fixture();
+  load(0);
+  onStall();
+  load(1);
+  assert.deepEqual(requests.map(r => r.context.frag.sn), [10,11,12,13]);
+  load(2);
+  assert.equal(requests.length, 4);
+  reset();
+  assert.equal(requests[3].loader.stopped, true);
+  fragments[2].cc++;
+  onStall();
+  load(0);
+  assert.equal(requests.length, 6);
+  load(3);
+  assert.equal(requests[5].loader.stopped, true);
+});
+
+test('直接命中第二片会释放前面跳过的预取任务', () => {
+  const { load, requests, onStall } = fixture();
+  onStall();
+  load(0);
+  load(2);
+  assert.ok(requests[1].loader.stopped);
+  assert.deepEqual(requests.map(r => r.context.frag.sn), [10,11,12,13]);
+});
 
 test('单码率点播只提前一段，复用在途下载并按顺序交付', async () => {
   const { load, events, requests } = fixture();

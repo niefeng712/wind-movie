@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Hls from 'hls.js';
+import { DlnaPanel } from './DlnaPanel';
+import { supportsDlna } from '../services/dlna';
 import { SourceSwitcher, useSourceChoices } from './SourceSwitcher';
 import { resolveSwitchSourceEpisode, type EpisodeSelection, bufferedAhead, refillTarget, clientMediaUrl, isRegionBlocked, mediaDiagnostic, preferNativeHls } from '../services/playback';
 import {
@@ -8,6 +10,7 @@ import {
   ArrowUpDown,
   Bookmark,
   BookmarkCheck,
+  Cast,
   Keyboard,
   Loader2,
   Maximize,
@@ -90,7 +93,10 @@ export function PlayerView({
   onAddDanmaku,
   onSwitchSourceItem,
 }: PlayerViewProps) {
-  const shortcutsEnabled = !mini;
+  const [castOpen, setCastOpen] = useState(false);
+  const [casting, setCasting] = useState(false);
+  const canCast = supportsDlna();
+  const shortcutsEnabled = !mini && !castOpen;
   const [corner, setCorner] = useState(0);
   const positions = ['right-3 bottom-3', 'left-3 bottom-3', 'left-3 top-3', 'right-3 top-3'];
   const containerRef = useRef<HTMLDivElement>(null);
@@ -183,6 +189,12 @@ export function PlayerView({
   const activeEpisode = useMemo(() => selectedEpisode && refreshed?.key === refreshKey
     ? { ...selectedEpisode, url: refreshed.url } : selectedEpisode, [selectedEpisode, refreshed, refreshKey]);
   const refreshAttempt = useRef('');
+  const castSession = useRef('');
+  useEffect(() => {
+    castSession.current = '';
+    setCasting(false);
+    setCastOpen(false);
+  }, [refreshKey]);
   useEffect(() => { refreshAttempt.current = ''; }, [refreshKey]);
 
   const sortedEpisodes = useMemo(() => {
@@ -332,6 +344,7 @@ export function PlayerView({
         }
       }
       video.playbackRate = playbackRate;
+      if (castSession.current === refreshKey) return;
       video.play().catch(() => {
         // Autoplay might be blocked; user can press play
       });
@@ -361,6 +374,7 @@ export function PlayerView({
       if (!hlsRef.current || video.paused || video.seeking || video.ended ||
           !Number.isFinite(video.duration) || video.played.length === 0 ||
           video.duration - video.currentTime < 1 || refill !== undefined) return;
+      prefetch.onStall();
       const started = performance.now();
       cancelPendingRefill.current = cancelRefill;
       video.pause();
@@ -823,6 +837,12 @@ export function PlayerView({
         </div>
 
         <div className="flex items-center gap-2">
+          {canCast && (
+            <button type="button" onClick={() => setCastOpen(true)}
+              className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-hairline bg-surface px-3 py-1.5 text-xs font-medium text-ink hover:bg-surface-hover">
+              <Cast className="size-4 text-accent" />{casting ? '投屏中' : '投屏'}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => onToggleBookmark(item)}
@@ -891,7 +911,10 @@ export function PlayerView({
               playsInline
               onClick={mini ? onRestore : togglePlay}
               onDoubleClick={mini ? undefined : toggleFullscreen}
-              onPlay={() => setIsPlaying(true)}
+              onPlay={() => {
+                if (castSession.current && hlsRef.current && !hlsRef.current.loadingEnabled) hlsRef.current.startLoad();
+                setIsPlaying(true);
+              }}
               onPause={() => { if (!cancelPendingRefill.current) setIsPlaying(false); }}
               onWaiting={() => setIsBuffering(true)}
               onPlaying={() => setIsBuffering(false)}
@@ -1198,6 +1221,31 @@ export function PlayerView({
               </div>
             </div>
             </>}
+            {canCast && !mini && isFullscreen && (
+              <button type="button" onClick={() => setCastOpen(true)}
+                className="absolute right-4 top-4 flex cursor-pointer items-center gap-2 rounded-lg bg-black/60 px-3 py-2 text-sm text-white">
+                <Cast className="size-4" />{casting ? '投屏中' : '投屏'}
+              </button>
+            )}
+            {canCast && (
+              <DlnaPanel key={refreshKey} open={castOpen && !mini} close={() => setCastOpen(false)}
+                title={item.title + ' · ' + (activeEpisode?.name || '正片')} hls={isHls} url={activeEpisode?.url || ''}
+                position={() => videoRef.current?.currentTime || 0}
+                onConnected={() => {
+                  castSession.current = refreshKey;
+                  setCasting(true);
+                  cancelPendingRefill.current?.();
+                  videoRef.current?.pause();
+                  hlsRef.current?.stopLoad();
+                  setIsBuffering(false);
+                  setIsPlaying(false);
+                }}
+                onDisconnected={() => {
+                  castSession.current = '';
+                  setCasting(false);
+                  if (hlsRef.current && !hlsRef.current.loadingEnabled) hlsRef.current.startLoad();
+                }} />
+            )}
           </div>
           {mini && (
             <div className="flex items-center bg-zinc-950 px-1 text-white">

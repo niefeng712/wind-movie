@@ -9,14 +9,17 @@ type Download = {
   result: Promise<Parameters<Callbacks['onSuccess']> | null>;
 };
 
-// Per player, keep at most one adjacent segment. The player still handles decryption,
-// demuxing, retries and buffering in its original order.
+// Start one segment ahead. On slow VOD, allow one extra in-flight segment.
+// The player still handles decryption, demuxing, retries and buffering in order.
 export function createVodPrefetch(player: () => Hls | null) {
-  let pending: Download | undefined;
+  const pending = new Map<Context['frag'], Download>();
+  let boost = 0;
+  function onStall() { boost = 6; }
 
   function reset() {
-    pending?.loader.destroy();
-    pending = undefined;
+    for (const job of pending.values()) job.loader.destroy();
+    pending.clear();
+    boost = 0;
   }
 
   function nextContext(context: Context): Context | undefined {
@@ -48,32 +51,57 @@ export function createVodPrefetch(player: () => Hls | null) {
     load(context: Context, options: LoaderConfiguration, callbacks: Callbacks) {
       this.context = context;
       const main = context.frag.type === 'main';
-      const hit = main && pending && pending.context.frag === context.frag &&
-        pending.context.url === context.url && !context.part && !context.rangeEnd && !context.rangeStart &&
-        !context.resetIV ? pending : undefined;
+      const job = pending.get(context.frag);
+      const hit = main && job && job.context.url === context.url && !context.part &&
+        !context.rangeEnd && !context.rangeStart && !context.resetIV ? job : undefined;
+      const started = performance.now();
+      const success: Callbacks['onSuccess'] = (...args) => {
+        if (main && !this.cancelled && performance.now() - started > Math.max(800, context.frag.duration * 650)) {
+          onStall();
+        }
+        callbacks.onSuccess(...args);
+      };
       if (hit) {
         this.claimed = hit;
-        pending = undefined;
+        pending.delete(context.frag);
+        // If the player skipped straight to the second job, discard the older one.
+        for (const [frag, other] of pending) {
+          if (frag !== nextContext(context)?.frag) {
+            other.loader.destroy();
+            pending.delete(frag);
+          }
+        }
         this.cancelWait = () => callbacks.onAbort?.(this.stats, context, null);
         void hit.result.then(result => {
           if (this.cancelled) return;
           this.cancelWait = undefined;
           if (!result) {
-            this.normal.load(context, options, callbacks);
+            this.normal.load(context, options, { ...callbacks, onSuccess: success });
             return;
           }
           const [response, stats, , network] = result;
           Object.assign(this.stats, stats);
           callbacks.onProgress?.(this.stats, context, response.data as ArrayBuffer, network);
-          callbacks.onSuccess(response, this.stats, context, network);
+          success(response, this.stats, context, network);
         });
       } else {
-        if (main) reset();
-        this.normal.load(context, options, callbacks);
+        if (main && pending.size) reset();
+        this.normal.load(context, options, { ...callbacks, onSuccess: success });
       }
 
-      const next = nextContext(context);
-      if (!next || this.cancelled) return;
+      if (!main || this.cancelled) return;
+      const depth = boost > 0 ? 2 : 1;
+      if (boost > 0) boost--;
+      let previous = context;
+      for (let i = 0; i < depth; i++) {
+        const next = nextContext(previous);
+        if (!next || next.url === context.url) break;
+        if (!pending.has(next.frag)) this.prefetch(next, options);
+        previous = next;
+      }
+    }
+
+    private prefetch(next: Context, options: LoaderConfiguration) {
       const loader = new this.config.loader(this.config) as Loader<Context>;
       const result = new Promise<Parameters<Callbacks['onSuccess']> | null>(resolve => {
         const fail = () => resolve(null);
@@ -81,7 +109,7 @@ export function createVodPrefetch(player: () => Hls | null) {
           onSuccess: (...args) => resolve(args), onError: fail, onTimeout: fail, onAbort: fail,
         });
       }).catch(() => null);
-      pending = { context: next, loader, result };
+      pending.set(next.frag, { context: next, loader, result });
     }
 
     abort() {
@@ -104,5 +132,5 @@ export function createVodPrefetch(player: () => Hls | null) {
     }
   }
 
-  return { FragmentLoader, reset };
+  return { FragmentLoader, reset, onStall };
 }

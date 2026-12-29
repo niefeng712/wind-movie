@@ -1,6 +1,8 @@
 // Prevents additional console window on Windows in release builds
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod dlna;
+
 use std::error::Error;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -381,6 +383,10 @@ async fn send_get(
         return Err((true, "返回空内容".to_string()));
     }
     if looks_like_html(trimmed) {
+        let prefix = trimmed.chars().take(8192).collect::<String>().to_ascii_lowercase();
+        if ["just a moment", "cf-chl-", "captcha", "安全验证", "人机验证"].iter().any(|s| prefix.contains(*s)) {
+            return Err((true, "返回了网页HTML(需要验证)".to_string()));
+        }
         return Err((true, "返回了网页HTML(可能被拦截或接口有误)".to_string()));
     }
     Ok(text)
@@ -456,6 +462,7 @@ async fn fetch_feed(url: String, api_route: Option<String>) -> Result<String, St
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
     let preferred = host.as_deref().and_then(get_cached_route);
+    let keyword = reqwest::Url::parse(trimmed).is_ok_and(|u| u.query_pairs().any(|(k, _)| k == "wd"));
     let mode = api_route.as_deref().unwrap_or("auto");
     let routes = api_routes(mode, preferred);
     let preferred = if mode == "auto" { preferred } else { None };
@@ -492,6 +499,9 @@ async fn fetch_feed(url: String, api_route: Option<String>) -> Result<String, St
                 return Ok(text);
             }
             Err((retryable, err)) => {
+                if keyword && matches!(err.as_str(), "HTTP 403" | "HTTP 405" | "返回了网页HTML(需要验证)") {
+                    return Err("接口禁止关键词搜索".to_string());
+                }
                 if route == FetchRoute::SystemDefault
                     && matches!(err.as_str(), "连接被拒绝" | "超时" | "建立连接超时")
                 {
@@ -1142,7 +1152,8 @@ async fn fetch_media(
     let mut attempt: u8 = 0;
     let progress = &AtomicBool::new(false);
     fetch_with_fallback(route, playlist, progress, |direct| {
-        let refresh = attempt > 0;
+        // Parallel segments should share established connections, even on the alternate route.
+        let refresh = playlist && attempt > 0;
         attempt = attempt.saturating_add(1);
         async move {
             let client = if direct {
@@ -2913,7 +2924,10 @@ fn main() {
                 .build(),
         )
         .manage(FeedCancels::default())
+        .manage(dlna::Renderers::default())
         .invoke_handler(tauri::generate_handler![
+            dlna::dlna_discover,
+            dlna::dlna_command,
             cancel_feed,
             native_fetch_text,
             save_json_file,

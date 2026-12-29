@@ -82,7 +82,8 @@ function inspect(text: string, query: URLSearchParams): 'valid' | 'empty' {
   let data;
   try { data = JSON.parse(text.replace(/^\uFEFF/, '').trim()); }
   catch { throw new Error('接口未返回有效 JSON'); }
-  if (query.has('wd') && Number(data?.code) === 1002 && /forbids keyword search|禁止.*搜索/i.test(data.msg)) {
+  if (query.has('wd') && (Number(data?.code) === 403 ||
+      /forbids keyword search|禁止.{0,8}搜索|搜索.{0,8}(?:禁用|关闭)/i.test(data?.msg))) {
     throw new Error('接口禁止关键词搜索');
   }
   if (!data || data.error || [0, '0', -1, '-1', false].includes(data.code) || Number(data.code) >= 400) {
@@ -148,6 +149,9 @@ function race(source: VodSource, target: string, signal: AbortSignal, read: Read
         const raw = await read(url, group.signal);
         if (done) return;
         const xml = raw.trimStart().startsWith('<');
+        if (xml && query.has('wd') && /<(?:msg|message|error)\b[^>]*>[^<]{0,100}(?:禁止.{0,8}搜索|forbids keyword search)/i.test(raw)) {
+          throw new Error('接口禁止关键词搜索');
+        }
         const text = xml ? JSON.stringify(parseXmlCatalog(raw)) : raw;
         if (inspect(text, query) === 'valid') {
           if (preferred.size >= 256) preferred.clear();

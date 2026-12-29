@@ -126,6 +126,9 @@ jobs:
           if [[ "$TAG" == 'v3.2.5' ]]; then
             NOTES=$'Windows 和 Android 修复单源频道仅显示少数影片的问题。片库分批加载父类和子类，先显示已返回的片单。新增体育频道和完整的源站分类，修复组合筛选和翻页漏项。\n\n“添加数据源”新增 TVBox JSON、XML 单站接口和配置订阅入口。Windows 在源管理中可按源设置 M3U8 播放优先直连，默认仍为自动。系统 TUN 和源站地区限制仍可能影响播放。\n\n安装包不包含个人片源。Android 使用调试签名，签名不同时无法覆盖安装。请先导出并确认完整备份可用，再考虑卸载旧版。'
           fi
+          if [[ "$TAG" == 'v3.2.6' ]]; then
+            NOTES=$'Windows 和 Android 新增 DLNA 投屏。请在同一局域网开启电视的 DLNA 功能，再从播放器选择可信设备。电视会直接读取本集播放地址，需支持相应格式并能访问片源。\n\n源站分类改为全部平铺。无尽及新添加的 MacCMS、TVBox JSON 和 XML 接口遇到关键词限制时可用片单匹配，结果可能不全。优化慢速点播分片预取及 Windows 连接复用。\n\n安装包不包含个人片源。Android 使用调试签名，签名不同时无法覆盖安装。请先导出并确认完整备份可用，再考虑卸载旧版。'
+          fi
           gh release create "$TAG" --draft \
             --target "${{ github.sha }}" \
             --title "風的影视屋 ($TAG)" \
@@ -370,11 +373,20 @@ jobs:
           npx cap sync android
           cp scripts/android/*.java android/app/src/main/java/com/niefeng712/windmovie/
 
-      - name: Allow cleartext HTTP VOD streams in AndroidManifest
+      - name: Test Android DLNA device descriptions
+        run: |
+          javac -encoding UTF-8 -d "$RUNNER_TEMP" scripts/android/DlnaRenderer.java tests/DlnaRendererTest.java
+          java -ea -cp "$RUNNER_TEMP" com.niefeng712.windmovie.DlnaRendererTest
+
+      - name: Configure HTTP playback and local DLNA discovery permissions
         run: |
           python3 - <<'EOF'
           p = 'android/app/src/main/AndroidManifest.xml'
           s = open(p, encoding='utf-8').read()
+          for name in ('ACCESS_NETWORK_STATE', 'ACCESS_WIFI_STATE', 'CHANGE_WIFI_MULTICAST_STATE'):
+              permission = 'android.permission.' + name
+              if permission not in s:
+                  s = s.replace('<application', f'<uses-permission android:name="{permission}" />\n    <application', 1)
           if 'usesCleartextTraffic' not in s:
               s = s.replace('<application', '<application android:usesCleartextTraffic="true"', 1)
           open(p, 'w', encoding='utf-8').write(s)
