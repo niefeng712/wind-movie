@@ -8,9 +8,8 @@ INIT="""
 const types=['动作片','国产剧','国产动漫','大陆综艺','纪录片','短剧大全','体育赛事'];
 localStorage.wind_movie_sources_v1=JSON.stringify([0,1].map(i=>({id:'page'+i,name:'分页源'+i,
   type:'maccms',enabled:true,url:'https://pages.invalid/'+i})));
-window.__TAURI_INTERNALS__={invoke:async(cmd,args)=>{
-  if(cmd!=='native_fetch_text')return '';
-  const u=new URL(args.url),q=u.searchParams,index=Number(u.pathname.slice(1));
+window.getFeed=async address=>{
+  const u=new URL(address),q=u.searchParams,index=Number(u.pathname.slice(1));
   const classes=types.map((type_name,i)=>({type_id:String(i+1),type_name}));
   if(q.get('ac')==='list')return JSON.stringify({class:classes,list:[]});
   const pg=Number(q.get('pg')||1),count=index===0?90:79,first=index===0?1:91;
@@ -18,7 +17,8 @@ window.__TAURI_INTERNALS__={invoke:async(cmd,args)=>{
     Array.from({length:count},(_,i)=>({vod_id:first+i,vod_name:'Film'+String(first+i).padStart(3,'0'),
       type_name:types[Number(q.get('t')||2)-1],vod_class:'动作',vod_year:q.get('year')||2026,
       vod_area:q.get('area')||'大陆',vod_lang:q.get('lang')||'国语'}))});
-}};
+};
+window.__TAURI_INTERNALS__={invoke:async(cmd,args)=>cmd==='native_fetch_text'?getFeed(args.url):''};
 window.peakCatalog=0;
 window.trackCatalog=false;
 new MutationObserver(()=>{
@@ -28,10 +28,18 @@ new MutationObserver(()=>{
     peakCatalog=Math.max(peakCatalog,[...c.querySelectorAll('article')].filter(a=>a.offsetHeight).length);}
 }).observe(document,{childList:true,subtree:true});
 """
+ANDROID="""
+delete window.__TAURI_INTERNALS__;
+window.Capacitor={isNativePlatform:()=>true,getPlatform:()=>'android'};
+const rawFetch=window.fetch;
+window.fetch=(url,...rest)=>String(url).startsWith('https://pages.invalid/')
+  ? getFeed(url).then(data=>new Response(data)) : rawFetch(url,...rest);
+"""
 
-def check(browser):
-    page=browser.new_page(viewport=dict(width=1366,height=850));page.set_default_timeout(8000)
-    page.add_init_script(INIT)
+def open_catalog(browser,init=INIT,android=False):
+    page=browser.new_page(viewport=dict(width=390 if android else 1366,height=850))
+    page.set_default_timeout(8000)
+    page.add_init_script(init+(ANDROID if android else ''))
     def serve(route):
         u=urlsplit(route.request.url)
         if u.hostname=='wind.test' and (u.path=='/' or u.path.startswith('/assets/')):
@@ -39,6 +47,10 @@ def check(browser):
         route.abort()
     page.route('**/*',serve);page.goto('https://wind.test')
     page.get_by_role('button',name='片库',exact=True).first.click()
+    return page
+
+def check(browser,android=False):
+    page=open_catalog(browser,android=android)
     def titles():return page.locator('article:visible button[aria-label^="播放 "]')
     def choose(group,label):page.get_by_role('group',name=group,exact=True).get_by_role('button',name=label,exact=True).click()
     def settled(count=80,check_peak=True):
@@ -86,10 +98,33 @@ def check(browser):
         assert not front&names()
         assert len(front|names())==90
         page.get_by_role('button',name='上一页',exact=True).click();settled()
-    print('PASS aggregate filters, all channels, combinations, sorting, previews, 80/80/9 overflow and restored queries')
+    print('Android' if android else 'Desktop', 'PASS aggregate filters, all channels, combinations, sorting, previews, 80/80/9 overflow and restored queries')
     page.close()
+
+def check_edges(browser):
+    fixtures=[('年份',f'{decade}年代','q.get(\'year\')||2026',str(1905+decade)) for decade in (90,80,70,60)]
+    fixtures += [('地区','其他',"q.get('area')||'大陆'","'巴西'"),
+                 ('语言','其他',"q.get('lang')||'国语'","'西班牙语'"),
+                 ('语言','无对白',"q.get('lang')||'国语'","'无对白'")]
+    for group,label,old,new in fixtures:
+        page=open_catalog(browser,INIT.replace(old,new))
+        titles=page.locator('article:visible button[aria-label^="播放 "]')
+        expect(titles).to_have_count(80)
+        page.get_by_role('group',name=group,exact=True).get_by_role('button',name=label,exact=True).click()
+        seen=set()
+        for count in (80,80,9):
+            expect(titles).to_have_count(count)
+            page.wait_for_function("!document.body.textContent.includes('正在从资源库深度检索')")
+            expect(titles).to_have_count(count)
+            names=set(titles.evaluate_all('a=>a.map(b=>b.getAttribute("aria-label"))'))
+            assert not seen&names,(group,label,'duplicate page')
+            seen|=names
+            if count!=9:page.get_by_role('button',name='下一页',exact=True).click()
+        assert len(seen)==169,(group,label,'lost overflow')
+        page.close()
+    print('PASS decades, other region/language and silent language preserve 80/80/9 pages')
 
 if __name__=='__main__':
     with sync_playwright() as pw:
         browser=pw.chromium.launch(channel='chrome',headless=True)
-        check(browser);browser.close()
+        check(browser);check(browser,android=True);check_edges(browser);browser.close()
