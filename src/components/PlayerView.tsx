@@ -900,17 +900,31 @@ export function PlayerView({
     showToast,
   ]);
 
-  const revealControls = () => {
+  const revealControls = useCallback(() => {
     setShowControls(true);
-    if (hideControlsTimerRef.current) {
+    if (hideControlsTimerRef.current !== null) {
       window.clearTimeout(hideControlsTimerRef.current);
+      hideControlsTimerRef.current = null;
     }
     if (isPlaying) {
       hideControlsTimerRef.current = window.setTimeout(() => {
+        hideControlsTimerRef.current = null;
         setShowControls(false);
-      }, 2800);
+      }, 3000);
     }
-  };
+  }, [isPlaying]);
+
+  // Start the idle timer even when playback begins without a pointer movement.
+  // Pausing and unmounting cancel the previous playback session's pending hide.
+  useEffect(() => {
+    revealControls();
+    return () => {
+      if (hideControlsTimerRef.current !== null) {
+        window.clearTimeout(hideControlsTimerRef.current);
+        hideControlsTimerRef.current = null;
+      }
+    };
+  }, [revealControls]);
 
   const handleSendDanmaku = (e: React.FormEvent) => {
     e.preventDefault();
@@ -1119,8 +1133,11 @@ export function PlayerView({
         <div className="flex min-w-0 flex-col">
           <div
             ref={containerRef}
-            onMouseMove={revealControls}
-            onMouseLeave={() => isPlaying && setShowControls(false)}
+            onPointerEnter={revealControls}
+            onPointerMove={revealControls}
+            onPointerLeave={revealControls}
+            onPointerDown={revealControls}
+            onKeyDown={revealControls}
             className={mini ? 'relative aspect-video w-full bg-black' :
               `relative aspect-video w-full ${dockWidth ? 'min-h-[220px] ' : ''}overflow-hidden rounded-2xl border border-hairline bg-black shadow-xl select-none`}
           >
@@ -1258,7 +1275,7 @@ export function PlayerView({
 
             {/* Control bar */}
             <div
-              className={`absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/55 to-transparent px-4 pb-3 pt-10 transition-opacity duration-200 ${dockWidth || showControls || !isPlaying ? 'opacity-100' : 'pointer-events-none opacity-0'
+              className={`absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/55 to-transparent px-4 pb-3 pt-10 transition-opacity duration-200 ${showControls || !isPlaying ? 'opacity-100' : 'pointer-events-none opacity-0'
                 }`}
             >
               {/* Seekbar */}

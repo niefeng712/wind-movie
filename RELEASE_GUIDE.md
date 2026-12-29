@@ -26,7 +26,13 @@
 
 1. 统一 package.json、Cargo.toml、tauri.conf.json 和源管理页的版本号。推送到 main 时自动构建 Windows 和 Android，无需预先创建标签。
 2. 需要手动触发时，在 Actions → Build and Release Multi-Platform → Run workflow 中选择 main。标签留空或填写与 package.json 一致的稳定版标签。仅在需要发布 Apple 平台时启用 `include_apple`。
-3. 发布前先由 GitHub Actions 运行播放、片库、文件导入导出和原生转发回归。所选平台构建成功且必需附件均已上传后，流程会生成 latest.json 并公开 Release。失败时检查 Actions 日志，保留草稿以便重试。v3.2.10 仅发布 Windows 和 Android。
+3. 发布前先由 GitHub Actions 运行播放、片库、文件导入导出和原生转发回归。所选平台构建成功且必需附件均已上传后，流程会生成 latest.json 并公开 Release。失败时检查 Actions 日志，保留草稿以便重试。v3.3.0 仅发布 Windows 和 Android。
+
+## v3.3.0 的播放器控制栏自动隐藏
+
+- 播放过程中，光标静止或离开视频画面 3 秒后，底部进度条及播放控制栏一起隐藏；光标进入或移动、触摸画面或使用画面内键盘操作时重新显示并计时。桌面常驻分栏、全屏和 Android 播放器使用相同逻辑。
+- 起播后自动开始计时，无需先移动光标；暂停时保留控制栏。暂停和关闭播放器清理旧计时器，恢复播放后重新计时。投屏入口随控制栏显示，移动光标即可操作。
+- 延续 v3.2.10 的每页最多 80 部筛选分页、右侧详情保留和选集换源布局。Android 沿用 v3.2.7 固定长期签名，发布包不包含个人添加的源。
 
 ## v3.2.10 的筛选分页、接口兼容与浏览区选集
 

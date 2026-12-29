@@ -71,6 +71,7 @@ async def exercise(browser, folder):
     assert await browsing.locator('video').count() == 0
     assert await browsing.get_by_role('button',name='投屏',exact=True).count() == 0
     await page.evaluate('window.original=document.querySelector("video")')
+    await page.locator('video').hover(force=True)
     await expect(left.get_by_role('slider',name='播放进度',exact=True)).to_be_visible()
     await left.get_by_role('combobox',name='倍速',exact=True).select_option('1.5')
     await page.wait_for_function("document.querySelector('video')?.currentTime>.2 && document.querySelector('video')?.readyState>=2")

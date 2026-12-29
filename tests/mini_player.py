@@ -123,6 +123,8 @@ def exercise(browser, size, folder):
     assert video.evaluate("el => el===original"), page.evaluate("videoEvents")
     t = page.evaluate("original.currentTime")
     page.wait_for_function("t => original.currentTime > t+0.4", arg=t)
+    if desktop:
+        video.hover(force=True)
     page.get_by_role("button", name="暂停" if desktop else "小窗暂停", exact=True).click()
     assert page.evaluate("original.paused")
     page.get_by_role("button", name="播放" if desktop else "小窗播放", exact=True).click()

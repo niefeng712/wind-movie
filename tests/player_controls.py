@@ -24,8 +24,12 @@ CONTROLS_PAINTED = """() => {
 
 
 async def assert_controls(page, visible):
-    await page.wait_for_function(
-        f'() => ({CONTROLS_PAINTED})() === {str(visible).lower()}', timeout=2500)
+    # CSS fades use the compositor clock, while the three-second timer is paused.
+    for _ in range(50):
+        if await page.evaluate(CONTROLS_PAINTED) == visible:
+            return
+        await asyncio.sleep(.05)
+    raise AssertionError(f'Expected controls to be {"shown" if visible else "hidden"}')
 
 
 async def check_idle_controls(page):
@@ -40,20 +44,20 @@ async def check_idle_controls(page):
     x, y = box['x'] + box['width']/2, box['y'] + box['height']/3
     await page.mouse.move(x, y)
     await assert_controls(page, True)
-    await page.clock.fast_forward(2400)
+    await page.clock.fast_forward(2900)
     await assert_controls(page, True)
     await page.mouse.move(x + 8, y)
-    await page.clock.fast_forward(2400)
+    await page.clock.fast_forward(2900)
     await assert_controls(page, True)
-    await page.clock.fast_forward(1000)
+    await page.clock.fast_forward(400)
     await assert_controls(page, False)
 
     # Leaving starts the same three-second grace period, rather than hiding immediately.
     await page.mouse.move(x, y)
     await page.mouse.move(0, 0)
-    await page.clock.fast_forward(2400)
+    await page.clock.fast_forward(2900)
     await assert_controls(page, True)
-    await page.clock.fast_forward(1000)
+    await page.clock.fast_forward(400)
     await assert_controls(page, False)
     await page.mouse.move(x, y)
     await assert_controls(page, True)

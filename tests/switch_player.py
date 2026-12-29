@@ -127,6 +127,8 @@ async def exercise(browser, folder, mobile):
     assert '/1/209/test.m3u8' in playlists and '/1/0/test.m3u8' not in playlists, playlists
     assert await page.evaluate('window.discoveryCount === 0')
     async def click(name):
+        if name in ('投屏', '投屏中'):
+            await page.locator('video').hover(force=True)
         await page.get_by_role('button', name=name, exact=True).click()
     await click('投屏')
     tv = page.get_by_role('button', name='模拟电视', exact=False)
