@@ -4,6 +4,7 @@ from urllib.parse import urlsplit
 from playwright.sync_api import sync_playwright, expect
 
 DIST=Path(__file__).resolve().parents[1]/'dist'
+FINISHED="!/(正在深度检索第|正在从资源库深度检索|正在汇总其余|正在加载分类|正在连接导入源)/.test(document.body.textContent)"
 INIT="""
 const types=['动作片','国产剧','国产动漫','大陆综艺','纪录片','短剧大全','体育赛事'];
 localStorage.wind_movie_sources_v1=JSON.stringify([0,1].map(i=>({id:'page'+i,name:'分页源'+i,
@@ -55,7 +56,7 @@ def check(browser,android=False):
     def choose(group,label):page.get_by_role('group',name=group,exact=True).get_by_role('button',name=label,exact=True).click()
     def settled(count=80,check_peak=True):
         expect(titles()).to_have_count(count)
-        page.wait_for_function("!document.body.textContent.includes('正在从资源库深度检索') && !document.body.textContent.includes('正在汇总其余')")
+        page.wait_for_function(FINISHED)
         expect(titles()).to_have_count(count)
         if check_peak:assert page.evaluate('peakCatalog')<=80,'Even partial previews must obey the page limit'
     def names():return set(titles().evaluate_all('a=>a.map(b=>b.getAttribute("aria-label"))'))
@@ -114,7 +115,7 @@ def check_edges(browser):
         seen=set()
         for count in (80,80,9):
             expect(titles).to_have_count(count)
-            page.wait_for_function("!document.body.textContent.includes('正在从资源库深度检索')")
+            page.wait_for_function(FINISHED)
             expect(titles).to_have_count(count)
             names=set(titles.evaluate_all('a=>a.map(b=>b.getAttribute("aria-label"))'))
             assert not seen&names,(group,label,'duplicate page')
@@ -133,7 +134,7 @@ def check_year246(browser):
     seen=set()
     for count in (80,80,80,6):
         expect(titles).to_have_count(count)
-        page.wait_for_function("!document.body.textContent.includes('正在从资源库深度检索')")
+        page.wait_for_function(FINISHED)
         expect(titles).to_have_count(count)
         names=set(titles.evaluate_all('a=>a.map(b=>b.getAttribute("aria-label"))'))
         assert not seen&names,'2026 year filter repeats a page'
