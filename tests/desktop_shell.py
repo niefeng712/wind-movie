@@ -55,6 +55,17 @@ async def exercise(browser, folder):
     await page.wait_for_function("document.querySelector('video')?.currentTime>1")
     await expect(browsing.get_by_label('选择数据源')).to_have_value('demo0')
     await expect(left.get_by_role('button',name='投屏',exact=True)).to_be_visible()
+    assert await left.get_by_role('region',name='片源切换',exact=True).count()==0
+    assert await left.get_by_role('heading',name='播放线路与选集',exact=True).count()==0
+    await browsing.locator('[aria-label="播放 美凤有约"]').first.evaluate('el=>el.parentElement.parentElement.click()')
+    detail=page.get_by_role('dialog',name='美凤有约 详情',exact=True)
+    await expect(detail.get_by_role('region',name='片源切换',exact=True)).to_be_visible()
+    await detail.get_by_role('button',name='片段1',exact=True).click()
+    await expect(left.get_by_text('片段1 · 暴风 · 线路',exact=True)).to_be_visible()
+    await expect(detail).to_be_visible()
+    await expect(detail.get_by_role('heading',name='播放线路与选集',exact=True)).to_be_visible()
+    await detail.get_by_role('button',name='关闭详情',exact=True).click()
+    await expect(detail).to_have_count(0)
     assert await browsing.locator('video').count() == 0
     assert await browsing.get_by_role('button',name='投屏',exact=True).count() == 0
     await page.evaluate('window.original=document.querySelector("video")')
@@ -89,7 +100,7 @@ async def exercise(browser, folder):
     assert await page.evaluate('dockCommands.every(Boolean)'),await page.evaluate('dockCommands')
     await page.reload()
     await expect(left.get_by_text('从右侧选择影片开始播放',exact=True)).to_be_visible()
-    print('PASS permanent desktop panes at startup, selection, stop and reload; controls and DLNA stay inside player')
+    print('PASS permanent desktop panes; source/episode controls only in persistent browser details; transport and DLNA inside player')
     await page.close()
 
 

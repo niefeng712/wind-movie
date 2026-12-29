@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import Hls from 'hls.js';
 import { DlnaPanel } from './DlnaPanel';
 import { supportsDlna } from '../services/dlna';
@@ -50,6 +51,7 @@ import type {
 interface PlayerViewProps {
   mini: boolean;
   dockWidth: number;
+  browserControlsHost?: HTMLElement | null;
   onRestore: () => void;
   onStop: () => void;
   item: MediaItem;
@@ -81,6 +83,7 @@ const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3];
 export function PlayerView({
   mini,
   dockWidth,
+  browserControlsHost,
   onRestore,
   onStop,
   item,
@@ -918,6 +921,90 @@ export function PlayerView({
     showToast('已发送当前时间点弹幕笔记');
   };
 
+  const selectionControls = !mini && (
+    <aside aria-label="播放选集控制" className="flex flex-col rounded-2xl border border-hairline bg-surface p-4">
+      <SourceSwitcher state={sourceChoices} onSelect={switchTo} sidebar={!isDesktopApp} speeds={speeds} />
+
+      <div className="flex items-center justify-between border-b border-hairline pb-3">
+        <h2 className="text-sm font-semibold text-ink">播放线路与选集</h2>
+        <button
+          type="button"
+          onClick={() => setSortAsc((v) => !v)}
+          className="inline-flex cursor-pointer items-center gap-1 text-xs text-ink-muted transition-colors hover:text-ink"
+        >
+          <ArrowUpDown className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>{sortAsc ? '正序' : '倒序'}</span>
+        </button>
+      </div>
+
+      {/* Line selector */}
+      <div className="mt-3 flex flex-col gap-1.5">
+        {item.lines.map((line) => {
+          const active = line.id === activeLine?.id;
+          return (
+            <button
+              key={line.id}
+              type="button"
+              onClick={() => {
+                if (active) return;
+                const selection = resolveSwitchSourceEpisode([line], episodeName);
+                if (!selection) return showToast('该线路未匹配到当前集或本期，已保留原线路');
+                switchTo(item, selection);
+              }}
+              className={`flex cursor-pointer items-center justify-between rounded-lg border px-3 py-2 text-left text-xs font-medium transition-colors ${active
+                ? 'border-accent bg-accent/10 text-accent'
+                : 'border-hairline bg-canvas text-ink-muted hover:text-ink'
+                }`}
+            >
+              <span className="truncate">{line.name}</span>
+              <span className="ml-2 shrink-0 font-mono text-[11px] uppercase opacity-75">
+                {line.format}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Episodes list */}
+      <div className="mt-4 flex-1 overflow-y-auto pr-1" style={{ maxHeight: 420 }}>
+        <div className={isDesktopApp ? "grid grid-cols-2 gap-1.5 sm:grid-cols-3" : "grid grid-cols-1 gap-1.5"}>
+          {sortedEpisodes.map((ep) => {
+            const active = ep.id === activeEpisode?.id;
+            return (
+              <button
+                key={ep.id}
+                type="button"
+                onClick={() => {
+                  persistProgress();
+                  setEpisodeId(ep.id);
+                }}
+                className={`flex cursor-pointer items-center justify-between rounded-lg border px-3 py-2.5 text-left text-xs transition-colors ${active
+                  ? 'border-accent bg-accent text-accent-ink font-semibold'
+                  : 'border-hairline bg-canvas text-ink hover:bg-surface-hover'
+                  }`}
+              >
+                <span className="truncate">{ep.name}</span>
+                {ep.durationHint && (
+                  <span
+                    className={`ml-2 shrink-0 font-mono text-[11px] tabular-nums ${active ? 'text-accent-ink/80' : 'text-ink-subtle'
+                      }`}
+                  >
+                    {ep.durationHint}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Note count hint */}
+      <div className="mt-4 border-t border-hairline pt-3 text-xs text-ink-muted tabular-nums">
+        本集本地弹幕笔记：{episodeDanmaku.length} 条
+      </div>
+    </aside>
+  );
+
   const objectFitClass =
     aspectRatio === 'cover'
       ? 'object-cover'
@@ -1518,88 +1605,8 @@ export function PlayerView({
           </>}
         </div>
 
-        {/* Right Sidebar: Multi-Source Switcher, Lines & Episodes */}
-        {!mini && <aside className="flex flex-col rounded-2xl border border-hairline bg-surface p-4">
-          <SourceSwitcher state={sourceChoices} onSelect={switchTo} sidebar speeds={speeds} />
-
-          <div className="flex items-center justify-between border-b border-hairline pb-3">
-            <h2 className="text-sm font-semibold text-ink">播放线路与选集</h2>
-            <button
-              type="button"
-              onClick={() => setSortAsc((v) => !v)}
-              className="inline-flex cursor-pointer items-center gap-1 text-xs text-ink-muted transition-colors hover:text-ink"
-            >
-              <ArrowUpDown className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>{sortAsc ? '正序' : '倒序'}</span>
-            </button>
-          </div>
-
-          {/* Line selector */}
-          <div className="mt-3 flex flex-col gap-1.5">
-            {item.lines.map((line) => {
-              const active = line.id === activeLine?.id;
-              return (
-                <button
-                  key={line.id}
-                  type="button"
-                  onClick={() => {
-                    if (active) return;
-                    const selection = resolveSwitchSourceEpisode([line], episodeName);
-                    if (!selection) return showToast('该线路未匹配到当前集或本期，已保留原线路');
-                    switchTo(item, selection);
-                  }}
-                  className={`flex cursor-pointer items-center justify-between rounded-lg border px-3 py-2 text-left text-xs font-medium transition-colors ${active
-                    ? 'border-accent bg-accent/10 text-accent'
-                    : 'border-hairline bg-canvas text-ink-muted hover:text-ink'
-                    }`}
-                >
-                  <span className="truncate">{line.name}</span>
-                  <span className="ml-2 shrink-0 font-mono text-[11px] uppercase opacity-75">
-                    {line.format}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Episodes list */}
-          <div className="mt-4 flex-1 overflow-y-auto pr-1" style={{ maxHeight: 420 }}>
-            <div className="grid grid-cols-1 gap-1.5">
-              {sortedEpisodes.map((ep) => {
-                const active = ep.id === activeEpisode?.id;
-                return (
-                  <button
-                    key={ep.id}
-                    type="button"
-                    onClick={() => {
-                      persistProgress();
-                      setEpisodeId(ep.id);
-                    }}
-                    className={`flex cursor-pointer items-center justify-between rounded-lg border px-3 py-2.5 text-left text-xs transition-colors ${active
-                      ? 'border-accent bg-accent text-accent-ink font-semibold'
-                      : 'border-hairline bg-canvas text-ink hover:bg-surface-hover'
-                      }`}
-                  >
-                    <span className="truncate">{ep.name}</span>
-                    {ep.durationHint && (
-                      <span
-                        className={`ml-2 shrink-0 font-mono text-[11px] tabular-nums ${active ? 'text-accent-ink/80' : 'text-ink-subtle'
-                          }`}
-                      >
-                        {ep.durationHint}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Note count hint */}
-          <div className="mt-4 border-t border-hairline pt-3 text-xs text-ink-muted tabular-nums">
-            本集本地弹幕笔记：{episodeDanmaku.length} 条
-          </div>
-        </aside>}
+        {!isDesktopApp && selectionControls}
+        {isDesktopApp && browserControlsHost && createPortal(selectionControls, browserControlsHost)}
       </div>
     </div>
   );

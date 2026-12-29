@@ -1,7 +1,7 @@
 name: Playback verification
 on:
   push:
-    branches: [fix/playback-328, fix/player-shell-329, fix/catalog-pagination-330]
+    branches: [fix/playback-328, fix/player-shell-329, fix/catalog-pagination-330, fix/player-detail-3210]
   workflow_call:
   workflow_dispatch:
 permissions:

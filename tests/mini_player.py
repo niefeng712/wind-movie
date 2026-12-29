@@ -140,6 +140,12 @@ def exercise(browser, size, folder):
     page.locator('[aria-label="播放 Demo2"]').first.evaluate("el=>el.parentElement.parentElement.click()")
     detail.get_by_text("立即播放").first.click()
     page.wait_for_function("original.paused && document.querySelector('video')!==original && document.querySelector('video')?.currentTime>0.4")
+    if desktop:
+        assert detail.is_visible(), 'Desktop playback must keep details open until explicitly closed'
+        detail.get_by_role('button',name='关闭详情',exact=True).click()
+        assert detail.count()==0
+    else:
+        assert detail.count()==0, 'Mobile playback retains the existing detail close behavior'
     assert page.get_by_role('button', name='停止播放' if desktop else '还原播放器', exact=True).is_visible(), 'Replacing a film must keep browsing open'
     assert abs(browser_area.evaluate('el=>el.scrollTop') - before) < 4
     page.keyboard.press("Control+k")

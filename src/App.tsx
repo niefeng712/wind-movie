@@ -90,7 +90,9 @@ export default function App() {
   // Overlay states
   const [searchOpen, setSearchOpen] = useState(false);
   const [detailItem, setDetailItem] = useState<MediaItem | null>(null);
+  const [detailControlsHost, setDetailControlsHost] = useState<HTMLDivElement | null>(null);
   const [playback, setPlayback] = useState<ActivePlayback | null>(null);
+  const detailPlaybackActive = Boolean(desktop && detailItem && detailItem.id === playback?.item.id);
   const mini = Boolean(!desktop && playback && (view !== 'player' || searchOpen || detailItem));
   const dock = usePlayerDock(desktop);
   const browserRef = useRef<HTMLDivElement>(null);
@@ -226,7 +228,7 @@ export default function App() {
       if (view !== 'player') {
         setPreviousView(view);
       }
-      setDetailItem(null);
+      if (!desktop) setDetailItem(null);
       setSearchOpen(false);
       setPlayback({
         item,
@@ -247,11 +249,12 @@ export default function App() {
 
   const handleSwitchSourceItem = useCallback(
     (item: MediaItem, selection: EpisodeSelection, resumeTime: number, handoff?: PlaybackHandoff) => {
+      if (desktop) setDetailItem(current => current?.id === playback?.item.id ? item : current);
       setPlayback({ item, ...selection, resumeTime,
         failedSourceIds: handoff?.automatic ? handoff.failedSourceIds : [], preferences: handoff,
       });
     },
-    []
+    [desktop, playback?.item.id]
   );
 
   const handleSaveHistory = useCallback((entry: WatchHistoryItem) => {
@@ -365,6 +368,7 @@ export default function App() {
       key={JSON.stringify([playback.item.id, playback.lineId, playback.episodeId])}
       mini={mini}
       dockWidth={dock.width}
+      browserControlsHost={detailPlaybackActive ? detailControlsHost : null}
       onRestore={() => {
         setSearchOpen(false);
         if (view !== 'player') setPreviousView(view);
@@ -777,6 +781,8 @@ export default function App() {
 
       <DetailModal
         item={detailItem}
+        playbackControlsActive={detailPlaybackActive}
+        onPlaybackControlsHost={setDetailControlsHost}
         sources={browsingSources}
         historyEntry={detailItem ? historyMap.get(detailItem.id) : undefined}
         bookmarkStatus={detailItem ? bookmarkMap.get(detailItem.id)?.status : undefined}

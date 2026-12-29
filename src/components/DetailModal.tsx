@@ -18,6 +18,8 @@ import type {
 
 interface DetailModalProps {
   item: MediaItem | null;
+  playbackControlsActive?: boolean;
+  onPlaybackControlsHost?: (host: HTMLDivElement | null) => void;
   sources: VodSource[];
   historyEntry?: WatchHistoryItem;
   bookmarkStatus?: BookmarkStatus;
@@ -37,6 +39,8 @@ const BOOKMARK_OPTIONS: { value: BookmarkStatus; label: string }[] = [
 
 export function DetailModal({
   item,
+  playbackControlsActive = false,
+  onPlaybackControlsHost,
   sources,
   historyEntry,
   bookmarkStatus,
@@ -49,7 +53,7 @@ export function DetailModal({
 }: DetailModalProps) {
   const [selectedLineId, setSelectedLineId] = useState('');
   const [imgFailed, setImgFailed] = useState(false);
-  const sourceChoices = useSourceChoices(item, sources);
+  const sourceChoices = useSourceChoices(playbackControlsActive ? null : item, sources);
 
   useEffect(() => {
     if (item) {
@@ -211,53 +215,59 @@ export function DetailModal({
           </div>
         </div>
 
-        <SourceSwitcher state={sourceChoices} onSelect={onSwitchSourceItem} />
+        {playbackControlsActive ? (
+          <div ref={onPlaybackControlsHost} />
+        ) : (
+          <>
+            <SourceSwitcher state={sourceChoices} onSelect={onSwitchSourceItem} />
 
-        {/* Lines & Episodes */}
-        {item.lines.length > 0 && activeLine && (
-          <div className="border-t border-hairline px-6 py-5 sm:px-8">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <h3 className="text-sm font-semibold text-ink">选择线路与剧集</h3>
-              <div className="flex flex-wrap items-center gap-1 rounded-lg border border-hairline bg-canvas p-1">
-                {item.lines.map((line) => (
-                  <button
-                    key={line.id}
-                    type="button"
-                    onClick={() => setSelectedLineId(line.id)}
-                    className={`cursor-pointer whitespace-nowrap rounded-md px-3 py-1 text-xs font-medium transition-colors ${
-                      line.id === activeLine.id
-                        ? 'bg-surface text-ink shadow-xs'
-                        : 'text-ink-muted hover:text-ink'
-                    }`}
-                  >
-                    {line.name}
-                  </button>
-                ))}
+            {/* Lines & Episodes */}
+            {item.lines.length > 0 && activeLine && (
+              <div className="border-t border-hairline px-6 py-5 sm:px-8">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <h3 className="text-sm font-semibold text-ink">选择线路与剧集</h3>
+                  <div className="flex flex-wrap items-center gap-1 rounded-lg border border-hairline bg-canvas p-1">
+                    {item.lines.map((line) => (
+                      <button
+                        key={line.id}
+                        type="button"
+                        onClick={() => setSelectedLineId(line.id)}
+                        className={`cursor-pointer whitespace-nowrap rounded-md px-3 py-1 text-xs font-medium transition-colors ${
+                          line.id === activeLine.id
+                            ? 'bg-surface text-ink shadow-xs'
+                            : 'text-ink-muted hover:text-ink'
+                        }`}
+                      >
+                        {line.name}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-4">
+                  {activeLine.episodes.map((ep) => {
+                    const isLast = historyEntry?.episodeId === ep.id;
+                    return (
+                      <button
+                        key={ep.id}
+                        type="button"
+                        onClick={() => onPlay(item, activeLine.id, ep.id)}
+                        className={`cursor-pointer truncate rounded-lg border px-3 py-2 text-left text-xs font-medium transition-colors ${
+                          isLast
+                            ? 'border-accent bg-accent/10 text-accent'
+                            : 'border-hairline bg-canvas text-ink hover:border-ink-subtle hover:bg-surface-hover'
+                        }`}
+                      >
+                        {ep.name}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-            </div>
+            )}
 
-            <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-4">
-              {activeLine.episodes.map((ep) => {
-                const isLast = historyEntry?.episodeId === ep.id;
-                return (
-                  <button
-                    key={ep.id}
-                    type="button"
-                    onClick={() => onPlay(item, activeLine.id, ep.id)}
-                    className={`cursor-pointer truncate rounded-lg border px-3 py-2 text-left text-xs font-medium transition-colors ${
-                      isLast
-                        ? 'border-accent bg-accent/10 text-accent'
-                        : 'border-hairline bg-canvas text-ink hover:border-ink-subtle hover:bg-surface-hover'
-                    }`}
-                  >
-                    {ep.name}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+          </>
         )}
-
         {/* Per-title skip intro/outro */}
         <div className="border-t border-hairline px-6 py-4 sm:px-8">
           <div className="flex flex-wrap items-center gap-6 text-xs text-ink-muted">
