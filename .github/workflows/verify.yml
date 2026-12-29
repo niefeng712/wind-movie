@@ -25,9 +25,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install playwright pyyaml
+      - run: pip install playwright pyyaml imageio-ffmpeg==0.6.0
       - run: command -v google-chrome >/dev/null || python -m playwright install --with-deps chrome
-      - run: command -v ffmpeg >/dev/null || (sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 update -qq && sudo apt-get install -y ffmpeg)
+      - run: echo "FFMPEG_BINARY=$(python -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')" >> "$GITHUB_ENV"
       - run: python tests/release_gate.py
       - run: python tests/android_signing.py
       - run: python tests/switch_player.py

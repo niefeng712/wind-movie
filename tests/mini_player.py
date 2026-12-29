@@ -1,5 +1,6 @@
 """Run after npm run build with Python Playwright, Chrome and ffmpeg. No external media."""
 import subprocess
+import os
 import tempfile
 import time
 from pathlib import Path
@@ -83,6 +84,8 @@ def exercise(browser, size, folder):
     page.locator('[aria-label="播放 Demo2"]').first.evaluate("el=>el.parentElement.parentElement.click()")
     detail = page.locator('[aria-label="Demo2 详情"]')
     detail.wait_for()
+    if desktop:
+        assert detail.bounding_box()['x'] >= 320, 'Film details must stay in the browser area'
     assert page.evaluate("""() => {
       const r=original.getBoundingClientRect();
       return original === document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
@@ -125,7 +128,7 @@ def exercise(browser, size, folder):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp, sync_playwright() as pw:
         folder = Path(temp)
-        subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24",
+        subprocess.run([os.environ.get('FFMPEG_BINARY', 'ffmpeg'), "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24",
                         "-t", "40", "-c:v", "libx264", "-preset", "ultrafast", "-g", "48", "-hls_time", "2",
                         "-hls_list_size", "0", str(folder/"test.m3u8")], check=True)
         browser = pw.chromium.launch(channel="chrome", headless=True, args=["--autoplay-policy=no-user-gesture-required"])

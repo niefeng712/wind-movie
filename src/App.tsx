@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { ArrowRight, Play } from 'lucide-react';
 import { CatalogView } from './components/CatalogView';
 import { DetailModal } from './components/DetailModal';
@@ -360,7 +360,7 @@ export default function App() {
 
   return (
     <div ref={browserRef} aria-label="浏览区域" className="h-dvh overflow-auto bg-canvas text-ink"
-      style={dock.width ? { marginLeft: dock.width, width: `calc(100% - ${dock.width}px)` } : undefined}>
+      style={{ '--player-dock-width': `${dock.width}px`, ...(dock.width ? { marginLeft: dock.width, width: `calc(100% - ${dock.width}px)` } : {}) } as CSSProperties}>
     <div className="flex min-h-full flex-col" style={dock.width ? { minWidth: dock.browserWidth } : undefined}>
       <Navbar
         activeView={view}

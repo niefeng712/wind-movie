@@ -75,6 +75,7 @@ export function DetailModal({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+      style={{ left: 'var(--player-dock-width, 0px)' }}
       role="dialog"
       aria-modal="true"
       aria-label={`${item.title} 详情`}

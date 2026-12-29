@@ -341,9 +341,13 @@ export function PlayerView({
   const [speeds, setSpeeds] = useState<Record<string, SpeedReading>>({});
   const measured = useRef(new Map<string, SpeedReading>());
   const sampleRequests = JSON.stringify(sourceChoices.choices.flatMap(choice => {
+    if (choice.current) {
+      const native = !isDesktopApp && preferNativeHls(packagedApp, videoRef.current?.canPlayType('application/vnd.apple.mpegurl') ?? '');
+      return native && activeEpisode?.url ? [{ id: choice.sourceId, url: activeEpisode.url }] : [];
+    }
     const line = choice.item?.lines.find(row => row.id === choice.selection?.lineId);
     const episode = line?.episodes.find(row => row.id === choice.selection?.episodeId);
-    if (choice.current || !episode?.url) return [];
+    if (!episode?.url) return [];
     const mode = sources.find(source => source.id === choice.sourceId)?.playbackRoute;
     const url = isDesktopApp ? clientMediaUrl(episode.url, line?.format === 'hls' || /\.m3u8(?:[?#]|$)/i.test(episode.url), localMediaProxyBase, mode) : episode.url;
     return url ? [{ id: choice.sourceId, url }] : [];

@@ -1,5 +1,6 @@
 """Offline playback integration test after npm run build. Requires Chrome, Playwright and ffmpeg."""
 import asyncio
+import os
 import subprocess
 import tempfile
 import time
@@ -90,10 +91,12 @@ async def exercise(browser, folder, mobile):
         if path == '/' or path.startswith('/assets/'):
             return await route.fulfill(path=DIST / (path.strip('/') or 'index.html'))
         if path.endswith('m3u8'):
-            playlists.append(path)
+            if route.request.headers.get('range') != 'bytes=0-262143':
+                playlists.append(path)
             return await route.fulfill(path=folder/'test.m3u8', content_type='application/vnd.apple.mpegurl')
         if path.endswith('.ts'):
-            requests.append((path, time.monotonic()))
+            if route.request.headers.get('range') != 'bytes=0-262143':
+                requests.append((path, time.monotonic()))
             await asyncio.sleep(.45)
             return await route.fulfill(path=folder/Path(path).name, content_type='video/mp2t')
         return await route.abort()
@@ -168,10 +171,12 @@ async def transient_segment_error(browser, folder):
         if path == '/' or path.startswith('/assets/'):
             return await route.fulfill(path=DIST / (path.strip('/') or 'index.html'))
         if path.endswith('m3u8'):
-            lists.append(path)
+            if route.request.headers.get('range') != 'bytes=0-262143':
+                lists.append(path)
             return await route.fulfill(path=folder/'test.m3u8', content_type='application/vnd.apple.mpegurl')
         if path.endswith('.ts'):
-            requests.append(path)
+            if route.request.headers.get('range') != 'bytes=0-262143':
+                requests.append(path)
             if path.endswith('/test0.ts') and requests.count(path) == 1:
                 return await route.fulfill(status=502, body='Bad Gateway')
             return await route.fulfill(path=folder/Path(path).name, content_type='video/mp2t')
@@ -245,7 +250,8 @@ async def automatic_failover(browser, folder):
             return await route.fulfill(path=DIST / (path.strip('/') or 'index.html'))
         source = path.split('/')[1]
         if path.endswith('m3u8'):
-            lists.append(path)
+            if route.request.headers.get('range') != 'bytes=0-262143':
+                lists.append(path)
             if source in failures:
                 return await route.fulfill(status=502, body='temporary failure')
             return await route.fulfill(path=folder/'test.m3u8', content_type='application/vnd.apple.mpegurl')
@@ -292,7 +298,7 @@ async def main():
     with tempfile.TemporaryDirectory() as temp:
         async with async_playwright() as pw:
             folder = Path(temp)
-            subprocess.run(['ffmpeg', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=24',
+            subprocess.run([os.environ.get('FFMPEG_BINARY', 'ffmpeg'), '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=24',
                             '-t', '40', '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '48', '-hls_time', '2',
                             '-hls_list_size', '0', str(folder/'test.m3u8')], check=True)
             browser = await pw.chromium.launch(channel='chrome', headless=True, args=['--autoplay-policy=no-user-gesture-required'])

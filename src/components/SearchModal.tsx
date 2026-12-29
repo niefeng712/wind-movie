@@ -75,6 +75,7 @@ export function SearchModal({
   return (
     <div
       className="fixed inset-0 z-50 flex items-start justify-center bg-black/75 px-4 pt-16 pb-8 backdrop-blur-sm sm:pt-24"
+      style={{ left: 'var(--player-dock-width, 0px)' }}
       role="dialog"
       aria-modal="true"
       aria-label="多源聚合搜索"
