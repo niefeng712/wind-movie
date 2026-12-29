@@ -326,7 +326,8 @@ export function PlayerView({
       !failures.includes(row.sourceId));
     if (!next?.item || !next.selection) return;
     automaticSwitch.current = recoveryKey;
-    const time = videoRef.current?.currentTime || currentTime || initialResumeTime || 0;
+    const time = videoRef.current?.currentTime || currentTime ||
+      (initialEpisodeId === activeEpisode?.id ? initialResumeTime : 0) || 0;
     persistProgress(time, videoRef.current?.duration ?? duration);
     onSwitchSourceItem(next.item, next.selection, time, handoff(true));
   }, [streamError, casting, recoveryKey, sourceChoices.choices, failedSourceIds, currentTime, initialResumeTime]);
@@ -389,7 +390,7 @@ export function PlayerView({
       }
       if (video.currentTime > lastTime + .05) { lastTime = video.currentTime; lastProgress = performance.now(); }
       if (performance.now() - lastProgress > 30000) {
-        setStreamError('播放长时间无进展，正在寻找可用的同集片源。');
+        setStreamError('播放长时间无进展，请重试或切换片源。');
         setIsBuffering(false);
       }
     }, 1000);
@@ -421,8 +422,8 @@ export function PlayerView({
           ? initialResumeTime
           : skipConfig.introSeconds || settings.defaultSkipIntro || 0;
 
-      if (target > 0 && Number.isFinite(video.duration) && target < video.duration - 10) {
-        video.currentTime = target;
+      if (target > 0 && Number.isFinite(video.duration) && video.duration > .25) {
+        video.currentTime = Math.min(target, video.duration - .25);
         if (initialResumeTime && initialEpisodeId === activeEpisode?.id && initialResumeTime > 5) {
           showToast(`已续播至 ${formatTime(target)}`);
         } else if (target > 0) {
@@ -484,6 +485,7 @@ export function PlayerView({
       const hls = new Hls({
         enableWorker: true,
         progressive: true,
+        startPosition: initialEpisodeId === activeEpisode?.id ? initialResumeTime ?? -1 : -1,
         ...(packagedApp ? { fLoader: prefetch.FragmentLoader } : {}),
         lowLatencyMode: false,
         backBufferLength: 30,

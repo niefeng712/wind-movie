@@ -53,6 +53,8 @@ class ReleaseGate(unittest.TestCase):
                     self.render(files - {missing}, tag, include_apple=True)
 
     def test_required_jobs_before_publication(self):
+        self.assertEqual(JOBS['verify']['uses'], './.github/workflows/verify.yml')
+        self.assertIn('verify', JOBS['prepare-release']['needs'])
         gate = JOBS['publish-update-manifest']
         self.assertTrue({'build-windows', 'build-macos', 'build-ios', 'build-android'} <= set(gate['needs']))
         self.assertNotIn('always()', gate.get('if', ''))

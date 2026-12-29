@@ -844,6 +844,66 @@ mod media_tests {
         assert_eq!(&first[i + 4 + 1024..], &[0x48; 1024]);
     }
     #[test]
+    fn truncated_chunked_response_never_gets_a_success_terminator() {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = format!("http://{}/segment.ts", upstream.local_addr().unwrap());
+        let source = std::thread::spawn(move || {
+            let (mut socket, _) = upstream.accept().unwrap();
+            read_request_head(&mut socket).unwrap();
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nTransfer-Encoding: chunked\r\n\r\na\r\n0123456789\r\n").unwrap();
+            // EOF without the upstream's final zero chunk is a body error.
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let relay = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            handle_media_connection(socket, format!("http://{address}"));
+        });
+        let mut player = TcpStream::connect(address).unwrap();
+        player.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(player, "GET /media?route=direct&url={} HTTP/1.1\r\nHost: localhost\r\n\r\n", percent_encode(&target)).unwrap();
+        let mut body = String::new();
+        player.read_to_string(&mut body).unwrap();
+        source.join().unwrap(); relay.join().unwrap();
+        assert!(body.contains("Transfer-Encoding: chunked"));
+        assert!(body.ends_with("a\r\n0123456789\r\n"));
+        assert!(!body.ends_with("0\r\n\r\n"));
+        assert_eq!(body.matches("HTTP/1.1").count(), 1);
+    }
+
+    #[test]
+    fn closing_player_cancels_a_pending_body() {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = format!("http://{}/segment.ts", upstream.local_addr().unwrap());
+        let source = std::thread::spawn(move || {
+            let (mut socket, _) = upstream.accept().unwrap();
+            read_request_head(&mut socket).unwrap();
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n0123456789").unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut byte = [0];
+            // The origin sees the abandoned request close, rather than waiting
+            // for the full media timeout or continuing a background download.
+            matches!(socket.read(&mut byte), Ok(0) | Err(_))
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (done, result) = std::sync::mpsc::channel();
+        let relay = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            handle_media_connection(socket, format!("http://{address}"));
+            let _ = done.send(());
+        });
+        let mut player = TcpStream::connect(address).unwrap();
+        player.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        write!(player, "GET /media?route=direct&url={} HTTP/1.1\r\nHost: localhost\r\n\r\n", percent_encode(&target)).unwrap();
+        let mut data = [0; 4096];
+        assert!(player.read(&mut data).unwrap() > 0);
+        drop(player);
+        let cancelled = result.recv_timeout(Duration::from_secs(2)).is_ok();
+        relay.join().unwrap(); source.join().unwrap();
+        assert!(cancelled, "An abandoned video request must stop promptly");
+    }
+    #[test]
     fn feed_accepts_xml_without_accepting_html_pages() {
         for text in ["\u{feff} <?xml version=\"1.0\"?><rss/>", "<rss><list/></rss>",
                      "<sources/>", "<sites/>", "{\"list\":[]}", "#EXTM3U"] {
