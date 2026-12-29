@@ -37,7 +37,13 @@ def signer(sdk):
 def check_identity(report, badging, version):
     fingerprints = re.findall(r'^Signer #\d+ certificate SHA-256 digest: ([0-9a-fA-F]+)\s*$', report, re.M)
     if [s.lower() for s in fingerprints] != [CERT_SHA256]:
-        raise SystemExit('Android signing certificate mismatch or multiple signers. Upload blocked.')
+        # Certificate digests and signer counts are public. Keep this diagnostic
+        # independent of keystore paths, passwords and private key material.
+        observed = '\n'.join(line for line in report.splitlines()
+                             if 'certificate SHA-256 digest:' in line or line.startswith('Number of signers:'))
+        raise SystemExit('Android signing certificate mismatch or multiple signers. Upload blocked.\n'
+                         f'Expected SHA-256: {CERT_SHA256}\n'
+                         f'Reported: {observed or "No supported signer certificate line"}')
     if 'Verified using v2 scheme (APK Signature Scheme v2): true' not in report:
         raise SystemExit('APK Signature Scheme v2 verification required')
     if not re.fullmatch(r'\d+\.\d+\.\d+', version):
