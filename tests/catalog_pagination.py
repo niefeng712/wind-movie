@@ -85,6 +85,7 @@ def check(browser):
         page.get_by_role('button',name='下一页',exact=True).click();settled(10)
         assert not front&names()
         assert len(front|names())==90
+        page.get_by_role('button',name='上一页',exact=True).click();settled()
     print('PASS aggregate filters, all channels, combinations, sorting, previews, 80/80/9 overflow and restored queries')
     page.close()
 
