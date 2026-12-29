@@ -186,8 +186,8 @@ export function isTauriRuntime(): boolean {
   return Boolean(
     w.__TAURI_INTERNALS__ ||
     w.__TAURI__ ||
-    window.location.protocol === 'tauri:' ||
-    window.location.hostname === 'tauri.localhost'
+    window.location?.protocol === 'tauri:' ||
+    window.location?.hostname === 'tauri.localhost'
   );
 }
 
