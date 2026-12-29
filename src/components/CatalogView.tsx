@@ -29,6 +29,7 @@ import {
   type AggregatedCatalogResult,
   type FailedSourceInfo,
   type SourceTotalBreakdown,
+  type ScanCatalogResult,
 } from '../services/vodAdapter';
 import type { MediaItem, VodSource, WatchHistoryItem } from '../types/movie';
 import { PosterCard } from './PosterCard';
@@ -92,6 +93,12 @@ interface QueryCacheSnapshot {
   nextScanPage: number;
   scannedPages: number;
   scanExhausted: boolean;
+  filtered: {
+    buffer: MediaItem[];
+    seenIds: Set<string>;
+    seenKeys: Set<string>;
+    result: ScanCatalogResult | null;
+  };
   aggregate: {
     buffer: MediaItem[];
     seen: Set<string>;
@@ -271,6 +278,9 @@ export function CatalogView({
   const deepSeenIdsRef = useRef<Set<string>>(new Set());
   const deepNextScanPageRef = useRef(1);
   const deepExhaustedRef = useRef(false);
+  const deepBufferRef = useRef<MediaItem[]>([]);
+  const deepSeenKeysRef = useRef<Set<string>>(new Set());
+  const deepResultRef = useRef<ScanCatalogResult | null>(null);
 
   // Overflow buffer for aggregated pages so cross-source deduping never leaves short pages (e.g. 66/79 instead of 80)
   const aggBufferRef = useRef<MediaItem[]>([]);
@@ -372,7 +382,7 @@ export function CatalogView({
     ]
   );
 
-  const aggTargetPageSize = macCmsSources.length >= 2 ? 80 : 40;
+  const aggTargetPageSize = 80;
 
   const fetchStandardPage = async (
     targetPage: number,
@@ -425,7 +435,8 @@ export function CatalogView({
       items: MediaItem[],
       meta?: { total: number; pageCount: number; sourceTotals: SourceTotalBreakdown[] }
     ) => void,
-    onPartialResult?: (partial: AggregatedCatalogResult) => void
+    onPartialResult?: (partial: AggregatedCatalogResult) => void,
+    background = false
   ) => {
     const isSequentialNext = targetPage === aggHighestEmittedPageRef.current + 1;
 
@@ -455,9 +466,10 @@ export function CatalogView({
     while (
       workingBuffer.length < aggTargetPageSize &&
       !exhausted &&
-      rounds < MAX_AGG_FILL_ROUNDS
+      rounds < (isHomeAggregate ? MAX_AGG_FILL_ROUNDS : 1)
     ) {
       if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+
       let res: Awaited<ReturnType<typeof fetchStandardPage>>;
       try {
         res = await fetchStandardPage(
@@ -477,6 +489,10 @@ export function CatalogView({
         throw err;
       }
       if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+
+      if (background && !isHomeAggregate && res.failedSources?.length) {
+        throw new Error('分类尚未完整加载');
+      }
 
       fetchedAny = true;
       rounds += 1;
@@ -524,7 +540,7 @@ export function CatalogView({
 
       const beforeLen = workingBuffer.length;
       filteredBatch.forEach((item) => {
-        const key = getMediaDedupeKey(item);
+        const key = isHomeAggregate ? getMediaDedupeKey(item) : item.id;
         if (!workingSeen.has(key)) {
           workingSeen.add(key);
           workingBuffer.push(item);
@@ -564,6 +580,62 @@ export function CatalogView({
       matchedGenreByTypeId: matchedGenre,
       fetchedAny,
     };
+  };
+
+  // A scan round can return many categories and sources at once. Keep every
+  // overflow item for later logical pages instead of displaying or dropping it.
+  const fetchBufferedFilteredPage = async (
+    targetPage: number,
+    signal: AbortSignal,
+    maxRounds: number,
+    onProgress?: (info: { items: MediaItem[]; scannedPages: number }) => void
+  ): Promise<ScanCatalogResult> => {
+    const buffer = [...deepBufferRef.current];
+    const seenIds = new Set(deepSeenIdsRef.current);
+    const seenKeys = new Set(deepSeenKeysRef.current);
+    let result = deepResultRef.current;
+    if (buffer.length < aggTargetPageSize && !deepExhaustedRef.current) {
+      const scanned = result?.scannedPages ?? 0;
+      const next = await scanCatalogWithFilters(
+        activeSourcesForQuery, { channel, genre, region, year, language },
+        {
+          startPage: deepNextScanPageRef.current,
+          explicitTypeId: !isHomeAggregate && remoteTypeId ? remoteTypeId : undefined,
+          targetCount: aggTargetPageSize - buffer.length,
+          maxRounds,
+          existingIds: seenIds,
+          signal,
+          onProgress: info => {
+            if (signal.aborted) return;
+            const preview = [...buffer];
+            const keys = new Set(seenKeys);
+            for (const item of info.items) {
+              const key = isHomeAggregate ? getMediaDedupeKey(item) : item.id;
+              if (!keys.has(key)) { keys.add(key); preview.push(item); }
+            }
+            onProgress?.({ items: preview.slice(0, aggTargetPageSize), scannedPages: scanned + info.scannedPages });
+          },
+        }
+      );
+      signal.throwIfAborted();
+      for (const item of next.items) {
+        seenIds.add(item.id);
+        const key = isHomeAggregate ? getMediaDedupeKey(item) : item.id;
+        if (!seenKeys.has(key)) { seenKeys.add(key); buffer.push(item); }
+      }
+      result = { ...next, scannedPages: scanned + next.scannedPages };
+    }
+    signal.throwIfAborted();
+    if (!result) throw new Error('筛选结果不可用，请重试');
+    const items = buffer.slice(0, aggTargetPageSize);
+    const overflow = buffer.slice(aggTargetPageSize);
+    deepBufferRef.current = overflow;
+    deepSeenIdsRef.current = seenIds;
+    deepSeenKeysRef.current = seenKeys;
+    deepNextScanPageRef.current = result.nextPage;
+    deepExhaustedRef.current = result.exhausted;
+    deepResultRef.current = result;
+    return { ...result, items, page: targetPage, exhausted: result.exhausted && !overflow.length };
   };
 
   // Recheck only failed feeds. Keep showing the working catalog until a feed recovers.
@@ -659,6 +731,10 @@ export function CatalogView({
           nextScanPage: deepNextScanPageRef.current,
           scannedPages,
           scanExhausted: deepExhaustedRef.current,
+          filtered: {
+            buffer: deepBufferRef.current, seenIds: deepSeenIdsRef.current,
+            seenKeys: deepSeenKeysRef.current, result: deepResultRef.current,
+          },
           aggregate: {
             buffer: aggBufferRef.current, seen: aggSeenKeysRef.current,
             next: aggNextBatchPageRef.current, exhausted: aggExhaustedRef.current,
@@ -690,7 +766,10 @@ export function CatalogView({
         setCachedPages([]);
       }
 
-      deepSeenIdsRef.current = new Set([...pageCacheRef.current.values()].flatMap(p => p.items.map(item => item.id)));
+      deepSeenIdsRef.current = restored?.filtered.seenIds ?? new Set();
+      deepSeenKeysRef.current = restored?.filtered.seenKeys ?? new Set();
+      deepBufferRef.current = restored?.filtered.buffer ?? [];
+      deepResultRef.current = restored?.filtered.result ?? null;
       deepNextScanPageRef.current = restored?.nextScanPage ?? 1;
       deepExhaustedRef.current = restored?.scanExhausted ?? false;
       aggBufferRef.current = restored?.aggregate.buffer ?? [];
@@ -701,7 +780,7 @@ export function CatalogView({
       aggLastMatchedChannelRef.current = restored?.aggregate.channel ?? false;
       aggLastMatchedGenreRef.current = restored?.aggregate.genre ?? false;
       setScannedPages(restored?.scannedPages ?? 0);
-      setScanExhausted(restored?.scanExhausted ?? false);
+      setScanExhausted((restored?.scanExhausted ?? false) && !deepBufferRef.current.length);
     }
 
     if (!shouldUseRemote || activeSourcesForQuery.length === 0) {
@@ -735,31 +814,13 @@ export function CatalogView({
     if (waitingForIndex) return () => controller.abort();
 
     if (isDeepFilterActive) {
-      const startPage = page === 1 ? 1 : deepNextScanPageRef.current;
-      const baseScanned = page === 1 ? 0 : scannedPages;
-      const existingIds = page === 1 ? undefined : new Set(deepSeenIdsRef.current);
-
-      scanCatalogWithFilters(
-        activeSourcesForQuery,
-        { channel, genre, region, year, language },
-        {
-          startPage,
-          explicitTypeId: !isHomeAggregate && remoteTypeId ? remoteTypeId : undefined,
-          targetCount: 20,
-          maxRounds: 4,
-          existingIds,
-          signal: controller.signal,
-          onProgress: (info) => {
-            if (controller.signal.aborted) return;
-            setMatchedChannelByTypeId(true);
-            setMatchedGenreByTypeId(true);
-            setScannedPages(baseScanned + info.scannedPages);
-            if (info.items.length > 0) {
-              setRemoteItems(isHomeAggregate ? dedupeMediaItems(info.items) : info.items);
-            }
-          },
-        }
-      )
+      fetchBufferedFilteredPage(page, controller.signal, 4, (info) => {
+        if (controller.signal.aborted) return;
+        setMatchedChannelByTypeId(true);
+        setMatchedGenreByTypeId(true);
+        setScannedPages(info.scannedPages);
+        if (info.items.length > 0) setRemoteItems(info.items);
+      })
         .then((res) => {
           if (controller.signal.aborted) return;
           const finalItems = isHomeAggregate ? dedupeMediaItems(res.items) : res.items;
@@ -768,7 +829,6 @@ export function CatalogView({
             matchedChannelByTypeId: res.matchedChannelByTypeId,
             matchedGenreByTypeId: res.matchedGenreByTypeId,
           };
-          finalItems.forEach((item) => deepSeenIdsRef.current.add(item.id));
           pageCacheRef.current.set(page, entry);
           syncCachedPages();
 
@@ -779,9 +839,7 @@ export function CatalogView({
           setRemoteTotal((prev) => (page === 1 ? res.total : Math.max(prev, res.total)));
           if (res.sourceTotals.length > 0) setSourceTotals(res.sourceTotals);
           setPageCount(res.pageCount);
-          setScannedPages(baseScanned + res.scannedPages);
-          deepNextScanPageRef.current = res.nextPage;
-          deepExhaustedRef.current = res.exhausted;
+          setScannedPages(res.scannedPages);
           setScanExhausted(res.exhausted);
         })
         .catch((err) => {
@@ -809,7 +867,7 @@ export function CatalogView({
             meta?: { total: number; pageCount: number; sourceTotals: SourceTotalBreakdown[] }
           ) => {
             if (controller.signal.aborted || preview.length === 0) return;
-            setRemoteItems(preview);
+            setRemoteItems(preview.slice(0, aggTargetPageSize));
             if (meta && meta.total > 0) {
               setRemoteTotal((prev) => Math.max(prev, meta.total));
             }
@@ -831,7 +889,7 @@ export function CatalogView({
             if (partial.items.length > 0) {
               setMatchedChannelByTypeId(partial.matchedChannelByTypeId);
               setMatchedGenreByTypeId(partial.matchedGenreByTypeId);
-              setRemoteItems(isHomeAggregate ? partial.items.slice(0, aggTargetPageSize) : partial.items);
+              setRemoteItems(partial.items.slice(0, aggTargetPageSize));
             }
             if (partial.sourceTotals.length > 0) {
               partial.sourceTotals.forEach((st) => {
@@ -858,12 +916,7 @@ export function CatalogView({
           }
         : undefined;
 
-    const standardTask = isHomeAggregate
-      ? fetchBufferedAggregatePage(page, controller.signal, onFirstItems, onPartialResult)
-      : fetchStandardPage(page, controller.signal, onFirstItems, onPartialResult).then((res) => ({
-        ...res,
-        fetchedAny: true,
-      }));
+    const standardTask = fetchBufferedAggregatePage(page, controller.signal, onFirstItems, onPartialResult);
 
     standardTask
       .then((res) => {
@@ -927,7 +980,7 @@ export function CatalogView({
 
     const runPrefetch = async () => {
       if (isDeepFilterActive) {
-        while (!controller.signal.aborted && !deepExhaustedRef.current) {
+        while (!controller.signal.aborted && (!deepExhaustedRef.current || deepBufferRef.current.length)) {
           const keys = Array.from(pageCacheRef.current.keys());
           const highestCached = keys.length > 0 ? Math.max(...keys) : 0;
           if (highestCached === 0 || highestCached >= page + PREFETCH_AHEAD_DEEP) {
@@ -941,31 +994,17 @@ export function CatalogView({
           if (!ok || controller.signal.aborted) break;
 
           try {
-            const res = await scanCatalogWithFilters(
-              activeSourcesForQuery,
-              { channel, genre, region, year, language },
-              {
-                startPage: deepNextScanPageRef.current,
-                explicitTypeId: !isHomeAggregate && remoteTypeId ? remoteTypeId : undefined,
-                targetCount: 20,
-                maxRounds: 3,
-                existingIds: new Set(deepSeenIdsRef.current),
-                signal: controller.signal,
-              }
-            );
+            const res = await fetchBufferedFilteredPage(nextLogicalPage, controller.signal, 3);
             if (controller.signal.aborted) break;
 
-            deepNextScanPageRef.current = res.nextPage;
-            deepExhaustedRef.current = res.exhausted;
             setScanExhausted(res.exhausted);
-            setScannedPages((prev) => prev + res.scannedPages);
+            setScannedPages(res.scannedPages);
             if (res.sourceTotals.length > 0) setSourceTotals(res.sourceTotals);
             setRemoteTotal((prev) => Math.max(prev, res.total));
             setPageCount(res.pageCount);
 
             if (res.items.length > 0) {
               const finalItems = isHomeAggregate ? dedupeMediaItems(res.items) : res.items;
-              finalItems.forEach((item) => deepSeenIdsRef.current.add(item.id));
               pageCacheRef.current.set(nextLogicalPage, {
                 items: finalItems,
                 matchedChannelByTypeId: res.matchedChannelByTypeId,
@@ -993,9 +1032,7 @@ export function CatalogView({
           if (!ok || controller.signal.aborted) break;
 
           try {
-            const res = isHomeAggregate
-              ? await fetchBufferedAggregatePage(target, controller.signal)
-              : await fetchStandardPage(target, controller.signal);
+            const res = await fetchBufferedAggregatePage(target, controller.signal, undefined, undefined, true);
             if (controller.signal.aborted) break;
 
             const finalItems = res.items;

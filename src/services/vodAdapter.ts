@@ -350,13 +350,16 @@ async function readClientText(url: string, signal?: AbortSignal, apiRoute: VodSo
         if (new URL(url).searchParams.has('wd') && searchDenied.test(nativeMsg)) {
           throw new Error('接口禁止关键词搜索');
         }
+        const params = new URL(url).searchParams;
+        const rejectedHint = ['area', 'year', 'lang'].some(key => params.has(key)) &&
+          /HTTP (400|403|405|422)\b/.test(nativeMsg);
         const allTimedOut =
           nativeMsg.includes('超时') &&
           nativeMsg
             .split('；')
             .filter(Boolean)
             .every((part) => /:(?:建立连接)?超时(\(\d+ms\))?$/.test(part));
-        if (!allTimedOut && apiRoute === 'auto') {
+        if (!allTimedOut && !rejectedHint && apiRoute === 'auto') {
           // Fallback: try Chromium WebView2 fetch briefly (5s cap) in case WinHTTP/PAC
           // or Cloudflare TLS fingerprint succeeds where Rust failed.
           let fbTimer: ReturnType<typeof setTimeout> | undefined;
@@ -559,6 +562,7 @@ export function clearCatalogPageCache() {
   searchRestrictedUntil.clear();
   sourceCategoryCache.clear();
   categoryLimits.clear();
+  unsupportedFilterHints.clear();
   alternativeSourceCache.clear();
 }
 
@@ -1199,6 +1203,9 @@ export async function fetchAggregatedMacCmsCatalog(
 // Page limits are tied to the actual endpoint, category and server-side filters.
 // A category ending on page 1 must neither be fetched again nor end its siblings.
 const categoryLimits = new Map<string, { pages: number; total: number; expires: number }>();
+// Learn only after the same category succeeds without an optional hint. Source
+// configuration changes and an explicit catalog refresh both reset this state.
+const unsupportedFilterHints = new Map<string, number>();
 
 export async function scanCatalogWithFilters(
   macCmsSources: VodSource[],
@@ -1284,6 +1291,7 @@ export async function scanCatalogWithFilters(
 
   async function readRound(plan: Awaited<ReturnType<typeof planFor>>) {
     const { source, targets, match } = plan;
+    const hintKey = JSON.stringify([sourceNetworkKey(source), Object.keys(hint)]);
     const queue: { pg: number; target: typeof targets[number] }[] = [];
     for (let pg = cursor; pg < cursor + stride; pg++) {
       for (const target of targets) {
@@ -1307,13 +1315,18 @@ export async function scanCatalogWithFilters(
         let result: RemoteCatalogPage;
         try {
           const pageOptions = { page: pg, typeId: target.typeId };
+          const optional = (unsupportedFilterHints.get(hintKey) ?? 0) > Date.now() ? {} : hint;
           try {
-            result = await fetchRemoteCatalog(source, { ...pageOptions, ...hint }, signal);
+            result = await fetchRemoteCatalog(source, { ...pageOptions, ...optional }, signal);
           } catch (error) {
             signal?.throwIfAborted();
-            if (!Object.keys(hint).length || !(error instanceof Error) ||
-                !/业务错误|HTTP (400|422)\b/.test(error.message)) throw error;
+            if (!Object.keys(optional).length || !(error instanceof Error) ||
+                !/业务错误|HTTP (400|403|405|422)\b/.test(error.message)) throw error;
             result = await fetchRemoteCatalog(source, pageOptions, signal);
+            if (generation === catalogGeneration && !signal?.aborted) {
+              unsupportedFilterHints.set(hintKey, Date.now() + 10 * 60_000);
+              if (unsupportedFilterHints.size > 256) unsupportedFilterHints.delete(unsupportedFilterHints.keys().next().value!);
+            }
           }
         } catch (error) {
           signal?.throwIfAborted();

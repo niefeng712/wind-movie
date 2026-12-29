@@ -471,6 +471,8 @@ async fn fetch_feed(url: String, api_route: Option<String>) -> Result<String, St
         .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
     let preferred = host.as_deref().and_then(get_cached_route);
     let keyword = reqwest::Url::parse(trimmed).is_ok_and(|u| u.query_pairs().any(|(k, _)| k == "wd"));
+    let filter_hint = reqwest::Url::parse(trimmed)
+        .is_ok_and(|u| u.query_pairs().any(|(k, _)| matches!(k.as_ref(), "area" | "year" | "lang")));
     let mode = api_route.as_deref().unwrap_or("auto");
     let routes = api_routes(mode, preferred);
     let preferred = if mode == "auto" { preferred } else { None };
@@ -509,6 +511,12 @@ async fn fetch_feed(url: String, api_route: Option<String>) -> Result<String, St
             Err((retryable, err)) => {
                 if keyword && matches!(err.as_str(), "HTTP 403" | "HTTP 405" | "返回了网页HTML(需要验证)") {
                     return Err("接口禁止关键词搜索".to_string());
+                }
+                // Optional server filters are only hints. Let the caller try
+                // the same category without them and verify metadata locally,
+                // instead of repeating a rejected parameter on five routes.
+                if filter_hint && matches!(err.as_str(), "HTTP 400" | "HTTP 403" | "HTTP 405" | "HTTP 422") {
+                    return Err(format!("{}:{err}({}ms)", route.label(), route_started.elapsed().as_millis()));
                 }
                 if route == FetchRoute::SystemDefault
                     && matches!(err.as_str(), "连接被拒绝" | "超时" | "建立连接超时")
@@ -795,6 +803,37 @@ async fn send_media_get(
 #[cfg(test)]
 mod media_tests {
     use super::*;
+    #[test]
+    fn rejected_optional_feed_filter_does_not_retry_the_same_parameter_on_every_route() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = std::thread::spawn(move || {
+            let end = std::time::Instant::now() + Duration::from_secs(2);
+            let mut heads = Vec::new();
+            while std::time::Instant::now() < end {
+                match listener.accept() {
+                    Ok((mut socket, _)) => {
+                        socket.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                        heads.push(read_request_head(&mut socket).unwrap());
+                        socket.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            }
+            heads
+        });
+        let error = tauri::async_runtime::block_on(fetch_feed(
+            format!("http://{address}/api?ac=detail&t=13&area=test"), Some("direct".into())
+        )).unwrap_err();
+        assert!(error.contains("HTTP 403"));
+        let heads = requests.join().unwrap();
+        assert_eq!(heads.len(), 1, "Optional hint rejection belongs to the caller's local-filter fallback");
+        assert!(heads[0].starts_with("GET /api?ac=detail&t=13&area=test "));
+    }
     #[test]
     fn relay_delivers_first_bytes_before_the_upstream_finishes() {
         let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
