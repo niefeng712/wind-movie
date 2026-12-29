@@ -1,6 +1,5 @@
 use std::sync::Mutex;
 
-const WIDTH: f64 = 320.0;
 
 struct Saved { browser_width: f64, window_width: f64, shifted: f64, expanded: f64 }
 #[derive(Default)]
@@ -17,16 +16,16 @@ pub fn set_player_dock(window: tauri::WebviewWindow, state: tauri::State<'_, Doc
     if enabled && saved.is_none() {
         let mut width = size.width;
         let mut x = position.x;
-        // Preserve maximization. On a full screen the browser retains its
-        // width using horizontal scrolling rather than losing layout pixels.
+        // Add room for a full player pane where the monitor permits it. Keep
+        // maximization and let the web splitter share the available width.
         if !window.is_maximized().map_err(|e| e.to_string())? {
             if let Some(monitor) = window.current_monitor().map_err(|e| e.to_string())? {
                 let left = monitor.position().to_logical::<f64>(scale).x;
                 let available = monitor.size().to_logical::<f64>(scale).width;
                 let outer = window.outer_size().map_err(|e| e.to_string())?.to_logical::<f64>(scale);
                 let frame = outer.width - size.width;
-                width = (size.width + WIDTH).min(available - frame).max(size.width);
-                x = (position.x - WIDTH).max(left).min((left + available - width - frame).max(left));
+                width = (size.width * 2.0).min(available - frame).max(size.width);
+                x = (position.x - (width - size.width)).max(left).min((left + available - width - frame).max(left));
                 window.set_size(tauri::LogicalSize::new(width, size.height)).map_err(|e| e.to_string())?;
                 if let Err(error) = window.set_position(tauri::LogicalPosition::new(x, position.y)) {
                     let _ = window.set_size(tauri::LogicalSize::new(size.width, size.height));
@@ -48,7 +47,7 @@ pub fn set_player_dock(window: tauri::WebviewWindow, state: tauri::State<'_, Doc
         }
     }
     Ok(match saved.as_ref() {
-        Some(old) => serde_json::json!({"width": WIDTH, "browserWidth": old.browser_width, "windowWidth": old.window_width}),
+        Some(old) => serde_json::json!({"width": old.window_width / 2.0, "browserWidth": old.browser_width, "windowWidth": old.window_width}),
         None => serde_json::json!({"width": 0, "browserWidth": 0, "windowWidth": size.width}),
     })
 }

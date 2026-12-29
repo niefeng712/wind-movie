@@ -31,7 +31,7 @@ export function Navbar({ activeView, onNavigate, onOpenSearch }: NavbarProps) {
         {/* Zone 2: 5 single-line nav links */}
         <nav
           aria-label="主导航"
-          className="hidden items-center gap-7 md:flex"
+          className="hidden items-center gap-7 @[768px]:flex"
         >
           {NAV_ITEMS.map((item) => {
             const isActive =
@@ -76,7 +76,7 @@ export function Navbar({ activeView, onNavigate, onOpenSearch }: NavbarProps) {
       {/* Compact mobile nav row */}
       <nav
         aria-label="移动端导航"
-        className="flex items-center gap-5 overflow-x-auto border-t border-hairline px-5 py-2 md:hidden"
+        className="flex items-center gap-5 overflow-x-auto border-t border-hairline px-5 py-2 @[768px]:hidden"
       >
         {NAV_ITEMS.map((item) => {
           const isActive = activeView === item.id;

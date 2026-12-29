@@ -406,6 +406,11 @@ export function PlayerView({
     const video = videoRef.current;
     if (!video || !effectiveUrl) return;
     const refresh = new AbortController();
+    // Apply the handoff before any network request: the next source may fail
+    // before metadata exists, and a third source must still inherit settings.
+    video.volume = volume;
+    video.muted = muted;
+    video.playbackRate = playbackRate;
 
     setStreamError(null);
     setIsBuffering(true);
@@ -1030,6 +1035,8 @@ export function PlayerView({
                 setIsPlaying(true);
               }}
               onPause={() => { if (!cancelPendingRefill.current) setIsPlaying(false); }}
+              onVolumeChange={event => { setVolume(event.currentTarget.volume); setMuted(event.currentTarget.muted); }}
+              onRateChange={event => setPlaybackRate(event.currentTarget.playbackRate)}
               onWaiting={() => setIsBuffering(true)}
               onPlaying={() => setIsBuffering(false)}
               onCanPlay={() => { if (!cancelPendingRefill.current) setIsBuffering(false); }}

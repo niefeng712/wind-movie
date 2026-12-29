@@ -7,6 +7,10 @@ let commands: Promise<unknown> = Promise.resolve();
 
 export function usePlayerDock(enabled: boolean) {
   const [layout, setLayout] = useState(CLOSED);
+  const [ratio, setRatio] = useState(() => {
+    try { return Math.max(.1, Math.min(.8, Number(localStorage.getItem('wind_movie_player_dock_ratio_v1')) || .5)); }
+    catch { return .5; }
+  });
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let disposed = false;
@@ -26,5 +30,11 @@ export function usePlayerDock(enabled: boolean) {
     window.addEventListener('resize', resize);
     return () => window.removeEventListener('resize', resize);
   }, []);
-  return { width: layout.width, browserWidth: Math.max(320, layout.browserWidth + viewport - layout.windowWidth) };
+  const resize = (x: number) => {
+    const next = Math.max(Math.min(280, viewport * .4), Math.min(viewport - 360, x)) / viewport;
+    setRatio(next);
+    try { localStorage.setItem('wind_movie_player_dock_ratio_v1', String(next)); } catch { /* optional preference */ }
+  };
+  const width = layout.width ? Math.max(280, Math.min(viewport - 360, Math.round(viewport * ratio))) : 0;
+  return { width, browserWidth: viewport - width, resize };
 }

@@ -359,9 +359,23 @@ export default function App() {
   }, []);
 
   return (
-    <div ref={browserRef} aria-label="浏览区域" className="h-dvh overflow-auto bg-canvas text-ink"
+    <div ref={browserRef} aria-label="浏览区域" className="@container h-dvh overflow-auto bg-canvas text-ink"
       style={{ '--player-dock-width': `${dock.width}px`, ...(dock.width ? { marginLeft: dock.width, width: `calc(100% - ${dock.width}px)` } : {}) } as CSSProperties}>
-    <div className="flex min-h-full flex-col" style={dock.width ? { minWidth: dock.browserWidth } : undefined}>
+    <div className="flex min-h-full flex-col">
+      {dock.width > 0 && <div role="separator" aria-label="调整播放器和浏览区宽度" aria-orientation="vertical"
+        aria-valuenow={Math.round(dock.width / window.innerWidth * 100)}
+        aria-valuemin={Math.round(280 / window.innerWidth * 100)} aria-valuemax={Math.round((window.innerWidth - 360) / window.innerWidth * 100)}
+        tabIndex={0} title="拖动调整两栏宽度；双击恢复等宽" style={{ left: dock.width - 4 }}
+        className="fixed inset-y-0 z-[80] w-2 touch-none cursor-col-resize bg-transparent hover:bg-accent/50 focus:bg-accent/50 focus:outline-none"
+        onPointerDown={event => { event.preventDefault(); event.currentTarget.setPointerCapture(event.pointerId); }}
+        onPointerMove={event => { if (event.currentTarget.hasPointerCapture(event.pointerId)) dock.resize(event.clientX); }}
+        onPointerUp={event => event.currentTarget.releasePointerCapture(event.pointerId)}
+        onDoubleClick={() => dock.resize(window.innerWidth / 2)}
+        onKeyDown={event => {
+          if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+            event.preventDefault(); dock.resize(dock.width + (event.key === 'ArrowLeft' ? -24 : 24));
+          }
+        }} />}
       <Navbar
         activeView={view}
         onNavigate={navigate}

@@ -44,7 +44,7 @@ def exercise(browser, size, folder):
         page.add_init_script("""
         window.__TAURI_INTERNALS__ = {invoke:async(cmd,args)=>{
           if(cmd==='native_fetch_text') return (await fetch(args.url)).text();
-          if(cmd==='set_player_dock') return {width:args.enabled?320:0,browserWidth:innerWidth,windowWidth:innerWidth};
+          if(cmd==='set_player_dock') return {width:args.enabled?innerWidth/2:0,browserWidth:innerWidth/2,windowWidth:innerWidth};
           return '';
         }};
         """)
@@ -77,7 +77,19 @@ def exercise(browser, size, folder):
         dock = page.locator('[aria-label="停靠播放器"]')
         assert dock.bounding_box()['x'] == 0
         assert dock.bounding_box()['height'] == size['height']
-        assert page.locator('[aria-label="浏览区域"] > div').evaluate('el=>el.getBoundingClientRect().width') >= size['width']
+        assert abs(dock.bounding_box()['width'] - size['width']/2) < 2
+        splitter = page.get_by_role('separator', name='调整播放器和浏览区宽度')
+        splitter.focus()
+        page.keyboard.press('ArrowLeft')
+        assert dock.bounding_box()['width'] < size['width']/2
+        splitter.dblclick()
+        assert abs(dock.bounding_box()['width'] - size['width']/2) < 2
+        page.mouse.move(size['width']/2, 200)
+        page.mouse.down()
+        page.mouse.move(340, 200)
+        page.mouse.up()
+        assert abs(dock.bounding_box()['width'] - 340) < 3
+        assert page.locator('[aria-label="浏览区域"]').bounding_box()['width'] > size['width']/2
     else:
         assert 0 <= size["width"] - box["x"] - box["width"] < 40
         assert 0 <= size["height"] - box["y"] - box["height"] < 96
@@ -85,7 +97,7 @@ def exercise(browser, size, folder):
     detail = page.locator('[aria-label="Demo2 详情"]')
     detail.wait_for()
     if desktop:
-        assert detail.bounding_box()['x'] >= 320, 'Film details must stay in the browser area'
+        assert detail.bounding_box()['x'] >= 338, 'Film details must stay in the browser area'
     assert page.evaluate("""() => {
       const r=original.getBoundingClientRect();
       return original === document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);

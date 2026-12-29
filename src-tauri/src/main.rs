@@ -699,6 +699,7 @@ struct MediaUpstreamResponse {
     content_length: Option<u64>,
     body: Vec<u8>,
     remaining: Option<reqwest::Response>,
+    used_recovery: bool,
 }
 
 fn media_request_error(e: reqwest::Error) -> String {
@@ -771,7 +772,7 @@ async fn send_media_get(
         if !buffered {
             return Ok(MediaUpstreamResponse {
                 status_code: status.as_u16(), reason: status.canonical_reason().unwrap_or("OK"),
-                final_url, content_type, content_range, content_length, body, remaining: Some(resp),
+                final_url, content_type, content_range, content_length, body, remaining: Some(resp), used_recovery: false,
             });
         }
         // Playlists and diagnostic pages must not consume unbounded memory.
@@ -787,6 +788,7 @@ async fn send_media_get(
         content_length,
         body,
         remaining: None,
+        used_recovery: false,
     })
 }
 
@@ -1029,6 +1031,7 @@ mod media_tests {
                     content_length: None,
                     body: body.to_vec(),
                     remaining: None,
+                    used_recovery: false,
                 }).ok_or_else(|| "offline".to_string()))
             };
             let (res, selected) = tauri::async_runtime::block_on(
@@ -1057,6 +1060,7 @@ mod media_tests {
                     content_length: None,
                     body: b"seg".to_vec(),
                     remaining: None,
+                    used_recovery: false,
                 })
             }
         };
@@ -1087,6 +1091,7 @@ mod media_tests {
                     content_length: None,
                     body: b"seg".to_vec(),
                     remaining: None,
+                    used_recovery: false,
                 })
             }
         };
@@ -1363,7 +1368,7 @@ async fn fetch_media(
     });
     let mut attempt: u8 = 0;
     let progress = &AtomicBool::new(false);
-    let result = fetch_with_fallback(route, playlist, progress, |direct| {
+    let mut result = fetch_with_fallback(route, playlist, progress, |direct| {
         // Parallel segments should share established connections, even on the alternate route.
         let refresh = playlist && attempt > 0;
         attempt = attempt.saturating_add(1);
@@ -1378,6 +1383,7 @@ async fn fetch_media(
             send_media_get(&client, target, range_header, auto_playlist, progress).await
         }
     }).await;
+    if let Ok((response, _)) = &mut result { response.used_recovery = recovery; }
     let status = result.as_ref().ok().map(|(response, _)| response.status_code);
     if let Some(key) = origin {
         if should_recover_fragment(playlist, status) {
@@ -1610,6 +1616,7 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
         Ok((res, route)) => {
             if res.remaining.is_some() {
                 let first_byte_ms = started.elapsed().as_millis();
+                let used_recovery = res.used_recovery;
                 match tauri::async_runtime::block_on(forward_media_stream(&mut stream, res)) {
                     Ok(bytes) if started.elapsed() >= Duration::from_secs(2) =>
                         log_media(&format!("{route:?} 流式完成 {} KB，首批数据 {first_byte_ms}ms", bytes / 1024)),
@@ -1618,8 +1625,7 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
                             if let Ok(mut state) = fragment_recovery().lock() {
                                 let key = url.origin().ascii_serialization();
                                 let now = std::time::Instant::now();
-                                let used = state.active(&key, now);
-                                state.failed(&key, used, now);
+                                state.failed(&key, used_recovery, now);
                             }
                         }
                         log_media(&format!("{route:?} 流式中断 {reason}"));
