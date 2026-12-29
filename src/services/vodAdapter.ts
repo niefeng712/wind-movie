@@ -1,5 +1,6 @@
-import { networkKey as sourceNetworkKey, readSharedFeed, validBackupUrls } from './feedNetwork';
+import { catalogOnlyFeed, networkKey as sourceNetworkKey, readSharedFeed, validBackupUrls } from './feedNetwork';
 import { BUILTIN_SOURCE_ID, CURATED_CATALOG } from '../data/catalog';
+import { xmlSourceList } from './xmlFeed';
 import type {
   Episode,
   MediaItem,
@@ -157,6 +158,10 @@ function mapMacCmsItem(raw: MacCmsRawItem, source: VodSource): MediaItem {
   };
 }
 
+function detailAction(source: VodSource) {
+  return source.format === 'xml' ? 'videolist' : 'detail';
+}
+
 function buildVodApiUrl(baseUrl: string, params: Record<string, string | number>): string {
   const url = new URL(baseUrl);
   Object.entries(params).forEach(([k, v]) => {
@@ -273,12 +278,8 @@ export async function getTauriLocalMediaProxyBase(): Promise<string | null> {
   return localMediaProxyBasePromise;
 }
 
-function parseMacCmsJsonText(rawText: string): MacCmsApiPayload {
-  const cleaned = rawText.replace(/^\uFEFF/, '').trim();
-  if (cleaned.startsWith('<')) {
-    throw new Error('接口返回的不是 JSON 数据（请检查源地址是否正确）');
-  }
-  return JSON.parse(cleaned) as MacCmsApiPayload;
+function looksLikeHtml(text: string) {
+  return /^\s*<(?!\?xml\b|rss\b|sites\b|sources\b|!--)/i.test(text);
 }
 
 function redactDiagnostic(raw: string): string {
@@ -352,7 +353,7 @@ async function readClientText(url: string, signal?: AbortSignal, apiRoute: VodSo
               })
               .finally(() => clearTimeout(fbTimer));
             const fallbackText = await Promise.race([fallbackReq, fbTimeout, stopped]);
-            if (fallbackText.trim() && !/^\s*</.test(fallbackText)) {
+            if (fallbackText.trim() && !looksLikeHtml(fallbackText)) {
               ok = true;
               return fallbackText;
             }
@@ -374,7 +375,7 @@ async function readClientText(url: string, signal?: AbortSignal, apiRoute: VodSo
       });
       text = await Promise.race([request, stopped]);
     }
-    if (!text.trim() || /^\s*</.test(text)) throw new Error('源未返回有效数据，请检查接口地址及格式');
+    if (!text.trim() || looksLikeHtml(text)) throw new Error('源未返回有效数据，请检查接口地址及格式');
     return text;
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') throw error;
@@ -404,9 +405,11 @@ async function readClientText(url: string, signal?: AbortSignal, apiRoute: VodSo
 
 async function readFeed(source: VodSource, target: string, signal?: AbortSignal) {
   if (source.type !== 'maccms') {
-    return { text: await readClientText(target, signal, source.apiRoute), endpoint: undefined };
+    return { text: await readClientText(target, signal, source.apiRoute), endpoint: undefined, xml: false };
   }
-  return readSharedFeed(source, target, signal, (url, stop) => readClientText(url, stop, source.apiRoute));
+  return readSharedFeed(source, target, signal, (url, stop) => isPackagedRuntime()
+    ? readClientText(url, stop, source.apiRoute)
+    : readWebFeed(url, source.useProxy, stop));
 }
 
 export async function refreshEpisodeUrl(source: VodSource, item: MediaItem, line: string,
@@ -415,7 +418,7 @@ export async function refreshEpisodeUrl(source: VodSource, item: MediaItem, line
   if (!item.id.startsWith(prefix) || source.id !== item.sourceId || !isRealMacCmsSource(source)) return;
   const ids = item.id.slice(prefix.length);
   if (!/^\d+$/.test(ids)) return;
-  const data = await fetchJsonViaSource(source, buildVodApiUrl(source.url, { ac: 'detail', ids }), signal);
+  const data = await fetchJsonViaSource(source, buildVodApiUrl(source.url, { ac: detailAction(source), ids }), signal);
   const raw = data.list?.find(entry => String(entry.vod_id) === ids);
   if (!raw || signal.aborted) return;
   const updated = mapMacCmsItem(raw, source);
@@ -429,40 +432,28 @@ async function fetchJsonViaSource(
   targetUrl: string,
   signal?: AbortSignal
 ): Promise<MacCmsApiPayload> {
-  if (isPackagedRuntime()) return parseMacCmsJsonText((await readFeed(source, targetUrl, signal)).text);
+  const { text } = await readFeed(source, targetUrl, signal);
+  return JSON.parse(text.replace(/^\uFEFF/, '').trim()) as MacCmsApiPayload;
+}
 
-  const proxyUrl = `/api/proxy/vod?url=${encodeURIComponent(targetUrl)}`;
-
-  if (source.useProxy) {
-    const res = await fetch(proxyUrl, { signal });
-    if (!res.ok) {
-      const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
-      throw new Error(errBody?.error || `HTTP ${res.status}`);
+async function readWebFeed(url: string, proxy: boolean, signal: AbortSignal) {
+  if (!proxy) {
+    try {
+      const res = await fetch(url, { signal });
+      if (res.ok) {
+        const text = await res.text();
+        if (text.trim() && !looksLikeHtml(text)) return text;
+      }
+    } catch (error) {
+      if (signal.aborted) throw error;
     }
-    return (await res.json()) as MacCmsApiPayload;
   }
-
-  // Web: try direct fetch first; automatically fall back to built-in CORS relay if blocked
-  try {
-    const directRes = await fetch(targetUrl, { signal });
-    if (!directRes.ok) {
-      throw new Error(`HTTP ${directRes.status}`);
-    }
-    const text = await directRes.text();
-    return parseMacCmsJsonText(text);
-  } catch (err) {
-    if (signal?.aborted) throw err;
-    const proxyRes = await fetch(proxyUrl, { signal });
-    if (!proxyRes.ok) {
-      const errBody = (await proxyRes.json().catch(() => null)) as { error?: string } | null;
-      throw new Error(errBody?.error || `HTTP ${proxyRes.status}`);
-    }
-    const contentType = proxyRes.headers.get('content-type') || '';
-    if (contentType.includes('text/html')) {
-      throw new Error('当前环境无内置中转服务，请使用直连或部署服务端后重试');
-    }
-    return (await proxyRes.json()) as MacCmsApiPayload;
+  const res = await fetch(`/api/proxy/vod?url=${encodeURIComponent(url)}`, { signal });
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new Error(body?.error || `HTTP ${res.status}`);
   }
+  return res.text();
 }
 
 export async function probeVodSource(source: VodSource): Promise<ProbeResult> {
@@ -481,12 +472,11 @@ export async function probeVodSource(source: VodSource): Promise<ProbeResult> {
   try {
     const testUrl =
       source.type === 'maccms'
-        ? buildVodApiUrl(source.url, { ac: 'detail', pg: 1 })
+        ? buildVodApiUrl(source.url, { ac: detailAction(source), pg: 1 })
         : source.url;
 
-    // Packaged desktop/mobile apps probe directly without hitting non-existent /api/probe
-    if (isPackagedRuntime()) {
-      const { text, endpoint } = await readFeed(source, testUrl);
+    if (isPackagedRuntime() || source.type === 'maccms') {
+      const { text, endpoint, xml } = await readFeed(source, testUrl);
       const latencyMs = Math.round(performance.now() - start);
       const trimmed = text.replace(/^\uFEFF/, '').trim();
       let detectedFormat: ProbeResult['detectedFormat'] = 'unknown';
@@ -497,7 +487,7 @@ export async function probeVodSource(source: VodSource): Promise<ProbeResult> {
       } else if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
         const parsed = JSON.parse(trimmed) as Record<string, unknown>;
         if (Array.isArray(parsed.list)) {
-          detectedFormat = 'maccms-json';
+          detectedFormat = xml ? 'maccms-xml' : 'maccms-json';
           itemCount = parsed.list.length;
         } else {
           detectedFormat = 'json';
@@ -505,7 +495,7 @@ export async function probeVodSource(source: VodSource): Promise<ProbeResult> {
       } else {
         detectedFormat = 'text';
       }
-      if (source.type === 'maccms' && detectedFormat !== 'maccms-json') {
+      if (source.type === 'maccms' && !detectedFormat.startsWith('maccms-')) {
         throw new Error('接口未返回 MacCMS 片单');
       }
       clearSourceFailure(source);
@@ -540,11 +530,13 @@ export async function probeVodSource(source: VodSource): Promise<ProbeResult> {
 // 仅在内存中短时复用成功片单及失败片库请求，离开片库后仍可命中；刷新后旧请求不能重新填充缓存。
 const catalogPages = new Map<string, { expires: number; network: string; page: RemoteCatalogPage }>();
 const catalogFailures = new Map<string, { expires: number; message: string }>();
+const searchRestrictedUntil = new Map<string, number>();
 let catalogGeneration = 0;
 export function clearCatalogPageCache() {
   catalogGeneration++;
   catalogPages.clear();
   catalogFailures.clear();
+  searchRestrictedUntil.clear();
   sourceCategoryCache.clear();
   sourceUnfilteredTotalCache.clear();
   sourceFilterSupportCache.clear();
@@ -589,11 +581,11 @@ export async function fetchRemoteCatalog(
   }
 
   if (source.type !== 'maccms') {
-    throw new Error('当前源类型不支持分类浏览，请使用 MacCMS v10 JSON 接口源');
+    throw new Error('当前源类型不支持分类浏览，请使用 MacCMS JSON 或 XML 采集接口');
   }
 
   const params: Record<string, string | number> = {
-    ac: 'detail',
+    ac: detailAction(source),
     pg: options.page || 1,
   };
   if (options.typeId) params.t = options.typeId;
@@ -646,7 +638,7 @@ export async function fetchRemoteCatalog(
   // Some AppleCMS sites (e.g. certain resource stations) respond with ac=videolist
   if (rawList.length === 0 && !options.keyword && !options.typeId && !options.year && !options.area && !options.lang && (options.page || 1) === 1) {
     try {
-      const altParams = { ...params, ac: 'videolist' };
+      const altParams = { ...params, ac: params.ac === 'detail' ? 'videolist' : 'detail' };
       const altPayload = await fetchJsonViaSource(
         source,
         buildVodApiUrl(source.url, altParams),
@@ -669,7 +661,7 @@ export async function fetchRemoteCatalog(
     : [];
 
   if (categories.length > 0) {
-    sourceCategoryCache.set(source.id, categories);
+    sourceCategoryCache.set(sourceNetworkKey(source), categories);
   }
 
   const total = Number(payload.total) || rawList.length;
@@ -713,8 +705,9 @@ export async function fetchSourceCategories(
   source: VodSource,
   signal?: AbortSignal
 ): Promise<{ id: string; name: string }[]> {
-  if (sourceCategoryCache.has(source.id)) {
-    return sourceCategoryCache.get(source.id)!;
+  const key = sourceNetworkKey(source);
+  if (sourceCategoryCache.has(key)) {
+    return sourceCategoryCache.get(key)!;
   }
   try {
     const payload = await fetchJsonViaSource(
@@ -728,7 +721,7 @@ export async function fetchSourceCategories(
         .filter((c) => c.id && c.name)
       : [];
     if (cats.length > 0) {
-      sourceCategoryCache.set(source.id, cats);
+      sourceCategoryCache.set(key, cats);
       return cats;
     }
   } catch {
@@ -739,7 +732,7 @@ export async function fetchSourceCategories(
   try {
     const detail = await fetchRemoteCatalog(source, { page: 1 }, signal);
     if (detail.categories.length > 0) {
-      sourceCategoryCache.set(source.id, detail.categories);
+      sourceCategoryCache.set(key, detail.categories);
       return detail.categories;
     }
   } catch {
@@ -1656,6 +1649,58 @@ export async function scanCatalogWithFilters(
   };
 }
 
+// An empty array is a valid search result. Only a confirmed restriction selects local matching.
+async function keywordSearch(source: VodSource, keyword: string, signal?: AbortSignal): Promise<MediaItem[] | undefined> {
+  const key = sourceNetworkKey(source);
+  if (catalogOnlyFeed(source) || (searchRestrictedUntil.get(key) ?? 0) > Date.now()) return;
+  const generation = catalogGeneration;
+  try {
+    return (await fetchRemoteCatalog(source, { keyword, page: 1 }, signal)).items;
+  } catch (err) {
+    if (signal?.aborted || !(err instanceof Error && err.message.includes('接口禁止关键词搜索'))) throw err;
+    if (generation === catalogGeneration) {
+      if (searchRestrictedUntil.size >= 128) searchRestrictedUntil.clear();
+      searchRestrictedUntil.set(key, Date.now() + 10 * 60_000);
+    }
+  }
+}
+
+// Search pages already in memory, then at most two pages of an open catalogue.
+// Category IDs and playback addresses always come from the target feed.
+async function matchCatalog(
+  source: VodSource, matches: (item: MediaItem) => boolean, hint: MediaItem | undefined, signal?: AbortSignal
+): Promise<MediaItem[]> {
+  signal?.throwIfAborted();
+  const network = sourceNetworkKey(source);
+  const hits = new Map<string, MediaItem>();
+  const collect = (page: RemoteCatalogPage) => {
+    for (const item of page.items) if (matches(item)) hits.set(item.id, item);
+  };
+  for (const entry of catalogPages.values()) {
+    if (entry.network === network && entry.expires > Date.now()) collect(entry.page);
+  }
+  if (hits.size) return [...hits.values()];
+
+  let typeId: string | undefined;
+  if (hint?.category && hint.category !== '影视') {
+    const categories = await fetchSourceCategories(source, signal);
+    signal?.throwIfAborted();
+    typeId = categories.find(c => c.name === hint.category)?.id;
+    if (!typeId) {
+      const channel = Object.keys(CHANNEL_KEYWORDS).find(name => matchChannel(hint, name));
+      const possible = findMatchingTypeIds(categories, channel ?? hint.category);
+      if (possible.length === 1) typeId = possible[0];
+    }
+  }
+  const first = await fetchRemoteCatalog(source, { page: 1, typeId }, signal);
+  collect(first);
+  if (!hits.size && first.pageCount > 1) {
+    collect(await fetchRemoteCatalog(source, { page: 2, typeId }, signal));
+  }
+  signal?.throwIfAborted();
+  return [...hits.values()];
+}
+
 export async function searchAllSources(
   keyword: string,
   sources: VodSource[],
@@ -1668,9 +1713,31 @@ export async function searchAllSources(
     (s) => s.enabled && (s.type === 'builtin' || isRealMacCmsSource(s))
   );
 
+  const start = performance.now();
+  const remote = enabled.map(s => s.type === 'maccms' ? keywordSearch(s, keyword, signal) : Promise.resolve([]));
+  // A matching title from another source can suggest a category. Never wait for a slow
+  // source beyond this budget, and never send search terms to catalogue-only feeds.
+  const categoryHint = new Promise<MediaItem | undefined>(resolve => {
+    const finish = (item?: MediaItem) => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', stop);
+      resolve(item);
+    };
+    const stop = () => finish();
+    const timer = setTimeout(stop, 2500);
+    signal?.addEventListener('abort', stop, { once: true });
+    let remaining = remote.length;
+    if (!remaining || signal?.aborted) stop();
+    for (const request of remote) {
+      void request.catch(() => undefined).then(items => {
+        const match = items?.find(item => normalizeMediaTitle(item.title) === normalizeMediaTitle(keyword))
+          ?? items?.find(item => item.title.toLowerCase().includes(q));
+        if (match || --remaining === 0) finish(match);
+      });
+    }
+  });
   const settled = await Promise.allSettled(
-    enabled.map(async (source): Promise<SourceSearchResult> => {
-      const start = performance.now();
+    enabled.map(async (source, index): Promise<SourceSearchResult> => {
       if (source.id === BUILTIN_SOURCE_ID || source.type === 'builtin') {
         const items = CURATED_CATALOG.filter(
           (item) =>
@@ -1690,11 +1757,15 @@ export async function searchAllSources(
         };
       }
 
-      const page = await fetchRemoteCatalog(source, { keyword, page: 1 }, signal);
+      const found = await remote[index];
+      const items = found ?? await matchCatalog(source, item =>
+        [item.title, item.subtitle, item.director, ...item.actors, ...item.tags]
+          .some(field => field?.toLowerCase().includes(q)), await categoryHint, signal);
       return {
         sourceId: source.id,
         sourceName: source.name,
-        items: page.items,
+        items,
+        catalogOnly: found === undefined,
         latencyMs: Math.round(performance.now() - start),
       };
     })
@@ -1807,26 +1878,15 @@ async function lookupSource(src: VodSource, current: MediaItem, signal?: AbortSi
   const start = performance.now();
   const target = normalizeMediaTitle(current.title);
   const sourceId = src.id;
-  let candidates: MediaItem[];
-  let searchBlocked = false;
-  try {
-    const page = await fetchRemoteCatalog(src, { keyword: extractSearchTitle(current.title), page: 1 }, signal);
-    candidates = page.items;
-  } catch (err) {
-    if (signal?.aborted || !(err instanceof Error && err.message.includes('接口禁止关键词搜索'))) throw err;
-    // A source may allow its catalogue but not search. Use only pages already loaded for this configuration.
-    candidates = Array.from(catalogPages.values())
-      .filter(entry => entry.expires > Date.now() && entry.network === sourceNetworkKey(src))
-      .flatMap(entry => entry.page.items);
-    searchBlocked = true;
-  }
+  const found = await keywordSearch(src, extractSearchTitle(current.title), signal);
+  const candidates = found ?? await matchCatalog(src, item => normalizeMediaTitle(item.title) === target, current, signal);
 
   let best = pickBestTitleMatch(candidates, current, target);
-  if (!best) return { sourceId, message: searchBlocked ? '接口禁止搜索' : '未搜到同名影片' };
+  if (!best) return { sourceId, message: found === undefined ? '片单内未找到' : '未搜到同名影片' };
   if (!best.lines.length) {
     const ids = best.id.slice(sourceId.length + 2);
     if (/^\d+$/.test(ids)) {
-      const data = await fetchJsonViaSource(src, buildVodApiUrl(src.url, { ac: 'detail', ids }), signal);
+      const data = await fetchJsonViaSource(src, buildVodApiUrl(src.url, { ac: detailAction(src), ids }), signal);
       const raw = data.list?.find(row => String(row.vod_id) === ids);
       if (raw && normalizeMediaTitle(raw.vod_name || '') === target) best = mapMacCmsItem(raw, src);
     }
@@ -1952,8 +2012,8 @@ function parseJsonLoose(raw: string): unknown {
   }
 }
 
-export function parseSourceImportDetailed(raw: string): SourceImportSummary {
-  const parsed = parseJsonLoose(raw);
+export function parseSourceImportDetailed(raw: string, address?: string): SourceImportSummary {
+  const parsed = raw.trimStart().startsWith('<') ? xmlSourceList(raw, address) : parseJsonLoose(raw);
 
   // Format 1: TVBox config ({ sites: [...] })
   if (
@@ -1998,18 +2058,18 @@ export function parseSourceImportDetailed(raw: string): SourceImportSummary {
         return;
       }
 
-      // HTTP(S) XML MacCMS API (TVBox type=0) — try normalizing /at/xml to JSON endpoint if applicable
+      // TVBox type=0 requires the original XML path, including any query parameters.
       if (siteType === 0 && /^https?:\/\//i.test(rawApi)) {
-        const normalizedUrl = rawApi.replace(/\/at\/xml\/?$/i, '/');
         sources.push({
           id: `tvbox-${rawKey}-${Date.now()}-${idx}`,
           name: rawName,
           type: 'maccms',
-          url: normalizedUrl,
-          enabled: normalizedUrl !== rawApi || rawApi.includes('/provide/vod'),
+          format: 'xml',
+          url: rawApi,
+          enabled: true,
           useProxy: true,
           priority: 20 + idx,
-          description: '从 TVBox 配置导入（原 type=0 接口，请测速确认支持 JSON 返回）',
+          description: '从 TVBox 配置导入（MacCMS XML 采集接口）',
         });
         return;
       }
@@ -2105,6 +2165,7 @@ export function parseSourceImportDetailed(raw: string): SourceImportSummary {
             : `imported-${Date.now()}-${idx}`,
         name,
         type,
+        ...(type === 'maccms' && (rawType === 'xml' || obj.format === 'xml') ? {format: 'xml' as const} : {}),
         url,
         enabled: obj.enabled !== false,
         useProxy: obj.useProxy !== false,
@@ -2137,7 +2198,7 @@ export async function fetchAndParseSourceImportUrl(
     throw new Error('订阅地址必须以 http:// 或 https:// 开头');
   }
 
-  if (isPackagedRuntime()) return parseSourceImportDetailed(await readClientText(trimmed));
+  if (isPackagedRuntime()) return parseSourceImportDetailed(await readClientText(trimmed), trimmed);
 
   const proxyUrl = `/api/proxy/config?url=${encodeURIComponent(trimmed)}`;
   const res = await fetch(proxyUrl);
@@ -2146,5 +2207,5 @@ export async function fetchAndParseSourceImportUrl(
     throw new Error(errBody?.error || `读取订阅地址失败（HTTP ${res.status}）`);
   }
   const text = await res.text();
-  return parseSourceImportDetailed(text);
+  return parseSourceImportDetailed(text, trimmed);
 }

@@ -11,20 +11,45 @@ export function preferNativeHls(mobile: boolean, support: CanPlayTypeResult): bo
     return mobile && support === 'probably';
 }
 
-// 仅使用本机响应头中的固定标记，不展示请求地址、响应正文或异常内容。
-export function mediaDiagnostic(status: number, fragment: boolean, details: unknown): string {
+function mediaOrigin(details: unknown) {
     const response = details as { getResponseHeader?: (name: string) => string | null; headers?: Headers } | null;
-    let marker: string | null | undefined;
     try {
-        marker = response?.getResponseHeader?.('X-Wind-Origin') ?? response?.headers?.get('X-Wind-Origin');
+        return response?.getResponseHeader?.('X-Wind-Origin') ?? response?.headers?.get('X-Wind-Origin');
     } catch {
-        marker = null;
+        return null;
     }
-    const source = marker === 'geo-blocked' ? '地区限制（仅限中国大陆网络，请关闭代理或将该域名设为直连/换其他片源）'
-        : marker === 'local' ? '本机转发'
+}
+
+export function isRegionBlocked(details: unknown) {
+    return mediaOrigin(details) === 'geo-blocked';
+}
+
+// Show only the hostname of the failed relay request. Paths and queries can contain signatures.
+function relayMediaHost(details: unknown, base?: string | null) {
+    if (!base) return;
+    try {
+        const response = details as { responseURL?: string; url?: string };
+        const relay = new URL(response.responseURL || response.url || '');
+        if (relay.origin !== base || relay.pathname !== '/media') return;
+        const media = new URL(relay.searchParams.get('url') || '');
+        if (/^https?:$/.test(media.protocol) && /^[a-z0-9.-]+$/i.test(media.hostname)) return media.hostname;
+    } catch {
+        return;
+    }
+}
+
+export function mediaDiagnostic(status: number, fragment: boolean, details: unknown, base?: string | null): string {
+    const marker = mediaOrigin(details);
+    const stage = `${fragment ? '视频分片' : '播放列表'} · HTTP ${status}`;
+    if (marker === 'geo-blocked') {
+        const host = relayMediaHost(details, base);
+        const tip = host ? `若在中国大陆使用代理，请将 ${host} 设为直连后重试，或切换片源。` : '请在支持的地区播放或切换片源。';
+        return `地区限制 · ${tip} ${stage}`;
+    }
+    const source = marker === 'local' ? '本机转发'
             : marker === 'upstream' ? '上游响应'
                 : marker === 'transport' ? '网络连接' : '来源未确认';
-    return `${source} · ${fragment ? '视频分片' : '播放列表'} · HTTP ${status}`;
+    return `${source} · ${stage}`;
 }
 
 export interface SwitchLineCandidate {

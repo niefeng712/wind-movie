@@ -18,10 +18,17 @@
 
 1. 统一 package.json、Cargo.toml、tauri.conf.json 和源管理页的版本号。推送到 main 时自动构建 Windows 和 Android，无需预先创建标签。
 2. 需要手动触发时，在 Actions → Build and Release Multi-Platform → Run workflow 中选择 main。标签留空或填写与 package.json 一致的稳定版标签。仅在需要发布 Apple 平台时启用 `include_apple`。
-3. 所选平台构建成功且必需附件均已上传后，流程会生成 latest.json 并公开 Release。失败时检查 Actions 日志，保留草稿以便重试。v3.2.3 仅发布 Windows 和 Android。
+3. 所选平台构建成功且必需附件均已上传后，流程会生成 latest.json 并公开 Release。失败时检查 Actions 日志，保留草稿以便重试。v3.2.4 仅发布 Windows 和 Android。
+
+## v3.2.4 的源管理与数据迁移
+
+- “添加数据源”可选择苹果 CMS v10 JSON 或 XML。使用源站提供的完整 XML 接口地址，例如 `https://example.com/api.php/provide/vod/at/xml/`。TVBox 的 `type=0` 源保留 XML 路径。
+- “导出源”保存 JSON 配置。另一台设备打开“源管理 → 批量导入源 → 从本地文件导入”，选择该文件即可合并，重复地址会跳过。也支持 TVBox JSON 和 XML 源列表，例如 `<sources><source name="示例" url="https://example.com/api.php/provide/vod/at/xml/"/></sources>`。单页 RSS 片单没有订阅地址，请用接口链接添加。
+- 发布包不包含个人添加的源。Windows 原地升级通常保留旧数据。如需迁移收藏和进度，请使用“导出完整备份”和“导入备份文件”。备份与源文件可能包含私人接口信息，请勿公开上传。
+- Android 打包时从 `scripts/android/` 复制系统保存窗口插件。调试证书可能随构建变化，签名不同时无法覆盖安装。旧版导出无响应时，先保留旧应用和数据。如两端的源相同，可用 Windows 导出的源文件迁移片源，手机独有的收藏和进度需要另行备份。
 
 ## 二、关于「直连播放」与「内置跨域中转」的说明
 
-- **不需要挂 VPN / 梯子**：界面中的「跨域中转」并非网络翻墙代理，而是网页版自带的一段服务端转发代码，仅用于解决个别视频站未开启浏览器 CORS 跨域头时的播放拦截。
-- **默认直连播放**：大多数开源与常规 HLS 源无需开启中转即可直接流畅播放。
-- **客户端无跨域限制**：通过上述流水线打包出来的 Windows `.exe`、macOS `.dmg`、Android `.apk`、iOS `.ipa` 客户端直接访问源站，不受浏览器 CORS 限制。
+- 网页版的内置中转处理浏览器跨域请求。Windows 的“接口网络”只控制片库请求，播放域名可能与片库域名不同，直连仍受系统 TUN 路由影响。
+- 确认本人在允许播放的地区后，可将 Windows 地区限制提示中的播放域名设为直连再重试。若仍受限，请切换其他可用片源。
+- 部分接口限制关键词搜索。标注“片单内”的结果来自已加载的片单和相关分类的前两页，可能不全。换源找不到同一期时保留当前播放。

@@ -331,6 +331,16 @@ fn is_retryable_status(code: u16) -> bool {
     matches!(code, 403 | 404 | 408 | 429 | 500 | 502 | 503 | 504 | 520..=526)
 }
 
+// Only reject HTML here. The client validates the full XML feed before using it.
+fn looks_like_html(text: &str) -> bool {
+    let start = text.trim_start_matches('\u{feff}').trim_start();
+    if !start.starts_with('<') {
+        return false;
+    }
+    let prefix: String = start.chars().take(32).collect::<String>().to_ascii_lowercase();
+    !["<?xml", "<rss", "<sources", "<sites", "<!--"].iter().any(|p| prefix.starts_with(*p))
+}
+
 async fn send_get(
     client: &reqwest::Client,
     target: &str,
@@ -340,7 +350,7 @@ async fn send_get(
     let mut req = client
         .get(target)
         .timeout(remaining.min(Duration::from_secs(14)))
-        .header("Accept", "application/json, text/plain, */*")
+        .header("Accept", "application/json, application/xml, text/xml, text/plain, */*")
         .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
 
     if send_referer {
@@ -370,10 +380,35 @@ async fn send_get(
     if trimmed.is_empty() {
         return Err((true, "返回空内容".to_string()));
     }
-    if trimmed.starts_with('<') {
+    if looks_like_html(trimmed) {
         return Err((true, "返回了网页HTML(可能被拦截或接口有误)".to_string()));
     }
     Ok(text)
+}
+
+// The webview supplies JSON, never a path. Only the native save dialog chooses a destination.
+#[tauri::command]
+async fn save_json_file(kind: String, content: String) -> Result<serde_json::Value, String> {
+    let filename = match kind.as_str() {
+        "sources" => "wind-movie-sources.json",
+        "backup" => "wind-movie-backup.json",
+        _ => return Err("不支持的导出类型".into()),
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("保存 JSON 文件")
+            .add_filter("JSON", &["json"])
+            .set_file_name(filename)
+            .save_file()
+        else {
+            return Ok(serde_json::json!({ "cancelled": true }));
+        };
+        if !path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("json")) {
+            return Err("请使用 .json 文件名".to_string());
+        }
+        std::fs::write(&path, content.as_bytes()).map_err(|_| "无法写入所选文件".to_string())?;
+        Ok(serde_json::json!({ "cancelled": false, "path": path.to_string_lossy() }))
+    }).await.map_err(|_| "保存任务失败".to_string())?
 }
 
 #[tauri::command]
@@ -722,6 +757,15 @@ async fn send_media_get(
 #[cfg(test)]
 mod media_tests {
     use super::*;
+    #[test]
+    fn feed_accepts_xml_without_accepting_html_pages() {
+        for text in ["\u{feff} <?xml version=\"1.0\"?><rss/>", "<rss><list/></rss>",
+                     "<sources/>", "<sites/>", "{\"list\":[]}", "#EXTM3U"] {
+            assert!(!looks_like_html(text));
+        }
+        assert!(looks_like_html("<!DOCTYPE html><html>"));
+        assert!(looks_like_html("  <HTML>"));
+    }
     #[test]
     fn update_resume_requires_matching_range_and_size() {
         assert!(valid_update_range(Some("bytes 10-99/100"), 10, Some(100), Some(90)));
@@ -2872,6 +2916,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             cancel_feed,
             native_fetch_text,
+            save_json_file,
             log_webview_result,
             get_local_media_proxy_base,
             check_desktop_update,

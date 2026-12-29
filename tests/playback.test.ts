@@ -180,7 +180,7 @@ test('片源分别回报，检索受限时只复用同一接口片单，搜索�
     return result;
   };
   const first = await lookup();
-  assert.equal(first.get('restricted'), '接口禁止搜索');
+  assert.equal(first.get('restricted'), '第1集');
   assert.equal(first.get('detail'), '第1集');
   assert.equal(first.get('other'), '未搜到同名影片');
   assert.equal(first.has('disabled'), false);
@@ -188,7 +188,9 @@ test('片源分别回报，检索受限时只复用同一接口片单，搜索�
   await fetchRemoteCatalog(restricted, { page: 1 });
   assert.equal((await lookup()).get('restricted'), '第1集');
   restricted.url += '/changed';
-  assert.equal((await lookup()).get('restricted'), '接口禁止搜索');
+  assert.equal((await lookup()).get('restricted'), '第1集');
+  assert.ok(calls.some(url => url.pathname === '/api/changed' && !url.searchParams.has('wd')));
+  assert.equal(calls.filter(url => url.hostname === 'restricted.invalid' && url.searchParams.has('wd')).length, 2);
 });
 
 test('卡顿恢复只计算播放位置连续缓冲，跳过远端区间', () => {

@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { probePlayback } from '../services/mediaProbe';
 import { validBackupUrls } from '../services/feedNetwork';
+import { newSources, saveJsonFile } from '../services/sourceFiles';
 import { DEFAULT_GENRES } from '../data/catalog';
 import {
   clearAllLocalData,
@@ -98,7 +99,7 @@ export function SourceManagerView({
   const isDesktopApp = useMemo(() => isTauriRuntime(), []);
 
   // In-app update check state
-  const CURRENT_VERSION = '3.2.3';
+  const CURRENT_VERSION = '3.2.4';
   const [pendingBackup, setPendingBackup] = useState<BackupPayload | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
@@ -356,16 +357,18 @@ export function SourceManagerView({
   // Add source form
   const [showAddForm, setShowAddForm] = useState(false);
   const [newName, setNewName] = useState('');
-  const [newType, setNewType] = useState<VodSourceType>('maccms');
+  const [newType, setNewType] = useState<VodSourceType | 'xml'>('maccms');
   const [newUrl, setNewUrl] = useState('');
   const [newProxy, setNewProxy] = useState(true);
   const [newDesc, setNewDesc] = useState('');
 
-  // Import JSON / TVBox subscription modal state
+  // Importing sources only merges new entries. Restoring a full backup requires confirmation.
   const [showImportBox, setShowImportBox] = useState(false);
   const [importText, setImportText] = useState('');
   const [importUrl, setImportUrl] = useState('');
   const [importingUrl, setImportingUrl] = useState(false);
+  const [saving, setSaving] = useState<'sources' | 'backup' | null>(null);
+  const sourceFileRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const flash = (type: 'ok' | 'err', text: string) => {
@@ -431,7 +434,8 @@ export function SourceManagerView({
     const created: VodSource = {
       id: `src-${Date.now()}`,
       name,
-      type: newType,
+      type: newType === 'xml' ? 'maccms' : newType,
+      ...(newType === 'xml' ? { format: 'xml' } : {}),
       url,
       enabled: true,
       useProxy: newProxy,
@@ -466,9 +470,8 @@ export function SourceManagerView({
       );
       return;
     }
-    const existingUrls = new Set(sources.map((s) => s.url));
-    const fresh = summary.sources.filter((s) => !existingUrls.has(s.url));
-    onUpdateSources([...sources, ...fresh]);
+    const fresh = newSources(sources, summary.sources);
+    if (fresh.length) onUpdateSources(prev => [...prev, ...(prev === sources ? fresh : newSources(prev, summary.sources))]);
     setShowImportBox(false);
     setImportText('');
     setImportUrl('');
@@ -488,17 +491,27 @@ export function SourceManagerView({
     }
   };
 
-  const handleImportSourcesJson = () => {
+  const importSourceText = (text: string) => {
     try {
-      applyImportSummary(parseSourceImportDetailed(importText));
+      applyImportSummary(parseSourceImportDetailed(text));
     } catch (err) {
-      flash('err', err instanceof Error ? err.message : 'JSON 解析失败');
+      flash('err', err instanceof Error && !(err instanceof SyntaxError)
+        ? err.message : '源配置解析失败，请检查 JSON 或 XML 格式');
+    }
+  };
+
+  const handleSourceFile = async (file?: File) => {
+    if (!file) return;
+    try {
+      importSourceText(await file.text());
+    } catch {
+      flash('err', '无法读取源文件，请检查文件权限后重试');
     }
   };
 
   const handleImportTvboxUrl = async () => {
     if (!importUrl.trim()) {
-      flash('err', '请输入 TVBox 或 JSON 源订阅地址');
+      flash('err', '请输入 TVBox、JSON 或 XML 订阅地址');
       return;
     }
     setImportingUrl(true);
@@ -506,33 +519,23 @@ export function SourceManagerView({
       const summary = await fetchAndParseSourceImportUrl(importUrl);
       applyImportSummary(summary);
     } catch (err) {
-      flash('err', err instanceof Error ? err.message : '拉取订阅地址失败');
+      flash('err', err instanceof Error && !(err instanceof SyntaxError) ? err.message : '无法解析订阅，请检查 JSON 或 XML 格式');
     } finally {
       setImportingUrl(false);
     }
   };
 
-  const handleExportSources = () => {
-    const blob = new Blob([JSON.stringify({ sources }, null, 2)], {
-      type: 'application/json',
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'wind-movie-sources.json';
-    a.click();
-    URL.revokeObjectURL(url);
-  };
-
-  const handleExportBackup = () => {
-    const blob = new Blob([exportBackupJson()], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `wind-movie-backup-${new Date().toISOString().slice(0, 10)}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-    flash('ok', '已导出完整配置与历史记录备份');
+  const handleExport = async (kind: 'sources' | 'backup') => {
+    if (saving) return;
+    setSaving(kind);
+    try {
+      const content = kind === 'sources' ? JSON.stringify({ sources }, null, 2) : exportBackupJson();
+      flash('ok', await saveJsonFile({ kind, content }));
+    } catch {
+      flash('err', '保存失败，请检查文件权限和可用空间，或换一个保存位置');
+    } finally {
+      setSaving(null);
+    }
   };
 
   const handleImportBackupFile = (file?: File) => {
@@ -567,7 +570,7 @@ export function SourceManagerView({
             源管理与设置
           </h1>
           <p className="mt-1 text-sm text-ink-muted">
-            兼容 TVBox 订阅 / 小猫影视 / MacCMS v10 JSON 接口与 M3U8 清单 · 实时直连源站最新内容，无需手动采集
+            支持苹果 CMS v10 的 JSON 和 XML 接口、TVBox 订阅、小猫影视与 M3U8 清单
           </p>
         </div>
 
@@ -596,11 +599,12 @@ export function SourceManagerView({
 
           <button
             type="button"
-            onClick={handleExportSources}
+            disabled={saving !== null}
+            onClick={() => handleExport('sources')}
             className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-hairline bg-surface px-3.5 py-2 text-xs font-medium text-ink transition-colors hover:bg-surface-hover"
           >
             <Download className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>导出源</span>
+            <span>{saving === 'sources' ? '保存中…' : '导出源'}</span>
           </button>
 
           <button
@@ -620,9 +624,9 @@ export function SourceManagerView({
       {message && (
         <div
           role="status"
-          className={`mt-4 rounded-lg border px-4 py-2.5 text-xs font-medium ${message.type === 'ok'
-            ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300'
-            : 'border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-300'
+          className={`pointer-events-none fixed left-1/2 top-5 z-50 w-max max-w-[90vw] -translate-x-1/2 break-words rounded-lg border bg-surface px-4 py-2.5 text-xs font-medium shadow-lg ${message.type === 'ok'
+            ? 'border-emerald-500/30 text-emerald-600 dark:text-emerald-300'
+            : 'border-rose-500/30 text-rose-600 dark:text-rose-300'
             }`}
         >
           {message.text}
@@ -651,10 +655,11 @@ export function SourceManagerView({
             <span className="font-medium text-ink">源类型</span>
             <select
               value={newType}
-              onChange={(e) => setNewType(e.target.value as VodSourceType)}
+              onChange={(e) => setNewType(e.target.value as typeof newType)}
               className="rounded-lg border border-hairline bg-canvas px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none"
             >
-              <option value="maccms">MacCMS v10 JSON 接口</option>
+              <option value="maccms">苹果 CMS v10 JSON 接口</option>
+              <option value="xml">苹果 CMS v10 XML 接口</option>
               <option value="m3u8">M3U8 播放列表</option>
               <option value="js-rule">声明式 JSON 扩展规则</option>
             </select>
@@ -668,12 +673,12 @@ export function SourceManagerView({
               value={newUrl}
               onInput={e => (e.currentTarget.form?.elements.namedItem('backups') as HTMLTextAreaElement | null)?.setCustomValidity('')}
               onChange={(e) => setNewUrl(e.target.value)}
-              placeholder="https://example.com/api.php/provide/vod/"
+              placeholder={newType === 'xml' ? 'https://example.com/api.php/provide/vod/at/xml/' : 'https://example.com/api.php/provide/vod/'}
               className="rounded-lg border border-hairline bg-canvas px-3 py-2 font-mono text-sm text-ink focus:border-accent focus:outline-none"
             />
           </label>
 
-          {packagedApp && newType === 'maccms' && (
+          {packagedApp && (newType === 'maccms' || newType === 'xml') && (
             <label className="flex flex-col gap-1.5 text-xs md:col-span-2">
               <span className="font-medium text-ink">备用接口（可选，最多两个）</span>
               <textarea name="backups" rows={2}
@@ -730,21 +735,33 @@ export function SourceManagerView({
         </form>
       )}
 
-      {/* Bulk import JSON / TVBox subscription box */}
+      {/* Bulk source import */}
       {showImportBox && (
         <div className="mt-5 rounded-2xl border border-hairline bg-surface p-5">
-          <p className="text-sm font-semibold text-ink">批量导入源（兼容 TVBox JSON 订阅）</p>
+          <p className="text-sm font-semibold text-ink">批量导入源</p>
           <p className="mt-1 text-xs text-ink-muted">
-            支持 TVBox <code className="font-mono text-ink">{'{ "sites": [...] }'}</code>（含注释容错）、源数组或{' '}
-            <code className="font-mono text-ink">{'{ "sources": [...] }'}</code> 格式，自动跳过重复地址；TVBox 原生 JAR/Spider 规则在网页端无法运行，会自动停用或跳过。
+            支持本应用导出的 JSON 源文件、源数组、TVBox JSON 订阅和 XML 源列表。自动跳过重复地址，保留已有源和观看记录。JAR/Spider 规则会停用或跳过。
           </p>
+
+          <button type="button" onClick={() => sourceFileRef.current?.click()}
+            className="mt-3 inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-hairline bg-canvas px-4 py-2 text-xs font-medium text-ink hover:bg-surface-hover">
+            <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+            从本地文件导入
+          </button>
+          <input ref={sourceFileRef} type="file" className="hidden"
+            accept=".json,.xml,.txt,application/json,application/xml,text/xml,text/plain"
+            onChange={(e) => {
+              const file = e.currentTarget.files?.[0];
+              e.currentTarget.value = '';
+              void handleSourceFile(file);
+            }} />
 
           <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center">
             <input
               type="url"
               value={importUrl}
               onChange={(e) => setImportUrl(e.target.value)}
-              placeholder="输入 TVBox / JSON 订阅链接（https://.../tvbox.json）"
+              placeholder="输入 TVBox、JSON 或 XML 订阅链接"
               className="flex-1 rounded-lg border border-hairline bg-canvas px-3 py-2 font-mono text-xs text-ink focus:border-accent focus:outline-none"
             />
             <button
@@ -761,7 +778,7 @@ export function SourceManagerView({
             rows={6}
             value={importText}
             onChange={(e) => setImportText(e.target.value)}
-            placeholder={`或者直接粘贴 TVBox / JSON 配置文本：\n{\n  "sites": [\n    {\n      "key": "baofeng",\n      "name": "暴风资源",\n      "type": 1,\n      "api": "https://example.com/api.php/provide/vod/"\n    }\n  ]\n}`}
+            placeholder={`也可以直接粘贴 JSON 或 XML 源列表，例如\n<sources>\n  <source name="示例" url="https://example.com/api.php/provide/vod/at/xml/" />\n</sources>`}
             className="mt-3 w-full rounded-xl border border-hairline bg-canvas p-3 font-mono text-xs text-ink focus:border-accent focus:outline-none"
           />
           <div className="mt-3 flex justify-end gap-2">
@@ -774,7 +791,7 @@ export function SourceManagerView({
             </button>
             <button
               type="button"
-              onClick={handleImportSourcesJson}
+              onClick={() => importSourceText(importText)}
               className="cursor-pointer rounded-lg bg-accent px-4 py-2 text-xs font-semibold text-accent-ink"
             >
               导入粘贴内容
@@ -866,7 +883,7 @@ export function SourceManagerView({
                     )}
                   </td>
                   <td className="whitespace-nowrap px-4 py-4 text-ink-muted">
-                    {TYPE_LABELS[src.type]}
+                    {src.format === 'xml' || src.lastProbe?.detectedFormat === 'maccms-xml' ? 'MacCMS XML' : TYPE_LABELS[src.type]}
                   </td>
                   <td className="whitespace-nowrap px-4 py-4">
                     {src.type === 'builtin' ? (
@@ -1161,17 +1178,18 @@ export function SourceManagerView({
         <section className="rounded-2xl border border-hairline bg-surface p-6">
           <h2 className="font-display text-lg font-semibold text-ink">数据备份与维护</h2>
           <p className="mt-2 text-xs leading-relaxed text-ink-muted">
-            所有追剧收藏、精确续播历史、片头片尾规则与自定义数据源均安全保存于本地浏览器。建议定期导出 JSON 备份文件以便多设备同步或推送到 GitHub 留存。
+            收藏、观看记录、片头片尾规则与自定义源保存在本机。换设备或卸载前请导出完整备份，确认文件可用后妥善保管，勿公开分享。
           </p>
 
           <div className="mt-6 flex flex-wrap items-center gap-3">
             <button
               type="button"
-              onClick={handleExportBackup}
+              disabled={saving !== null}
+              onClick={() => handleExport('backup')}
               className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-accent px-4 py-2 text-xs font-semibold text-accent-ink hover:opacity-90"
             >
               <Download className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>导出完整备份</span>
+              <span>{saving === 'backup' ? '保存中…' : '导出完整备份'}</span>
             </button>
 
             <button
@@ -1185,7 +1203,7 @@ export function SourceManagerView({
             <input
               ref={fileInputRef}
               type="file"
-              accept="application/json"
+              accept=".json,application/json"
               className="hidden"
               onChange={(e) => {
                 handleImportBackupFile(e.target.files?.[0]);

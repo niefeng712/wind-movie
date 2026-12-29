@@ -21,7 +21,7 @@ export async function probePlayback(source: VodSource): Promise<string> {
       const parsed = new URL(url);
       if (!['http:', 'https:'].includes(parsed.protocol)) return stage + '地址无效';
       const response = await fetch(url, { signal: controller.signal });
-      if (!response.ok) return mediaDiagnostic(response.status, fragment, response);
+      if (!response.ok) return mediaDiagnostic(response.status, fragment, response, base);
       if (fragment) {
         const reader = response.body?.getReader();
         const bytes = reader ? (await reader.read()).value : new Uint8Array(await response.arrayBuffer());

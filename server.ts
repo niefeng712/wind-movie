@@ -229,12 +229,12 @@ async function createServer() {
     }
   });
 
-  // MacCMS v10 VOD JSON proxy (solves CORS & mixed-content errors)
+  // MacCMS JSON/XML proxy (solves CORS & mixed-content errors)
   app.get('/api/proxy/vod', async (req: Request, res: Response) => {
     const rawUrl = typeof req.query.url === 'string' ? req.query.url : '';
     try {
       const target = await validateExternalUrl(rawUrl);
-      const upstream = await fetchWithTimeout(target, 'application/json, text/plain, */*');
+      const upstream = await fetchWithTimeout(target, 'application/json, application/xml, text/xml, text/plain, */*');
       if (!upstream.ok) {
         res.status(upstream.status).json({
           error: `源站返回错误状态 HTTP ${upstream.status}`,
@@ -243,11 +243,17 @@ async function createServer() {
       }
       const text = await readTextCapped(upstream);
       const cleaned = text.replace(/^\uFEFF/, '').trim();
+      // Never render untrusted markup. The client parses and validates XML before accepting a feed.
+      if (/^<(?:\?xml|rss\b|!--)/i.test(cleaned)) {
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.type('text/plain').send(cleaned);
+        return;
+      }
       let data: unknown;
       try {
         data = JSON.parse(cleaned);
       } catch {
-        res.status(502).json({ error: '源站返回的不是有效的 JSON 数据（请确认接口地址是否以 /api.php/provide/vod/ 结尾）' });
+        res.status(502).json({ error: '源站未返回有效的 JSON 或 XML 片单' });
         return;
       }
       res.setHeader('Cache-Control', 'public, max-age=120');
@@ -263,12 +269,12 @@ async function createServer() {
     }
   });
 
-  // Remote config text proxy (supports TVBox JSON configs with comments)
+  // Remote config text proxy (TVBox JSON and XML source lists)
   app.get('/api/proxy/config', async (req: Request, res: Response) => {
     const rawUrl = typeof req.query.url === 'string' ? req.query.url : '';
     try {
       const target = await validateExternalUrl(rawUrl);
-      const upstream = await fetchWithTimeout(target, 'application/json, text/plain, */*');
+      const upstream = await fetchWithTimeout(target, 'application/json, application/xml, text/xml, text/plain, */*');
       if (!upstream.ok) {
         res.status(upstream.status).json({
           error: `订阅地址返回错误状态 HTTP ${upstream.status}`,
@@ -277,6 +283,7 @@ async function createServer() {
       }
       const text = await readTextCapped(upstream);
       const cleaned = text.replace(/^\uFEFF/, '');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
       res.setHeader('Cache-Control', 'no-store');
       res.send(cleaned);

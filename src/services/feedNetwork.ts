@@ -1,12 +1,13 @@
 import type { VodSource } from '../types/movie';
+import { parseXmlCatalog } from './xmlFeed';
 
-type Result = { text: string; endpoint: string };
+type Result = { text: string; endpoint: string; xml: boolean };
 type Flight = { controller: AbortController; users: number; promise: Promise<Result> };
 const pending = new Map<string, Flight>();
 const preferred = new Map<string, number>();
 const aborted = () => new DOMException('已取消', 'AbortError');
 export function networkKey(s: VodSource) {
-  return JSON.stringify([s.id, s.url, s.useProxy, s.apiRoute ?? 'auto', s.backupUrls]);
+  return JSON.stringify([s.id, s.url, s.useProxy, s.apiRoute ?? 'auto', s.backupUrls, s.format]);
 }
 
 export function validBackupUrls(primary: string, values: unknown): string[] {
@@ -29,6 +30,18 @@ export function validBackupUrls(primary: string, values: unknown): string[] {
   return urls;
 }
 
+const maotaiFeeds = [
+  'https://caiji.maotaizy.cc/api.php/provide/vod/',
+  'https://maotaiziyuan.com/api.php/provide/vod/',
+  'https://maotaizy.com/api.php/provide/vod/',
+];
+
+// These public feeds explicitly reject wd (1002). Custom feeds may support it.
+export function catalogOnlyFeed(source: VodSource) {
+  const known = (url: string) => maotaiFeeds.includes(url.replace(/\/at\/(?:xml|json)\/?$/i, '/'));
+  return known(source.url) && validBackupUrls(source.url, source.backupUrls).every(known);
+}
+
 function backupEndpoints(source: VodSource) {
   if (source.backupUrls?.length) return validBackupUrls(source.url, source.backupUrls);
   // Match the full base URL so custom paths and authenticated feeds stay untouched.
@@ -38,19 +51,19 @@ function backupEndpoints(source: VodSource) {
     return ['https://apibfzy.com/api.php/provide/vod/'];
   }
   // Official sites listed at https://caiji.maotaizy.cc/help/index.html share the same VOD IDs.
-  if (source.url === 'https://caiji.maotaizy.cc/api.php/provide/vod/') {
-    return [
-      'https://maotaiziyuan.com/api.php/provide/vod/',
-      'https://maotaizy.com/api.php/provide/vod/',
-    ];
-  }
+  if (source.url === maotaiFeeds[0]) return maotaiFeeds.slice(1);
   return [];
 }
 
 // Only forward client query fields. Credentials belong to the configured endpoint.
 function candidates(source: VodSource, target: string) {
+  function apiUrl(base: string, url: URL) {
+    if (source.format === 'xml' && /\/api\.php\/provide\/vod\/?$/i.test(new URL(base).pathname)
+        && !/[?#]/.test(base)) url.searchParams.set('at', 'xml');
+    return url.href;
+  }
   const query = new URL(target).searchParams;
-  const urls = [target];
+  const urls = [apiUrl(source.url, new URL(target))];
   for (const base of backupEndpoints(source)) {
     try {
       const mirror = new URL(base);
@@ -58,7 +71,8 @@ function candidates(source: VodSource, target: string) {
       for (const key of ['ac','pg','ids','wd','t','year','area','lang']) {
         if (query.has(key)) mirror.searchParams.set(key, query.get(key)!);
       }
-      if (!urls.includes(mirror.href)) urls.push(mirror.href);
+      const candidate = apiUrl(base, mirror);
+      if (!urls.includes(candidate)) urls.push(candidate);
     } catch { continue; }
   }
   return urls;
@@ -131,15 +145,17 @@ function race(source: VodSource, target: string, signal: AbortSignal, read: Read
       running++;
       if (next < order.length) timer = setTimeout(launch, 2000);
       try {
-        const text = await read(url, group.signal);
+        const raw = await read(url, group.signal);
         if (done) return;
+        const xml = raw.trimStart().startsWith('<');
+        const text = xml ? JSON.stringify(parseXmlCatalog(raw)) : raw;
         if (inspect(text, query) === 'valid') {
           if (preferred.size >= 256) preferred.clear();
           preferred.set(key, idx);
-          finish({ text, endpoint });
+          finish({ text, endpoint, xml });
           return;
         }
-        empty = { text, endpoint };
+        empty = { text, endpoint, xml };
       } catch (err) {
         if (done) return;
         const msg = err instanceof Error ? err.message : '请求失败';

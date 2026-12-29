@@ -61,6 +61,7 @@ export interface VodSource {
   id: string;
   name: string;
   type: VodSourceType;
+  format?: 'xml';
   url: string;
   enabled: boolean;
   useProxy: boolean;
@@ -146,6 +147,7 @@ export interface SourceSearchResult {
   sourceId: string;
   sourceName: string;
   items: MediaItem[];
+  catalogOnly?: boolean;
   latencyMs: number;
   error?: string;
 }

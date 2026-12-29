@@ -55,7 +55,7 @@ export function useSourceChoices(item: MediaItem | null, sources: VodSource[], e
           row.item = target;
           row.selection = selection;
           const count = target.lines[0]?.episodes.length ?? 0;
-          row.label = selection ? '同集可切换' : count > 1 ? count + '集' : target.lines.length + '线';
+          row.label = selection ? '' : count > 1 ? count + '集' : target.lines.length + '线';
         }
       }
       rows.push(row);
@@ -96,7 +96,7 @@ export function SourceSwitcher({ state, onSelect, sidebar = false }: {
                 item ? 'cursor-pointer border-hairline bg-canvas text-ink hover:border-accent/60 hover:bg-surface-hover' :
                   'border-hairline text-ink-muted')}>
             <span className="truncate" title={name}>{name}</span>
-            <span className="shrink-0 text-[11px] opacity-80">{label}</span>
+            {label && <span className="shrink-0 text-[11px] opacity-80">{label}</span>}
           </button>
         ))}
       </div>

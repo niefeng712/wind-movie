@@ -76,9 +76,11 @@ async def exercise(browser, folder, mobile):
     await panel.get_by_text('非凡', exact=True).wait_for()
     assert await panel.locator('button').count() == 7  # Six sources and refresh
     await page.get_by_role("button", name="20261224", exact=True).click()
-    await panel.get_by_text("同集可切换").wait_for()
+    await panel.locator('button:enabled').filter(has_text='非凡').wait_for()
+    assert await panel.get_by_text('同集可切换').count() == 0
+    assert await panel.get_by_role('button', name='非凡', exact=True).is_enabled()
     assert await panel.get_by_text('检索中').count() > 0
-    for reason in ['未搜到同名影片', '未匹配到本集或本期', '无播放地址', '接口禁止搜索']:
+    for reason in ['未搜到同名影片', '未匹配到本集或本期', '无播放地址', '片单内未找到']:
         await panel.get_by_text(reason, exact=True).wait_for()
         assert await panel.get_by_text(reason, exact=True).locator('..').is_disabled()
     await page.wait_for_function("document.querySelector('video')?.currentTime > 6")
@@ -96,6 +98,42 @@ async def exercise(browser, folder, mobile):
     await page.close()
 
 
+async def region_error(browser):
+    page = await browser.new_page()
+    page.set_default_timeout(10000)
+    await page.add_init_script(INIT + """
+      const invoke = window.__TAURI_INTERNALS__.invoke;
+      window.refreshes = 0;
+      window.__TAURI_INTERNALS__.invoke = async (cmd, args) => {
+        if (cmd === 'get_local_media_proxy_base') return 'http://127.0.0.1:31555';
+        // Other feeds may request their own details to populate the switcher.
+        if (cmd === 'native_fetch_text' && new URL(args.url).searchParams.get('ids') === '10') window.refreshes++;
+        return invoke(cmd, args);
+      };
+    """)
+
+    async def serve(route):
+        url = urlsplit(route.request.url)
+        if url.hostname == '127.0.0.1' and url.path == '/media':
+            return await route.fulfill(status=404, body='restricted', headers={
+                'Access-Control-Allow-Origin': '*', 'Access-Control-Expose-Headers': 'X-Wind-Origin',
+                'X-Wind-Origin': 'geo-blocked'})
+        if url.hostname == 'wind.test' and (url.path == '/' or url.path.startswith('/assets/')):
+            return await route.fulfill(path=DIST / (url.path.strip('/') or 'index.html'))
+        return await route.abort()
+
+    await page.route('**/*', serve)
+    await page.goto('https://wind.test')
+    await page.locator('[aria-label="播放 美凤有约"]').first.evaluate("el=>el.click()")
+    alert = page.get_by_text('地区限制 ·', exact=False)
+    await alert.wait_for()
+    text = await alert.inner_text()
+    assert 'wind.test' in text and '直连' in text and 'm3u8' not in text, text
+    assert await page.evaluate('window.refreshes') == 0
+    print('OK region error', text)
+    await page.close()
+
+
 async def main():
     with tempfile.TemporaryDirectory() as temp:
         async with async_playwright() as pw:
@@ -104,6 +142,7 @@ async def main():
                             '-t', '40', '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '48', '-hls_time', '2',
                             '-hls_list_size', '0', str(folder/'test.m3u8')], check=True)
             browser = await pw.chromium.launch(channel='chrome', headless=True, args=['--autoplay-policy=no-user-gesture-required'])
+            await region_error(browser)
             for mobile in (False, True):
                 await exercise(browser, folder, mobile)
             await browser.close()

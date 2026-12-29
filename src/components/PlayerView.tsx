@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Hls from 'hls.js';
 import { SourceSwitcher, useSourceChoices } from './SourceSwitcher';
-import { resolveSwitchSourceEpisode, type EpisodeSelection, bufferedAhead, refillTarget, clientMediaUrl, mediaDiagnostic, preferNativeHls } from '../services/playback';
+import { resolveSwitchSourceEpisode, type EpisodeSelection, bufferedAhead, refillTarget, clientMediaUrl, isRegionBlocked, mediaDiagnostic, preferNativeHls } from '../services/playback';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -420,6 +420,11 @@ export function PlayerView({
       hls.on(Hls.Events.ERROR, (_evt, data) => {
         if (!data.fatal) return;
         const statusCode = data.response?.code || 0;
+        if (localMediaProxyBase && isRegionBlocked(data.networkDetails)) {
+          setStreamError(mediaDiagnostic(statusCode, Boolean(data.frag), data.networkDetails, localMediaProxyBase));
+          setIsBuffering(false);
+          return;
+        }
         const provider = sources.find(s => s.id === item.sourceId);
         if (packagedApp && !data.frag && [403, 404, 410].includes(statusCode) &&
             provider && activeLine && activeEpisode && refreshAttempt.current !== refreshKey) {
@@ -959,7 +964,7 @@ export function PlayerView({
             {streamError && (
               <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/85 p-6 text-center text-white">
                 <AlertTriangle className="mb-3 h-8 w-8 text-[#f5b742]" aria-hidden="true" />
-                <p className="max-w-md text-sm font-medium">{streamError}</p>
+                <p className="max-w-md select-text break-words text-sm font-medium">{streamError}</p>
                 <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
                   <button
                     type="button"

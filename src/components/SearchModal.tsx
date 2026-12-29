@@ -192,7 +192,7 @@ export function SearchModal({
                         <span className="text-rose-500">失败</span>
                       ) : (
                         <span className="font-mono text-ink">
-                          {r.items.length} ({r.latencyMs}ms)
+                          {r.catalogOnly && '片单内 '}{r.items.length} ({r.latencyMs}ms)
                         </span>
                       )}
                     </span>
@@ -200,6 +200,9 @@ export function SearchModal({
                 </div>
               </div>
 
+              {results.some(r => r.catalogOnly) && (
+                <p className="text-xs text-ink-muted">标有“片单内”的源只查最近加载的片单和相关分类，结果可能不全。</p>
+              )}
               {totalCount === 0 ? (
                 <div className="py-10 text-center text-sm text-ink-muted">
                   未找到与「{query}」相关的影片

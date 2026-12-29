@@ -310,7 +310,7 @@ export function CatalogView({
     () =>
       JSON.stringify({
         selectedSourceId,
-        sourceKeys: activeSourcesForQuery.map((s) => `${s.id}|${s.url}|${s.useProxy}|${s.apiRoute ?? 'auto'}|${JSON.stringify(s.backupUrls)}`),
+        sourceKeys: activeSourcesForQuery.map((s) => [s.id, s.url, s.useProxy, s.apiRoute ?? 'auto', s.backupUrls, s.format]),
         channel,
         genre,
         region,

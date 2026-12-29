@@ -11,6 +11,18 @@ test('相同 404 区分本机和上游，仅显示白名单字段', () => {
     assert.equal(mediaDiagnostic(404, false, { getResponseHeader: () => 'https://demo.invalid/?token=private' }), '来源未确认 · 播放列表 · HTTP 404');
     assert.equal(mediaDiagnostic(502, false, undefined), '来源未确认 · 播放列表 · HTTP 502');
     const geo = new Response(null, { headers: { 'X-Wind-Origin': 'geo-blocked' } });
-    assert.equal(mediaDiagnostic(404, false, geo), '地区限制（仅限中国大陆网络，请关闭代理或将该域名设为直连/换其他片源） · 播放列表 · HTTP 404');
-    assert.equal(mediaDiagnostic(403, false, geo), '地区限制（仅限中国大陆网络，请关闭代理或将该域名设为直连/换其他片源） · 播放列表 · HTTP 403');
+    assert.match(mediaDiagnostic(404, false, geo), /^地区限制.*换.*片源.*播放列表 · HTTP 404$/);
+    assert.match(mediaDiagnostic(403, false, geo), /^地区限制.*播放列表 · HTTP 403$/);
+});
+
+test('地区限制只提示本机转发的播放域名，分片也不泄露签名或误用接口地址', () => {
+    const base = 'http://127.0.0.1:32123';
+    const url = 'https://v.fengbao15.com/secret/a.ts?token=hidden';
+    const relay = base + '/media?route=system&url=' + encodeURIComponent(url);
+    const diagnostic = (responseURL: string, marker = 'geo-blocked') =>
+        mediaDiagnostic(404, true, { responseURL, getResponseHeader: () => marker }, base);
+    assert.match(diagnostic(relay), /v\.fengbao15\.com.*直连/);
+    assert.doesNotMatch(diagnostic(relay), /secret|hidden|127\.0\.0\.1/);
+    assert.doesNotMatch(diagnostic(relay.replace('32123','54321')), /fengbao/);
+    assert.doesNotMatch(diagnostic(relay, 'upstream'), /fengbao|地区限制/);
 });
