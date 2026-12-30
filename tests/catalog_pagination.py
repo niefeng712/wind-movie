@@ -156,7 +156,32 @@ def check_year246(browser):
     print('PASS 2026 year filter preserves 246 rows as 80/80/80/6 pages')
     page.close()
 
+def check_small_upstream_pages(browser,android=False):
+    # Real feeds can return 61, 20 or fewer rows per page. Their pages are
+    # upstream transport batches, never the application's visible page size.
+    fixture=INIT.replace("const pg=Number(q.get('pg')||1),count=index===0?90:79,first=index===0?1:91;", """
+      const pg=Number(q.get('pg')||1),count=305,first=(pg-1)*61+1;
+    """
+    ).replace('pagecount:1,total:count,list:pg!==1?[]:', 'pagecount:5,total:count,list:pg>5?[]:')\
+     .replace('Array.from({length:count}', 'Array.from({length:61}')
+    page=open_catalog(browser,fixture,android)
+    page.get_by_label('选择数据源').select_option(label='分页源0')
+    seen=set()
+    for count in (80,80,80,65):
+        names=page_names(page,count)
+        assert not seen&names,'Single-source page contains an earlier film'
+        seen|=names
+        if count!=65:page.get_by_role('button',name='下一页',exact=True).click()
+    assert len(seen)==305
+    expect(page.get_by_role('button',name='下一页',exact=True)).to_be_disabled()
+    assert page.locator('button[aria-label^="第 5 页"]').count()==0,'Do not expose upstream page count'
+    page.get_by_role('button',name='重置',exact=True).count()
+    page.close()
+    print('Android' if android else 'Desktop','PASS 61-row upstream batches become 80/80/80/65 logical pages')
+
+
 if __name__=='__main__':
     with sync_playwright() as pw:
         browser=pw.chromium.launch(channel='chrome',headless=True)
+        check_small_upstream_pages(browser);check_small_upstream_pages(browser,android=True)
         check(browser);check(browser,android=True);check_edges(browser);check_year246(browser);browser.close()

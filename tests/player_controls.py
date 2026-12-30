@@ -42,6 +42,17 @@ async def check_idle_controls(page):
 
     box = await video.bounding_box()
     x, y = box['x'] + box['width']/2, box['y'] + box['height']/3
+
+    # WebView can emit boundary/move events again without any cursor movement.
+    # Repainting the video or its fading controls must not keep restarting idle.
+    await page.mouse.move(x + 16, y)
+    await assert_controls(page, True)
+    for _ in range(7):
+        await page.locator('video').dispatch_event('pointermove', dict(
+            clientX=x + 16, clientY=y, pointerId=1, pointerType='mouse'))
+        await page.clock.fast_forward(500)
+    await assert_controls(page, False)
+
     await page.mouse.move(x, y)
     await assert_controls(page, True)
     await page.clock.fast_forward(2900)
