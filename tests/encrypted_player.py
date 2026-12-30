@@ -15,7 +15,10 @@ from switch_player import DIST, INIT
 async def exercise(browser, origin):
     page = await browser.new_page(viewport=dict(width=1366,height=850))
     page.set_default_timeout(15000)
-    await page.add_init_script(INIT.replace('https://wind.test',origin))
+    await page.add_init_script(INIT.replace('https://wind.test',origin) + """
+      localStorage.wind_movie_sources_v1=JSON.stringify(JSON.parse(localStorage.wind_movie_sources_v1).slice(0,1));
+    """
+    )
     await page.goto(origin)
     await page.locator('[aria-label="播放 美凤有约"]').first.evaluate('el=>el.click()')
     await page.wait_for_function("document.querySelector('video')?.currentTime > 1",timeout=25000)

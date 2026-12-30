@@ -574,6 +574,7 @@ export function CatalogView({
       total: latestTotal,
       sourceTotals: latestSourceTotals,
       failedSources: roundFailed.size > 0 ? Array.from(roundFailed.values()) : undefined,
+      matchedByTypeId: matchedChannel || matchedGenre,
       matchedChannelByTypeId: matchedChannel,
       matchedGenreByTypeId: matchedGenre,
       fetchedAny,

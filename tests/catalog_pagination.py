@@ -166,6 +166,10 @@ def check_small_upstream_pages(browser,android=False):
      .replace('Array.from({length:count}', 'Array.from({length:61}')
     page=open_catalog(browser,fixture,android)
     page.get_by_label('选择数据源').select_option(label='分页源0')
+    page_names(page,80)
+    page.locator('button[aria-label^="第 4 页"]').click()
+    assert page_names(page,65)=={f'播放 Film{i:03d}' for i in range(241,306)},'Uncached jump skipped upstream batches'
+    page.locator('button[aria-label^="第 1 页"]').click()
     seen=set()
     for count in (80,80,80,65):
         names=page_names(page,count)
@@ -189,8 +193,29 @@ def check_small_upstream_pages(browser,android=False):
     print('Android' if android else 'Desktop','PASS 61-row upstream batches become 80/80/80/65 logical pages')
 
 
+def check_sparse_pages(browser):
+    fixture=INIT.replace("const pg=Number(q.get('pg')||1),count=index===0?90:79,first=index===0?1:91;", """
+      const pg=Number(q.get('pg')||1),count=520,first=(pg-1)*20+1;
+    """
+    ).replace('pagecount:1,total:count,list:pg!==1?[]:', 'pagecount:26,total:count,list:pg>26?[]:')\
+     .replace('Array.from({length:count}', 'Array.from({length:20}')\
+     .replace("vod_year:q.get('year')||2026",'vod_year:(first+i)%5===0?2026:2025')
+    page=open_catalog(browser,fixture)
+    page.get_by_label('选择数据源').select_option(label='分页源0')
+    page_names(page,80)
+    page.get_by_role('group',name='年份',exact=True).get_by_role('button',name='2026',exact=True).click()
+    first=page_names(page,80)
+    page.get_by_role('button',name='下一页',exact=True).click()
+    last=page_names(page,24)
+    assert not first&last and len(first|last)==104,'Sparse filter lost matching films'
+    expect(page.get_by_role('button',name='下一页',exact=True)).to_be_disabled()
+    page.close()
+    print('PASS 20-row upstream batches and sparse year matches fill 80/24 without short intermediate pages')
+
+
 if __name__=='__main__':
     with sync_playwright() as pw:
         browser=pw.chromium.launch(channel='chrome',headless=True)
         check_small_upstream_pages(browser);check_small_upstream_pages(browser,android=True)
+        check_sparse_pages(browser)
         check(browser);check(browser,android=True);check_edges(browser);check_year246(browser);browser.close()
