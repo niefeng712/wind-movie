@@ -905,6 +905,45 @@ mod media_tests {
     }
 
     #[test]
+    fn slow_segment_needs_both_long_duration_and_low_speed() {
+        let kb = 1024;
+        assert!(is_slow_segment(500 * kb, Duration::from_secs(7)));
+        assert!(!is_slow_segment(10 * kb, Duration::from_secs(6)), "6 s is not over the limit");
+        assert!(!is_slow_segment(700 * kb, Duration::from_secs(7)), "100 KB/s is not below the limit");
+        assert!(is_slow_segment(700 * kb - 1, Duration::from_secs(7)));
+        assert!(!is_slow_segment(4096 * kb, Duration::from_secs(20)));
+    }
+
+    #[test]
+    fn slow_successful_segment_sends_the_next_one_to_the_other_route() {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = format!("http://{}/segment.ts", upstream.local_addr().unwrap());
+        let source = std::thread::spawn(move || {
+            let (mut socket, _) = upstream.accept().unwrap();
+            read_request_head(&mut socket).unwrap();
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: 2048\r\nConnection: close\r\n\r\n").unwrap();
+            socket.write_all(&[0x47; 1024]).unwrap();
+            std::thread::sleep(Duration::from_millis(6200));
+            socket.write_all(&[0x48; 1024]).unwrap();
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let relay = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            handle_media_connection(socket, format!("http://{address}"));
+        });
+        let mut player = TcpStream::connect(address).unwrap();
+        player.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write!(player, "GET /media?route=direct&tree=44&url={} HTTP/1.1\r\nHost: localhost\r\n\r\n", percent_encode(&target)).unwrap();
+        let mut body = Vec::new();
+        player.read_to_end(&mut body).unwrap();
+        source.join().unwrap(); relay.join().unwrap();
+        assert!(body.ends_with(&[0x48; 1024]), "the slow segment itself is still delivered in full");
+        let next = MediaRequest::new(&target, "route=direct&tree=44").unwrap();
+        assert_eq!(next.route(), MediaRoute::System);
+    }
+
+    #[test]
     fn closing_player_cancels_a_pending_body() {
         let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
         let target = format!("http://{}/segment.ts", upstream.local_addr().unwrap());
@@ -1227,6 +1266,10 @@ impl MediaRoute {
         }
     }
 
+    fn other(self) -> Self {
+        if self == Self::Direct { Self::System } else { Self::Direct }
+    }
+
     fn child_prefix(self, base: &str, tree: u64) -> String {
         let hint = match self {
             Self::Default => "",
@@ -1389,6 +1432,12 @@ impl FragmentRecovery {
 
 fn should_recover_transport(status: Option<u16>) -> bool {
     matches!(status, None | Some(502..=504))
+}
+
+// A finished segment can still be too slow to keep playback fed. Both limits
+// must be crossed: a large segment may take long at a healthy speed.
+fn is_slow_segment(bytes: u64, elapsed: Duration) -> bool {
+    elapsed > Duration::from_secs(6) && (bytes as f64) < 100.0 * 1024.0 * elapsed.as_secs_f64()
 }
 
 struct MediaRequest<'a> {
@@ -1695,17 +1744,17 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
                 let learn = request.segment && range_header.is_none() && res.status_code == 200;
                 match tauri::async_runtime::block_on(forward_media_stream(&mut stream, res)) {
                     Ok(bytes) => {
-                        if learn { request.network.prefer_segment(&request.key, route, started); }
+                        if learn {
+                            let next = if is_slow_segment(bytes, started.elapsed()) { route.other() } else { route };
+                            request.network.prefer_segment(&request.key, next, started);
+                        }
                         if started.elapsed() >= Duration::from_secs(2) {
                             log_media(&format!("{route:?} 流式完成 {} KB，首批数据 {first_byte_ms}ms", bytes / 1024));
                         }
                     }
                     Err(reason) if reason != "播放器已关闭" => {
                         request.failed(used_recovery);
-                        if learn {
-                            let other = if route == MediaRoute::Direct { MediaRoute::System } else { MediaRoute::Direct };
-                            request.network.prefer_segment(&request.key, other, started);
-                        }
+                        if learn { request.network.prefer_segment(&request.key, route.other(), started); }
                         log_media(&format!("{route:?} 流式中断 {reason}"));
                     }
                     _ => {},
