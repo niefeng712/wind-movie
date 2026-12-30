@@ -945,6 +945,12 @@ mod media_tests {
         assert!(cancelled, "An abandoned video request must stop promptly");
     }
     #[test]
+    fn playlist_header_accepts_whitespace_without_accepting_markup() {
+        assert!(valid_playlist(200, b"\xef\xbb\xbf \r\n#EXTM3U \r\n#EXTINF:2,\na.ts"));
+        assert!(!valid_playlist(200, b"#EXTM3U-not-a-list\n"));
+    }
+
+    #[test]
     fn feed_accepts_xml_without_accepting_html_pages() {
         for text in ["\u{feff} <?xml version=\"1.0\"?><rss/>", "<rss><list/></rss>",
                      "<sources/>", "<sites/>", "{\"list\":[]}", "#EXTM3U"] {

@@ -292,7 +292,37 @@ async def automatic_failover(browser, folder):
     # No failed source may recur even after every matched source has failed.
     after = lists[lists.index('/3/209/test.m3u8') + 1:]
     assert not any(p.startswith(('/0/', '/1/')) for p in after), lists
+    failures.clear()
+    await page.get_by_role('button', name='重试播放', exact=True).click()
+    await page.wait_for_function("document.querySelector('video')?.currentTime > 34", timeout=9000)
+    assert await page.locator('video').evaluate('v=>[v.volume,v.muted,v.playbackRate]') == [.3, True, 1.5]
     print('OK automatic same-episode failover retains position, volume, mute and rate')
+    await page.close()
+
+
+async def initial_manifest_recovery(browser, folder):
+    page = await browser.new_page()
+    await page.add_init_script(INIT.replace('names.map', 'names.slice(0,1).map'))
+    attempts = []
+    async def serve(route):
+        path = urlsplit(route.request.url).path
+        if path == '/' or path.startswith('/assets/'):
+            return await route.fulfill(path=DIST / (path.strip('/') or 'index.html'))
+        if path.endswith('.m3u8'):
+            attempts.append(path)
+            if len(attempts) <= 2:
+                return await route.fulfill(status=502, body='Bad Gateway')
+            return await route.fulfill(path=folder/'test.m3u8', content_type='application/vnd.apple.mpegurl')
+        if path.endswith('.ts'):
+            return await route.fulfill(path=folder/Path(path).name, content_type='video/mp2t')
+        return await route.abort()
+    await page.route('**/*', serve)
+    await page.goto('https://wind.test')
+    await page.locator('[aria-label="播放 美凤有约"]').first.evaluate('el=>el.parentElement.parentElement.click()')
+    await page.get_by_role('button', name='20261224', exact=True).click()
+    await page.wait_for_function("document.querySelector('video')?.currentTime > 1", timeout=18000)
+    assert attempts == ['/0/357/test.m3u8'] * 3, attempts
+    print('OK initial 502 retried the same manifest and produced frames')
     await page.close()
 
 
@@ -304,6 +334,7 @@ async def main():
                             '-t', '40', '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '48', '-hls_time', '2',
                             '-hls_list_size', '0', str(folder/'test.m3u8')], check=True)
             browser = await pw.chromium.launch(channel='chrome', headless=True, args=['--autoplay-policy=no-user-gesture-required'])
+            await initial_manifest_recovery(browser, folder)
             await region_error(browser)
             await transient_segment_error(browser, folder)
             await automatic_failover(browser, folder)

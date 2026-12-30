@@ -178,3 +178,38 @@ test('Android 自动识别新增 TVBox XML 站点的 HTTP 403，无需预置域�
   assert.equal(result.items[0].id, 'xml::42');
   assert.deepEqual(calls.map(u=>u.searchParams.get('wd')), ['美凤',null]);
 });
+
+test('临时 403 只降级当前搜索，用户下一次搜索立即尝试关键词', async t => {
+  let attempts = 0;
+  mockFeed(t, u => {
+    if (u.searchParams.has('wd') && ++attempts === 1) throw new Error('HTTP 403');
+    return { list: [show] };
+  });
+  const [first] = await searchAllSources('美凤', [bf]);
+  assert.equal(first.catalogOnly, true);
+  const [second] = await searchAllSources('美凤有约', [bf]);
+  assert.equal(second.catalogOnly, false);
+  assert.equal(attempts, 2);
+});
+
+test('同名但明确年份不同的影片不能作为换源候选，包括补详情后才得到年份', async t => {
+  mockFeed(t, u => {
+    if (u.host === 'bf.invalid') return { list: [show] };
+    const summary = u.host === 'summary.invalid' && !u.searchParams.has('ids');
+    return { list: [{ ...show, vod_year: summary ? '' : '1999', vod_play_url: summary ? '' : episode('第20260504期') }] };
+  });
+  const [item] = (await fetchRemoteCatalog(bf, { keyword: '美凤' })).items;
+  const matches = await findAlternativeSourcesForMedia(item, [bf, ...['other', 'summary'].map(id => ({ ...bf, id, url: 'https://' + id + '.invalid/' }))]);
+  assert.deepEqual(matches.map(m => m.sourceId), ['bf']);
+});
+
+test('普通媒体和协议相对海报不会误作清单或占位图', async t => {
+  mockFeed(t, () => ({ list: ['webm', 'mkv', 'flv'].map((ext, vod_id) => ({ ...show, vod_id,
+    vod_pic: '//cdn.invalid/img.jpg', vod_play_url: '正片$https://cdn.invalid/file.' + ext + '?sig=a%2Bb' })) }));
+  const { items } = await fetchRemoteCatalog(bf, { keyword: '美凤' });
+  assert.equal(items.length, 3);
+  for (const item of items) {
+    assert.notEqual(item.lines[0].format, 'hls');
+    assert.equal(item.posterUrl, 'https://cdn.invalid/img.jpg');
+  }
+});
