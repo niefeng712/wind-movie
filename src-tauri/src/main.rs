@@ -588,7 +588,9 @@ fn rewrite_uri_attrs(line: &str, base_url: &reqwest::Url, prefix: &str) -> Strin
             if let Ok(resolved) = base_url.join(raw_uri) {
                 let s = resolved.as_str();
                 if s.starts_with("http://") || s.starts_with("https://") {
-                    result.push_str(prefix);
+                    if line.starts_with("#EXT-X-MEDIA:") || line.starts_with("#EXT-X-I-FRAME-STREAM-INF:") {
+                        result.push_str(&prefix.replace("&url=", "&playlist=1&url="));
+                    } else { result.push_str(prefix); }
                     result.push_str(&percent_encode(s));
                 } else {
                     result.push_str(raw_uri);
@@ -609,6 +611,7 @@ fn rewrite_uri_attrs(line: &str, base_url: &reqwest::Url, prefix: &str) -> Strin
 
 fn rewrite_m3u8_playlist(body: &str, base_url: &reqwest::Url, prefix: &str) -> String {
     let mut out = String::with_capacity(body.len() * 2);
+    let mut variant = false;
     for raw_line in body.lines() {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
@@ -616,6 +619,7 @@ fn rewrite_m3u8_playlist(body: &str, base_url: &reqwest::Url, prefix: &str) -> S
             continue;
         }
         if trimmed.starts_with('#') {
+            if trimmed.starts_with("#EXT-X-STREAM-INF:") { variant = true; }
             if trimmed.contains("URI=\"") {
                 out.push_str(&rewrite_uri_attrs(trimmed, base_url, prefix));
             } else {
@@ -625,7 +629,9 @@ fn rewrite_m3u8_playlist(body: &str, base_url: &reqwest::Url, prefix: &str) -> S
         } else if let Ok(resolved) = base_url.join(trimmed) {
             let s = resolved.as_str();
             if s.starts_with("http://") || s.starts_with("https://") {
-                out.push_str(prefix);
+                if variant { out.push_str(&prefix.replace("&url=", "&playlist=1&url=")); }
+                else { out.push_str(prefix); }
+                variant = false;
                 out.push_str(&percent_encode(s));
             } else {
                 out.push_str(trimmed);
@@ -667,6 +673,7 @@ async fn send_media_get(
     target: &str,
     range_header: Option<&str>,
     auto_playlist: bool,
+    referer: bool,
     progress: &AtomicBool,
 ) -> Result<MediaUpstreamResponse, String> {
     let mut req = client
@@ -677,9 +684,9 @@ async fn send_media_get(
     // Route selection limits time to the first bytes. Once selected, allow a
     // large segment to keep progressing instead of imposing a whole-file 12s limit.
     req = req.header("Accept-Encoding", "identity")
-        .timeout(Duration::from_secs(if auto_playlist { 8 } else { 120 }));
-    if let Some(referer) = origin_referer(target) {
-        req = req.header("Referer", referer);
+        .timeout(Duration::from_secs(if auto_playlist { 8 } else { 6 * 3600 }));
+    if let Some(value) = origin_referer(target).filter(|_| referer) {
+        req = req.header("Referer", value);
     }
     if let Some(range) = range_header {
         req = req.header("Range", range);
@@ -715,8 +722,14 @@ async fn send_media_get(
             progress.store(true, Ordering::Relaxed);
         }
         if body.len() < 8 { continue; }
-        if body.starts_with(b"#EXTM3U") || body.starts_with(b"\xef\xbb\xbf#EXTM3U") {
-            buffered = true;
+        // A child playlist may be extensionless, split across chunks and
+        // served as octet-stream. Do not decode the entire video as text.
+        if !buffered {
+            let prefix = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&body);
+            let first = prefix.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(prefix.len());
+            let head = &prefix[first..];
+            if head.starts_with(b"#EXTM3U") { buffered = true; }
+            else if body.len() < 4096 && b"#EXTM3U".starts_with(head) { continue; }
         }
         if !buffered {
             return Ok(MediaUpstreamResponse {
@@ -885,6 +898,25 @@ mod media_tests {
         relay.join().unwrap(); source.join().unwrap();
         assert!(cancelled, "An abandoned video request must stop promptly");
     }
+    #[test]
+    fn segment_learning_is_scoped_to_tree_origin_and_network() {
+        let a = MediaRequest::new("https://one.invalid/1.ts", "tree=42&route=system");
+        a.complete(MediaRoute::Direct, false);
+        for (target, tree, expected) in [
+            ("https://one.invalid/2.ts", 42, MediaRoute::Direct),
+            ("https://one.invalid/2.ts", 43, MediaRoute::System),
+            ("https://other.invalid/2.ts", 42, MediaRoute::System),
+        ] {
+            let b = MediaRequest::new(target, &format!("tree={tree}&route=system"));
+            assert_eq!(media_preferences().lock().unwrap().preferred(&b.key, b.hint), expected);
+        }
+        a.interrupted(false);
+        assert_eq!(media_preferences().lock().unwrap().preferred(&a.key, a.hint), MediaRoute::System);
+        let entry = MediaRequest::new("https://one.invalid/play", "playlist=1&route=direct");
+        assert!(entry.playlist);
+        assert_eq!(entry.hint, MediaRoute::Direct);
+    }
+
     #[test]
     fn playlist_header_accepts_whitespace_without_accepting_markup() {
         assert!(valid_playlist(200, b"\xef\xbb\xbf \r\n#EXTM3U \r\n#EXTINF:2,\na.ts"));
@@ -1177,7 +1209,7 @@ impl MediaRoute {
 
 fn valid_playlist(status: u16, body: &[u8]) -> bool {
     matches!(status, 200 | 206) && std::str::from_utf8(body).ok().is_some_and(|text| {
-        text.trim_start_matches('\u{feff}').trim_start().lines().next() == Some("#EXTM3U")
+        text.trim_start_matches('\u{feff}').trim_start().lines().next().map(str::trim_end) == Some("#EXTM3U")
     })
 }
 
@@ -1304,8 +1336,69 @@ where
     fetch_raced(preferred, playlist, progress, stagger, budget, get).await
 }
 
-// Keep the playlist's routing order. A failed fragment changes only the TLS
-// clients used for that media origin on the next player retry, never the URL.
+// A playlist tree has a local identifier. Only completed transfers teach
+// subsequent requests; a fast first byte is not proof of a good route.
+#[derive(Default)]
+struct MediaPreferences(std::collections::HashMap<String, (MediaRoute, std::time::Instant)>);
+
+impl MediaPreferences {
+    fn preferred(&self, key: &str, fallback: MediaRoute) -> MediaRoute {
+        self.0.get(key).filter(|(_, at)| at.elapsed() < Duration::from_secs(180))
+            .map(|(route, _)| *route).unwrap_or(fallback)
+    }
+    fn completed(&mut self, key: &str, route: MediaRoute) {
+        if self.0.len() >= 256 { self.0.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(180)); }
+        if self.0.len() >= 256 { self.0.clear(); }
+        self.0.insert(key.into(), (route, std::time::Instant::now()));
+    }
+}
+
+fn media_preferences() -> &'static std::sync::Mutex<MediaPreferences> {
+    static PREFS: OnceLock<std::sync::Mutex<MediaPreferences>> = OnceLock::new();
+    PREFS.get_or_init(Default::default)
+}
+
+struct MediaRequest {
+    epoch: u64,
+    tree: u64,
+    hint: MediaRoute,
+    playlist: bool,
+    key: String,
+}
+
+impl MediaRequest {
+    fn new(target: &str, query: &str) -> Self {
+        static TREE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let epoch = network::generation(false);
+        let hint = MediaRoute::from_query(query);
+        let tree = extract_query_param(query, "tree").and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or_else(|| TREE.fetch_add(1, Ordering::Relaxed));
+        let playlist = hint == MediaRoute::Auto || extract_query_param(query, "playlist").as_deref() == Some("1")
+            || target.split(['?', '#']).next().is_some_and(|path| path.to_ascii_lowercase().ends_with(".m3u8"));
+        let origin = reqwest::Url::parse(target).map(|url| url.origin().ascii_serialization()).unwrap_or_default();
+        let key = format!("{epoch}:{tree}:{playlist}:{origin}");
+        Self { epoch, tree, hint, playlist, key }
+    }
+
+    fn complete(&self, route: MediaRoute, recovery: bool) {
+        if self.hint == MediaRoute::Default || self.playlist { return; }
+        if let Ok(mut prefs) = media_preferences().lock() { prefs.completed(&self.key, route); }
+        if recovery {
+            if let Ok(mut state) = fragment_recovery().lock() {
+                state.failed(&self.key, false, std::time::Instant::now());
+            }
+        }
+    }
+
+    fn interrupted(&self, recovery: bool) {
+        if self.hint == MediaRoute::Default || self.playlist { return; }
+        if let Ok(mut prefs) = media_preferences().lock() { prefs.0.remove(&self.key); }
+        if let Ok(mut state) = fragment_recovery().lock() {
+            state.failed(&self.key, recovery, std::time::Instant::now());
+        }
+    }
+}
+
 #[derive(Default)]
 struct FragmentRecovery(std::collections::HashMap<String, std::time::Instant>);
 
@@ -1338,45 +1431,45 @@ fn fragment_recovery() -> &'static std::sync::Mutex<FragmentRecovery> {
 async fn fetch_media(
     target: &str,
     range_header: Option<&str>,
-    route: MediaRoute,
+    request: &MediaRequest,
 ) -> Result<(MediaUpstreamResponse, MediaRoute), String> {
-    let playlist = route == MediaRoute::Auto || target.split(['?', '#']).next()
-        .is_some_and(|path| path.to_ascii_lowercase().ends_with(".m3u8"));
-    let auto_playlist = route != MediaRoute::Default && playlist;
-    let state = fragment_recovery();
-    let origin = if !playlist && route != MediaRoute::Default {
-        reqwest::Url::parse(target).ok().map(|url| url.origin().ascii_serialization())
-    } else {
-        None
-    };
-    let recovery = origin.as_deref().is_some_and(|key| {
-        state.lock().is_ok_and(|s| s.active(key, std::time::Instant::now()))
-    });
-
+    let playlist = request.playlist;
+    let recovery = !playlist && fragment_recovery().lock()
+        .is_ok_and(|s| s.active(&request.key, std::time::Instant::now()));
+    let route = media_preferences().lock().map(|p| p.preferred(&request.key, request.hint)).unwrap_or(request.hint);
     let progress = &AtomicBool::new(false);
-    let mut result = fetch_with_fallback(route, playlist, progress, |direct| {
-        async move {
-            let client = if direct && recovery {
-                direct_ipv4_client()
-            } else if direct {
-                media_direct_client()
-            } else {
-                media_proxy_client(recovery)
-            }.map_err(|_| "媒体客户端不可用".to_string())?;
-            send_media_get(&client, target, range_header, auto_playlist, progress).await
+    let mut result = fetch_with_fallback(route, playlist, progress, |direct| async move {
+        let client = if direct && recovery {
+            direct_ipv4_client()
+        } else if direct {
+            media_direct_client()
+        } else {
+            media_proxy_client(recovery)
+        }.map_err(|_| "媒体客户端不可用".to_string())?;
+        let get = |client: reqwest::Client, referer| async move {
+            send_media_get(&client, target, range_header, playlist, referer, progress).await
+        };
+        let mut response = if direct && playlist {
+            // A failed or black-holed native handshake must leave time for IPv4 Rustls.
+            match tokio::time::timeout(Duration::from_secs(4), get(client.clone(), true)).await {
+                Ok(Ok(res)) => Ok(res),
+                _ => get(direct_ipv4_client().map_err(|_| "兼容连接不可用")?, true).await,
+            }
+        } else { get(client.clone(), true).await };
+        if response.as_ref().is_ok_and(|r| r.status_code == 403 && !is_geo_blocked_response(403, &r.body)) {
+            if let Ok(retry) = get(client, false).await {
+                if matches!(retry.status_code, 200 | 206) { response = Ok(retry); }
+            }
         }
+        if !direct && response.as_ref().map_or(true, |r| matches!(r.status_code, 502..=504)) {
+            let pool = if recovery { &MEDIA_NATIVE } else { &MEDIA_SYSTEM };
+            pool.discard(request.epoch);
+        }
+        response
     }).await;
     if let Ok((response, _)) = &mut result { response.used_recovery = recovery; }
     let status = result.as_ref().ok().map(|(response, _)| response.status_code);
-    if let Some(key) = origin {
-        if should_recover_fragment(playlist, status) {
-            if let Ok(mut s) = state.lock() {
-                s.failed(&key, recovery, std::time::Instant::now());
-            }
-            let next = if recovery { "常规" } else { "兼容" };
-            append_app_log(&format!("[媒体] {key} 分片下次请求使用{next}连接"));
-        }
-    }
+    if should_recover_fragment(playlist, status) { request.interrupted(recovery); }
     result
 }
 
@@ -1579,9 +1672,10 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_nodelay(true);
     let started = std::time::Instant::now();
+    let request = MediaRequest::new(&target_url, query);
     let result = tauri::async_runtime::block_on(async {
         tokio::select! {
-            result = fetch_media(&target_url, range_header.as_deref(), MediaRoute::from_query(query)) => result,
+            result = fetch_media(&target_url, range_header.as_deref(), &request) => result,
             _ = player_disconnected(&stream) => Err("播放器已关闭".into()),
         }
     });
@@ -1601,16 +1695,14 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
                 let first_byte_ms = started.elapsed().as_millis();
                 let used_recovery = res.used_recovery;
                 match tauri::async_runtime::block_on(forward_media_stream(&mut stream, res)) {
-                    Ok(bytes) if started.elapsed() >= Duration::from_secs(2) =>
-                        log_media(&format!("{route:?} 流式完成 {} KB，首批数据 {first_byte_ms}ms", bytes / 1024)),
-                    Err(reason) if reason != "播放器已关闭" => {
-                        if let Ok(url) = reqwest::Url::parse(&target_url) {
-                            if let Ok(mut state) = fragment_recovery().lock() {
-                                let key = url.origin().ascii_serialization();
-                                let now = std::time::Instant::now();
-                                state.failed(&key, used_recovery, now);
-                            }
+                    Ok(bytes) => {
+                        request.complete(route, used_recovery);
+                        if started.elapsed() >= Duration::from_secs(2) {
+                            log_media(&format!("{route:?} 流式完成 {} KB，首批数据 {first_byte_ms}ms", bytes / 1024));
                         }
+                    }
+                    Err(reason) if reason != "播放器已关闭" => {
+                        request.interrupted(used_recovery);
                         log_media(&format!("{route:?} 流式中断 {reason}"));
                     }
                     _ => {},
@@ -1634,7 +1726,7 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
             if is_m3u8 {
                 if let Some(text) = trimmed_text {
                     log_media(&format!("{route:?} HTTP {}", res.status_code));
-                    let prefix = route.child_prefix(&proxy_base);
+                    let prefix = route.child_prefix(&proxy_base).replace("&url=", &format!("&tree={}&url=", request.tree));
                     let rewritten = rewrite_m3u8_playlist(text, &res.final_url, &prefix);
                     write_http_response(
                         &mut stream,
@@ -1648,6 +1740,7 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
                 }
             }
 
+            if matches!(res.status_code, 200 | 206) { request.complete(route, res.used_recovery); }
             let origin = if is_geo_blocked_response(res.status_code, &res.body) {
                 "geo-blocked"
             } else {
