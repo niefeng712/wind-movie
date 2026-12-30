@@ -13,7 +13,7 @@ if-addrs = "0.13"
 socket2 = "0.5"
 roxmltree = "0.20"
 rfd = "0.15"
-tokio = { version = "1", features = ["sync", "macros", "time"] }
+tokio = { version = "1", features = ["sync", "macros", "time", "net", "io-util"] }
 serde_json = "1"
 tauri-plugin-updater = "2"
 tauri = { version = "2", features = [] }
@@ -21,3 +21,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
 rustls-native-certs = "0.8"
 webpki-roots = "1"
+futures-util = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"

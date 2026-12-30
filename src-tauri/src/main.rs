@@ -2,6 +2,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod dlna;
+mod network;
+use network::Pool;
 mod player_dock;
 
 use std::error::Error;
@@ -68,34 +70,14 @@ fn build_client(disable_proxy: bool, timeout_secs: u64) -> Result<reqwest::Clien
     build_client_with_options(disable_proxy, timeout_secs, 8, false, false, false)
 }
 
-fn proxy_client_slot() -> &'static std::sync::Mutex<Option<(std::time::Instant, reqwest::Client)>> {
-    static CLIENT: std::sync::Mutex<Option<(std::time::Instant, reqwest::Client)>> =
-        std::sync::Mutex::new(None);
-    &CLIENT
-}
+static API_SYSTEM: Pool = Pool::new();
+static API_NATIVE: Pool = Pool::new();
+static MEDIA_SYSTEM: Pool = Pool::new();
+static MEDIA_NATIVE: Pool = Pool::new();
 
-fn invalidate_proxy_client() {
-    if let Ok(mut slot) = proxy_client_slot().lock() {
-        *slot = None;
-    }
-}
-
-fn proxy_client(refresh: bool) -> Result<reqwest::Client, String> {
-    // Follow system proxy when ON and go direct when OFF with a warm 5s pool;
-    // invalidated immediately on connect-refused/timeout so proxy toggles recover right away.
-    let mut slot = proxy_client_slot()
-        .lock()
-        .map_err(|_| "请求客户端不可用".to_string())?;
-    if !refresh {
-        if let Some((created_at, client)) = slot.as_ref() {
-            if created_at.elapsed() < Duration::from_secs(5) {
-                return Ok(client.clone());
-            }
-        }
-    }
-    let client = build_client_with_options(false, 14, 10, false, true, false)?;
-    *slot = Some((std::time::Instant::now(), client.clone()));
-    Ok(client)
+#[tauri::command]
+fn network_generation(reset: bool) -> String {
+    network::generation(reset).to_string()
 }
 
 fn feed_tls_config() -> Result<rustls::ClientConfig, String> {
@@ -120,25 +102,13 @@ fn feed_tls_config() -> Result<rustls::ClientConfig, String> {
 }
 
 fn direct_ipv4_client() -> Result<reqwest::Client, String> {
-    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            client_builder(14, 10)
-                .no_proxy()
-                .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
-                .http1_only()
-                .use_preconfigured_tls(feed_tls_config()?)
-                .build()
-                .map_err(|e| format_error_chain(&e))
-        })
-        .clone()
-}
-
-fn native_tls_direct_client() -> Result<reqwest::Client, String> {
-    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| build_client_with_options(true, 14, 10, true, true, false))
-        .clone()
+    static CLIENT: Pool = Pool::new();
+    CLIENT.client(|| client_builder(14, 10)
+        .no_proxy()
+        .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+        .http1_only()
+        .use_preconfigured_tls(feed_tls_config()?)
+        .build().map_err(|e| format_error_chain(&e)))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -168,12 +138,14 @@ impl FetchRoute {
     }
 
     fn client(self) -> Result<reqwest::Client, String> {
+        static IPV4_NATIVE: Pool = Pool::new();
+        static NATIVE_DIRECT: Pool = Pool::new();
         match self {
-            FetchRoute::SystemDefault => proxy_client(false),
-            FetchRoute::SystemNative => build_client_with_options(false, 12, 6, true, true, false),
-            FetchRoute::DirectIpv4Native => build_client_with_options(true, 12, 6, true, true, true),
-            FetchRoute::DirectNativeTls => native_tls_direct_client(),
-            FetchRoute::DirectIpv4Rustls => direct_ipv4_client(),
+            Self::SystemDefault => API_SYSTEM.client(|| build_client_with_options(false, 14, 10, false, true, false)),
+            Self::SystemNative => API_NATIVE.client(|| build_client_with_options(false, 12, 6, true, true, false)),
+            Self::DirectIpv4Native => IPV4_NATIVE.client(|| build_client_with_options(true, 12, 6, true, true, true)),
+            Self::DirectNativeTls => NATIVE_DIRECT.client(|| build_client_with_options(true, 14, 10, true, true, false)),
+            Self::DirectIpv4Rustls => direct_ipv4_client(),
         }
     }
 }
@@ -189,6 +161,7 @@ fn ordered_fetch_routes(preferred: Option<FetchRoute>) -> Vec<FetchRoute> {
     let mut order = Vec::with_capacity(DEFAULT.len());
     if let Some(first) = preferred {
         order.push(first);
+        if first == FetchRoute::SystemNative { order.push(FetchRoute::DirectIpv4Rustls); }
     }
     for route in DEFAULT {
         if !order.contains(&route) {
@@ -240,38 +213,17 @@ fn clear_cached_route(host: &str) {
     }
 }
 
-fn media_proxy_client(refresh: bool, recovery: bool) -> Result<reqwest::Client, String> {
-    // Reuse pooled media connections for a minute (and immediately on retry)
-    // so toggling proxy ON/OFF takes effect during playback without restarting.
-    static CLIENT: std::sync::Mutex<Option<(std::time::Instant, reqwest::Client)>> =
-        std::sync::Mutex::new(None);
-    static NATIVE: std::sync::Mutex<Option<(std::time::Instant, reqwest::Client)>> =
-        std::sync::Mutex::new(None);
-    let pool = if recovery { &NATIVE } else { &CLIENT };
-    let mut slot = pool.lock().map_err(|_| "媒体客户端不可用".to_string())?;
-    if !refresh {
-        if let Some((created_at, client)) = slot.as_ref() {
-            if created_at.elapsed() < Duration::from_secs(60) {
-                return Ok(client.clone());
-            }
-        }
-    }
-    let client = if recovery {
-        build_client_with_options(false, 25, 8, true, true, false)?
+fn media_proxy_client(recovery: bool) -> Result<reqwest::Client, String> {
+    if recovery {
+        MEDIA_NATIVE.client(|| build_client_with_options(false, 25, 8, true, true, false))
     } else {
-        build_client(false, 25)?
-    };
-    *slot = Some((std::time::Instant::now(), client.clone()));
-    Ok(client)
+        MEDIA_SYSTEM.client(|| build_client(false, 25))
+    }
 }
 
-fn media_direct_client() -> Result<&'static reqwest::Client, String> {
-    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    CLIENT
-        // Without a system proxy the two routes otherwise use identical TLS and HTTP settings.
-        .get_or_init(|| build_client_with_options(true, 25, 8, true, true, false))
-        .as_ref()
-        .map_err(|e| e.clone())
+fn media_direct_client() -> Result<reqwest::Client, String> {
+    static CLIENT: Pool = Pool::new();
+    CLIENT.client(|| build_client_with_options(true, 25, 8, true, true, false))
 }
 
 fn origin_referer(target: &str) -> Option<String> {
@@ -466,90 +418,79 @@ async fn fetch_feed(url: String, api_route: Option<String>) -> Result<String, St
         return Err("仅支持 http 或 https 协议".to_string());
     }
 
-    let host = reqwest::Url::parse(trimmed)
-        .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
-    let preferred = host.as_deref().and_then(get_cached_route);
-    let keyword = reqwest::Url::parse(trimmed).is_ok_and(|u| u.query_pairs().any(|(k, _)| k == "wd"));
-    let filter_hint = reqwest::Url::parse(trimmed)
-        .is_ok_and(|u| u.query_pairs().any(|(k, _)| matches!(k.as_ref(), "area" | "year" | "lang")));
+    use futures_util::{stream::FuturesUnordered, StreamExt};
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| "接口地址无效")?;
+    let epoch = network::generation(false);
+    let key = format!("{epoch}:{}", parsed.origin().ascii_serialization());
+    let host_label = parsed.host_str().unwrap_or("unknown");
+    let keyword = parsed.query_pairs().any(|(k, _)| k == "wd");
+    let filter_hint = parsed.query_pairs().any(|(k, _)| matches!(k.as_ref(), "area" | "year" | "lang"));
+    let catalog = parsed.query_pairs().any(|(k, _)| k == "ac");
     let mode = api_route.as_deref().unwrap_or("auto");
-    let routes = api_routes(mode, preferred);
-    let preferred = if mode == "auto" { preferred } else { None };
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let preferred = (mode == "auto").then(|| get_cached_route(&key)).flatten();
+    let mut routes = api_routes(mode, preferred).into_iter();
     let started_at = std::time::Instant::now();
-    let host_label = host.as_deref().unwrap_or("unknown");
-    let mut attempts: Vec<String> = Vec::with_capacity(3);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut attempts: Vec<String> = Vec::new();
     let mut last_http: Option<String> = None;
-
-    let count = routes.len();
-    for (idx, route) in routes.into_iter().enumerate() {
-        if std::time::Instant::now() >= deadline {
-            break;
+    let mut denied = false;
+    let mut running = FuturesUnordered::new();
+    let mut launch_at = tokio::time::Instant::now();
+    // At most two live transfers. Dropping the set cancels the loser, including
+    // when the WebView cancels a search. Never widen an explicit route mode.
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline || (running.is_empty() && routes.len() == 0) { break; }
+        if running.is_empty() || (running.len() < 2 && routes.len() > 0 && now >= launch_at) {
+            let Some(route) = routes.next() else { break };
+            let budget = (deadline - now).min(Duration::from_secs(6));
+            running.push(async move {
+                let start = std::time::Instant::now();
+                let result = match route.client() {
+                    Ok(client) => send_get(&client, trimmed, route.send_referer(), budget).await,
+                    Err(_) => Err((true, "请求客户端不可用".to_string())),
+                };
+                (route, start.elapsed().as_millis(), result)
+            });
+            launch_at = now + Duration::from_millis(1250);
         }
-        let client = match route.client() {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
-        let route_started = std::time::Instant::now();
-        // Reserve time for every remaining transport, even if the first one stalls.
-        let remaining = deadline.saturating_duration_since(route_started)
-            .saturating_sub(Duration::from_secs(2 * (count - idx - 1) as u64));
-        match send_get(&client, trimmed, route.send_referer(), remaining).await {
+        let wake = if running.len() < 2 && routes.len() > 0 { launch_at.min(deadline) } else { deadline };
+        let Some((route, elapsed, result)) = (tokio::select! {
+            result = running.next() => result,
+            _ = tokio::time::sleep_until(wake) => continue,
+        }) else { break };
+        let (retryable, err) = match result {
             Ok(text) => {
-                if let Some(ref h) = host {
-                    if mode == "auto" { set_cached_route(h, route); }
+                let value = text.trim_start_matches('\u{feff}').trim_start();
+                if !catalog || (value.starts_with('<') && roxmltree::Document::parse(value).is_ok())
+                    || serde_json::from_str::<serde_json::Value>(value).is_ok_and(|v| v.is_object()) {
+                    if mode == "auto" { set_cached_route(&key, route); }
+                    append_app_log(&format!("[源请求] {host_label} -> {} OK ({}ms)", route.label(), started_at.elapsed().as_millis()));
+                    return Ok(text);
                 }
-                append_app_log(&format!(
-                    "[源请求] {host_label} -> {} OK ({}ms)",
-                    route.label(),
-                    started_at.elapsed().as_millis()
-                ));
-                return Ok(text);
+                (true, "接口数据格式无效".to_string())
             }
-            Err((retryable, err)) => {
-                if keyword && matches!(err.as_str(), "HTTP 403" | "HTTP 405" | "返回了网页HTML(需要验证)") {
-                    return Err("接口禁止关键词搜索".to_string());
-                }
-                // Optional server filters are only hints. Let the caller try
-                // the same category without them and verify metadata locally,
-                // instead of repeating a rejected parameter on five routes.
-                if filter_hint && matches!(err.as_str(), "HTTP 400" | "HTTP 403" | "HTTP 405" | "HTTP 422") {
-                    return Err(format!("{}:{err}({}ms)", route.label(), route_started.elapsed().as_millis()));
-                }
-                if route == FetchRoute::SystemDefault
-                    && matches!(err.as_str(), "连接被拒绝" | "超时" | "建立连接超时")
-                {
-                    // Proxy may have just been turned ON/OFF; drop the cached client immediately.
-                    invalidate_proxy_client();
-                }
-                if preferred == Some(route) {
-                    if let Some(ref h) = host {
-                        clear_cached_route(h);
-                    }
-                }
-                if err.starts_with("HTTP ") {
-                    last_http = Some(err.clone());
-                }
-                attempts.push(format!(
-                    "{}:{err}({}ms)",
-                    route.label(),
-                    route_started.elapsed().as_millis()
-                ));
-                if !retryable {
-                    let detail = attempts.join("；");
-                    append_app_log(&format!(
-                        "[源请求] {host_label} -> FAIL ({}ms) {detail}",
-                        started_at.elapsed().as_millis()
-                    ));
-                    return Err(detail);
-                }
-
+            Err(failure) => failure,
+        };
+        let restricted = keyword && matches!(err.as_str(), "HTTP 403" | "HTTP 405" | "返回了网页HTML(需要验证)");
+        denied |= restricted;
+        if !keyword && filter_hint && matches!(err.as_str(), "HTTP 400" | "HTTP 403" | "HTTP 405" | "HTTP 422") {
+            return Err(format!("{}:{err}({elapsed}ms)", route.label()));
+        }
+        if !err.starts_with("HTTP ") || matches!(err.as_str(), "HTTP 502" | "HTTP 503" | "HTTP 504") {
+            match route {
+                FetchRoute::SystemDefault => API_SYSTEM.discard(epoch),
+                FetchRoute::SystemNative => API_NATIVE.discard(epoch),
+                _ => (),
             }
         }
+        if preferred == Some(route) { clear_cached_route(&key); }
+        if err.starts_with("HTTP ") { last_http = Some(err.clone()); }
+        attempts.push(format!("{}:{err}({elapsed}ms)", route.label()));
+        if !retryable && !restricted && running.is_empty() { break; }
+        launch_at = tokio::time::Instant::now();
     }
-
+    if denied { return Err("关键词请求临时受限".into()); }
     #[cfg(target_os = "windows")]
     log_network_snapshot();
     if attempts.is_empty() {
@@ -1411,19 +1352,16 @@ async fn fetch_media(
     let recovery = origin.as_deref().is_some_and(|key| {
         state.lock().is_ok_and(|s| s.active(key, std::time::Instant::now()))
     });
-    let mut attempt: u8 = 0;
+
     let progress = &AtomicBool::new(false);
     let mut result = fetch_with_fallback(route, playlist, progress, |direct| {
-        // Parallel segments should share established connections, even on the alternate route.
-        let refresh = playlist && attempt > 0;
-        attempt = attempt.saturating_add(1);
         async move {
             let client = if direct && recovery {
                 direct_ipv4_client()
             } else if direct {
-                media_direct_client().cloned()
+                media_direct_client()
             } else {
-                media_proxy_client(refresh, recovery)
+                media_proxy_client(recovery)
             }.map_err(|_| "媒体客户端不可用".to_string())?;
             send_media_get(&client, target, range_header, auto_playlist, progress).await
         }
@@ -3222,36 +3160,11 @@ fn open_external_url(url: String) -> Result<(), String> {
 // Do not collect proxy addresses, interface names or media URLs.
 #[cfg(target_os = "windows")]
 fn log_network_snapshot() {
-    use std::os::windows::process::CommandExt;
     static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     let Ok(mut last) = LAST.lock() else { return };
     if last.is_some_and(|at| at.elapsed() < Duration::from_secs(30)) { return; }
     *last = Some(std::time::Instant::now());
-    std::thread::spawn(|| {
-        let Some(root) = std::env::var_os("SystemRoot") else { return };
-        let ps = std::path::PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-        let result = std::process::Command::new(ps)
-            .args(["-NoProfile", "-NonInteractive", "-Command", r#"
-                $ErrorActionPreference='Stop'
-                $p=(Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings').ProxyEnable
-                $t=@([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object {
-                    $_.OperationalStatus -eq 'Up' -and $_.Name -match 'throne.*tun'
-                }).Count
-                Write-Output ("{0},{1}" -f [int]($p -eq 1),[int]($t -gt 0))
-            "#])
-            .creation_flags(0x0800_0000)
-            .output();
-        let flags = result.ok().filter(|r| r.status.success())
-            .map(|r| String::from_utf8_lossy(&r.stdout).trim().to_owned());
-        let snapshot = match flags.as_deref() {
-            Some("0,0") => "系统手动代理关，未检测到活动 Throne TUN",
-            Some("0,1") => "系统手动代理关，Throne TUN 开",
-            Some("1,0") => "系统手动代理开，未检测到活动 Throne TUN",
-            Some("1,1") => "系统手动代理开，Throne TUN 开",
-            _ => "状态未知",
-        };
-        append_app_log(&format!("[网络] {snapshot}"));
-    });
+    std::thread::spawn(|| append_app_log(&network::snapshot()));
 }
 
 fn has_proxy_env_var() -> bool {
@@ -3283,6 +3196,7 @@ fn main() {
             player_dock::set_player_dock,
             dlna::dlna_discover,
             dlna::dlna_command,
+            network_generation,
             cancel_feed,
             native_fetch_text,
             save_json_file,
