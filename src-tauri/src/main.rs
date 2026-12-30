@@ -747,13 +747,48 @@ mod media_tests {
         for (setting, expected) in [("", "origin"), (&proxy[..], "first"), (&other[..], "second"), ("", "origin")] {
             if setting.is_empty() { std::env::remove_var("HTTP_PROXY"); }
             else { std::env::set_var("HTTP_PROXY", setting); }
+            let started = std::time::Instant::now();
             let api = tauri::async_runtime::block_on(fetch_feed(format!("{origin}/feed"), Some("system".into()))).unwrap();
+            let feed_ms = started.elapsed().as_millis();
             let target = format!("{origin}/index.m3u8");
             let request = MediaRequest::new(&target, "route=auto").unwrap();
             let (media, _) = tauri::async_runtime::block_on(fetch_media(&request, None)).unwrap();
             let text = String::from_utf8(media.body).unwrap();
             assert!(api.contains(expected) && text.contains(expected), "expected {expected}: {api} / {text}");
+            println!("loopback {expected}: feed {feed_ms}ms, playlist {}ms", started.elapsed().as_millis() - feed_ms);
         }
+
+        // Leave the proxy configured after its listener exits. The first segment
+        // must fail over, and the next one must start with the successful route.
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        std::env::set_var("HTTP_PROXY", format!("http://{}", proxy.local_addr().unwrap()));
+        let revision = network_revision();
+        drop(proxy);
+        let started = std::time::Instant::now();
+        let api = tauri::async_runtime::block_on(fetch_feed(format!("{origin}/feed"), None)).unwrap();
+        assert!(api.contains("origin"));
+        let relay = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = relay.local_addr().unwrap();
+        let worker = std::thread::spawn(move || {
+            let (socket, _) = relay.accept().unwrap();
+            handle_media_connection(socket, format!("http://{address}"));
+        });
+        let mut player = TcpStream::connect(address).unwrap();
+        player.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        let query = "route=system&tree=70";
+        write!(player, "GET /media?{query}&url={} HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            percent_encode(&format!("{origin}/a.ts"))).unwrap();
+        let mut body = String::new();
+        player.read_to_string(&mut body).unwrap();
+        worker.join().unwrap();
+        assert!(body.ends_with(r#"{"route":"origin"}"#));
+        let target = format!("{origin}/b.ts");
+        assert_eq!(network_revision(), revision);
+        assert_eq!(MediaRequest::new(&target, query).unwrap().route(), MediaRoute::Direct);
+        assert_eq!(MediaRequest::new(&target, "route=system&tree=71").unwrap().route(), MediaRoute::System);
+        std::env::remove_var("HTTP_PROXY");
+        assert_eq!(MediaRequest::new(&target, query).unwrap().route(), MediaRoute::System);
+        println!("loopback proxy exit: feed and segment recovered in {}ms", started.elapsed().as_millis());
     }
 
     #[test]
@@ -855,7 +890,7 @@ mod media_tests {
         });
         let mut player = TcpStream::connect(address).unwrap();
         player.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        write!(player, "GET /media?route=direct&url={} HTTP/1.1\r\nHost: localhost\r\n\r\n", percent_encode(&target)).unwrap();
+        write!(player, "GET /media?route=direct&tree=42&url={} HTTP/1.1\r\nHost: localhost\r\n\r\n", percent_encode(&target)).unwrap();
         let mut body = String::new();
         player.read_to_string(&mut body).unwrap();
         source.join().unwrap(); relay.join().unwrap();
@@ -863,6 +898,8 @@ mod media_tests {
         assert!(body.ends_with("a\r\n0123456789\r\n"));
         assert!(!body.ends_with("0\r\n\r\n"));
         assert_eq!(body.matches("HTTP/1.1").count(), 1);
+        let retry = MediaRequest::new(&target, "route=direct&tree=42").unwrap();
+        assert_eq!(retry.route(), MediaRoute::System, "retry the interrupted body on the other route");
     }
 
     #[test]
@@ -889,13 +926,14 @@ mod media_tests {
         });
         let mut player = TcpStream::connect(address).unwrap();
         player.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        write!(player, "GET /media?route=direct&url={} HTTP/1.1\r\nHost: localhost\r\n\r\n", percent_encode(&target)).unwrap();
+        write!(player, "GET /media?route=direct&tree=43&url={} HTTP/1.1\r\nHost: localhost\r\n\r\n", percent_encode(&target)).unwrap();
         let mut data = [0; 4096];
         assert!(player.read(&mut data).unwrap() > 0);
         drop(player);
         let cancelled = result.recv_timeout(Duration::from_secs(2)).is_ok();
         relay.join().unwrap(); source.join().unwrap();
         assert!(cancelled, "An abandoned video request must stop promptly");
+        assert_eq!(MediaRequest::new(&target, "route=direct&tree=43").unwrap().route(), MediaRoute::Direct);
     }
     #[test]
     fn feed_accepts_xml_without_accepting_html_pages() {

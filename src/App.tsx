@@ -145,7 +145,12 @@ export default function App() {
   // Probe diagnostics change independently of the feeds used for browsing.
   const feedConfig = JSON.stringify(sources.map(({lastProbe: _probe, ...s}) => s));
   const [networkEpoch, setNetworkEpoch] = useState(0);
-  useEffect(() => watchNetwork(() => setNetworkEpoch(n => n + 1)), []);
+  useEffect(() => watchNetwork(() => {
+    setNetworkEpoch(n => n + 1);
+    // Exclusions prevent loops within a network, but a failed source might be
+    // the only working source after a proxy change.
+    setPlayback(current => current?.failedSourceIds?.length ? { ...current, failedSourceIds: [] } : current);
+  }), []);
   // Restart discovery, searches and alternative lookups together on a new network.
   const browsingSources = useMemo(() => JSON.parse(feedConfig) as VodSource[], [feedConfig, networkEpoch]);
   const macCmsSources = useMemo(

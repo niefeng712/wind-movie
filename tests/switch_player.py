@@ -265,6 +265,7 @@ async def incremental_search(browser):
 
     await page.route('**/*', serve)
     await page.goto('https://wind.test')
+    await page.locator('[aria-label="播放 美凤有约"]').first.wait_for()
     await page.keyboard.press('Control+k')
     modal = page.get_by_role('dialog', name='多源聚合搜索')
     query = modal.get_by_role('textbox')
@@ -284,6 +285,114 @@ async def incremental_search(browser):
     await modal.get_by_text('recovered-newer1', exact=True).wait_for()
     assert await modal.get_by_text('newer1', exact=True).count() == 0
     print('PASS fast source visible before slow source; superseded search cancelled')
+    await page.close()
+
+
+async def retry_after_network_change(browser, folder):
+    page = await browser.new_page()
+    page.set_default_timeout(20000)
+    await page.add_init_script(INIT + """
+      localStorage.wind_movie_sources_v1 = JSON.stringify(JSON.parse(localStorage.wind_movie_sources_v1).slice(0,2));
+      window.revision = 0;
+      const previous = window.__TAURI_INTERNALS__.invoke;
+      window.__TAURI_INTERNALS__.invoke = (cmd,args) =>
+        cmd === 'network_revision' ? Promise.resolve(String(window.revision)) : previous(cmd,args);
+    """)
+    attempts = []
+    recovered = False
+
+    async def serve(route):
+        url = urlsplit(route.request.url)
+        path = url.path
+        if url.hostname != 'wind.test':
+            return await route.abort()
+        if path == '/' or path.startswith('/assets/'):
+            return await route.fulfill(path=DIST / (path.strip('/') or 'index.html'))
+        if path.endswith('.m3u8'):
+            attempts.append(path)
+            if not recovered or not path.startswith('/0/0/'):
+                return await route.fulfill(status=410, body='unavailable')
+            return await route.fulfill(path=folder/'test.m3u8', content_type='application/vnd.apple.mpegurl')
+        if path.endswith('.ts'):
+            return await route.fulfill(path=folder/Path(path).name, content_type='video/mp2t')
+        return await route.abort()
+
+    await page.route('**/*', serve)
+    await page.goto('https://wind.test')
+    await page.locator('[aria-label="播放 美凤有约"]').first.evaluate("el=>el.click()")
+    await page.get_by_text('20221101期 · 非凡 · 线路', exact=True).wait_for()
+    await page.get_by_role('button', name='重试播放', exact=True).wait_for()
+    assert attempts == ['/0/0/test.m3u8', '/1/0/test.m3u8'], attempts
+    recovered = True
+    started = time.monotonic()
+    await page.evaluate('window.revision++')
+    await page.wait_for_function("document.querySelector('video')?.currentTime > .25")
+    assert attempts[-1] == '/0/0/test.m3u8', attempts
+    print('PASS previously failed source usable after revision, recovery ms:', round((time.monotonic()-started)*1000))
+    await page.close()
+
+
+async def native_file_playback(browser, folder, mobile):
+    page = await browser.new_page()
+    page.set_default_timeout(12000)
+    await page.add_init_script(INIT + """
+      localStorage.wind_movie_sources_v1 = JSON.stringify(JSON.parse(localStorage.wind_movie_sources_v1).slice(0,1));
+      window.revision = 0;
+      const fixture = JSON.stringify({code:1,list:[{vod_id:7,vod_name:'文件测试',
+        vod_play_url:'正片$https://wind.test/video.mp4?name=other.m3u8'}],total:1,pagecount:1});
+      window.__TAURI_INTERNALS__.invoke = async cmd => {
+        if (cmd === 'network_revision') return String(window.revision);
+        if (cmd === 'get_local_media_proxy_base') return 'http://127.0.0.1:31555';
+        if (cmd === 'native_fetch_text') return fixture;
+        return '';
+      };
+    """ + ("""
+      delete window.__TAURI_INTERNALS__;
+      window.Capacitor = { isNativePlatform: () => true };
+      const nativeFetch = window.fetch;
+      window.fetch = (url, options) => String(url).includes('/vod/') ?
+        Promise.resolve(new Response(fixture)) : nativeFetch(url, options);
+    """ if mobile else ''))
+    requests = []
+    data = (folder/'video.mp4').read_bytes()
+
+    async def serve(route):
+        url = urlsplit(route.request.url)
+        if url.hostname != 'wind.test':
+            return await route.abort()
+        if url.path == '/' or url.path.startswith('/assets/'):
+            return await route.fulfill(path=DIST / (url.path.strip('/') or 'index.html'))
+        if url.path == '/video.mp4':
+            requested = route.request.headers.get('range')
+            requests.append((url.query, route.request.resource_type))
+            if len(requests) == 1:
+                return await route.fulfill(status=502, body='temporary error')
+            headers = {'Accept-Ranges':'bytes'}
+            if not requested:
+                return await route.fulfill(body=data, content_type='video/mp4', headers=headers)
+            start, end = requested.removeprefix('bytes=').split('-')
+            first, last = int(start), min(int(end) if end else len(data)-1, len(data)-1)
+            headers['Content-Range'] = f'bytes {first}-{last}/{len(data)}'
+            return await route.fulfill(status=206, body=data[first:last+1], content_type='video/mp4', headers=headers)
+        return await route.abort()
+
+    await page.route('**/*', serve)
+    await page.goto('https://wind.test')
+    started = time.monotonic()
+    await page.locator('[aria-label="播放 文件测试"]').first.evaluate("el=>el.click()")
+    await page.wait_for_function("document.querySelector('video')?.currentTime > .25")
+    playing = round((time.monotonic()-started)*1000)
+    await page.evaluate("""() => {
+        const v = document.querySelector('video');
+        v.currentTime = 5;
+        v.addEventListener('emptied', () => window.interrupted = true);
+        if (window.Capacitor) window.dispatchEvent(new Event('online'));
+        else { window.revision++; window.dispatchEvent(new Event('focus')); }
+    }""")
+    await page.wait_for_function("document.querySelector('video')?.currentTime > 6")
+    assert not await page.evaluate('Boolean(window.interrupted)')
+    assert len(requests) >= 2 and all(r == ('name=other.m3u8', 'media') for r in requests), requests
+    print('PASS native MP4', 'mobile' if mobile else 'desktop', 'playing >250ms after', playing, 'ms')
     await page.close()
 
 
@@ -401,13 +510,17 @@ async def main():
             subprocess.run([os.environ.get('FFMPEG_BINARY', 'ffmpeg'), '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=24',
                             '-t', '40', '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '48', '-hls_time', '2',
                             '-hls_list_size', '0', str(folder/'test.m3u8')], check=True)
+            subprocess.run([os.environ.get('FFMPEG_BINARY', 'ffmpeg'), '-loglevel', 'error', '-i', str(folder/'test.m3u8'),
+                            '-t', '10', '-c', 'copy', '-movflags', '+faststart', str(folder/'video.mp4')], check=True)
             browser = await pw.chromium.launch(channel='chrome', headless=True, args=['--autoplay-policy=no-user-gesture-required'])
             await region_error(browser)
             await initial_manifest_recovery(browser, folder)
             await incremental_search(browser)
+            await retry_after_network_change(browser, folder)
             await transient_segment_error(browser, folder)
             await automatic_failover(browser, folder)
             for mobile in (False, True):
+                await native_file_playback(browser, folder, mobile)
                 await exercise(browser, folder, mobile)
             await browser.close()
 

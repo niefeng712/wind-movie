@@ -175,7 +175,7 @@ export function PlayerView({
   const [currentLevel, setCurrentLevel] = useState(-1);
 
   // Errors & toast feedback
-  const [streamError, setStreamError] = useState<string | null>(null);
+  const [failure, setFailure] = useState<{ key: string; message: string } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
 
@@ -204,6 +204,9 @@ export function PlayerView({
 
   const [refreshed, setRefreshed] = useState<{ key: string; url: string }>();
   const refreshKey = JSON.stringify([item.id, activeLine?.id, selectedEpisode?.id, selectedEpisode?.url]);
+  const recoveryKey = `${refreshKey}:${reloadNonce}`;
+  const streamError = failure?.key === recoveryKey ? failure.message : null;
+  const setStreamError = (message: string | null) => setFailure(message ? { key: recoveryKey, message } : null);
   const activeEpisode = useMemo(() => selectedEpisode && refreshed?.key === refreshKey
     ? { ...selectedEpisode, url: refreshed.url } : selectedEpisode, [selectedEpisode, refreshed, refreshKey]);
   const refreshAttempt = useRef('');
@@ -325,7 +328,6 @@ export function PlayerView({
   const backup = sourceChoices.choices.find(row => row.item && row.selection);
   const automaticSwitch = useRef('');
   const failures = activeEpisode?.id === initialEpisodeId ? failedSourceIds : [];
-  const recoveryKey = `${refreshKey}:${reloadNonce}`;
   const retryPlayback = () => {
     wantsPlayback.current = true;
     setStreamError(null);
@@ -697,7 +699,11 @@ export function PlayerView({
     } else {
       const retryNative = () => {
         if (!wantsPlayback.current || castSession.current === refreshKey) return;
-        if (video.error?.code === MediaError.MEDIA_ERR_NETWORK && nativeRetry.current !== refreshKey) {
+        // Chromium can report a failed first HTTP request as unsupported media
+        // because it has not received enough bytes to identify the container.
+        const transient = video.error?.code === MediaError.MEDIA_ERR_NETWORK ||
+          (video.error?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED && video.readyState === 0);
+        if (transient && /^https?:/i.test(effectiveUrl) && nativeRetry.current !== refreshKey) {
           nativeRetry.current = refreshKey;
           showToast('网络波动，正在自动重连 (1/1)');
           reconnectTimer = window.setTimeout(() => {
