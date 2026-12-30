@@ -4,6 +4,11 @@ on:
     branches: [fix/playback-328, fix/player-shell-329, fix/catalog-pagination-330, fix/player-detail-3210, fix/player-controls-330, fix/player-catalog-331]
   workflow_call:
   workflow_dispatch:
+    inputs:
+      endurance:
+        description: 'Also play a one-hour synthetic VOD in real time'
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -12,7 +17,7 @@ concurrency:
 jobs:
   web:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: ${{ inputs.endurance && 90 || 20 }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -53,6 +58,8 @@ jobs:
         if: ${{ !cancelled() && steps.web-build.outcome == 'success' }}
       - run: python tests/source_files.py
         if: ${{ !cancelled() && steps.web-build.outcome == 'success' }}
+      - run: python tests/playback_endurance.py
+        if: ${{ success() && inputs.endurance }}
   native:
     runs-on: windows-latest
     timeout-minutes: 35
