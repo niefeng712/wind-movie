@@ -17,6 +17,7 @@ import {
 import {
   dedupeMediaItems,
   clearCatalogPageCache,
+  networkGeneration,
   clearSourceFailure,
   fetchAggregatedMacCmsCatalog,
   fetchRemoteCatalog,
@@ -645,22 +646,39 @@ export function CatalogView({
   // Recheck only failed feeds. Keep showing the working catalog until a feed recovers.
   const retryStep = useRef(0);
   useEffect(() => {
-    const recover = () => {
+    const recover = (event?: Event) => {
       retryStep.current = 0;
-      clearCatalogPageCache();
+      clearCatalogPageCache(Boolean(event));
       queryCacheRef.current.clear();
       setRefreshTick(t => t + 1);
     };
     const connection = (navigator as Navigator & { connection?: EventTarget & {type?: string} }).connection;
     let previous = connection?.type;
+    let epoch = '';
+    let stopped = false, busy = false;
+    const check = async () => {
+      if (document.hidden || busy) return;
+      busy = true;
+      const next = await networkGeneration();
+      busy = false;
+      if (stopped || !next) return;
+      if (epoch && next !== epoch) recover();
+      epoch = next;
+    };
+    void check();
+    const poll = window.setInterval(check, 2500);
+    window.addEventListener('focus', check);
     const changed = () => {
       if (previous === connection?.type) return;
       previous = connection?.type;
-      if (navigator.onLine !== false) recover();
+      if (navigator.onLine !== false) recover(new Event('change'));
     };
     window.addEventListener('online', recover);
     connection?.addEventListener('change', changed);
     return () => {
+      stopped = true;
+      window.clearInterval(poll);
+      window.removeEventListener('focus', check);
       window.removeEventListener('online', recover);
       connection?.removeEventListener('change', changed);
     };

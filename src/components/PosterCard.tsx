@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Film, Play } from 'lucide-react';
 import type { MediaItem } from '../types/movie';
 
@@ -18,6 +18,12 @@ export function PosterCard({
   onOpenDetail,
 }: PosterCardProps) {
   const [imgFailed, setImgFailed] = useState(false);
+  useEffect(() => {
+    const retry = () => setImgFailed(false);
+    retry();
+    window.addEventListener('wind-network-refresh', retry);
+    return () => window.removeEventListener('wind-network-refresh', retry);
+  }, [item.posterUrl]);
   const showImage = Boolean(item.posterUrl) && !imgFailed;
 
   return (

@@ -5,6 +5,13 @@ type Result = { text: string; endpoint: string; xml: boolean };
 type Flight = { controller: AbortController; users: number; promise: Promise<Result> };
 const pending = new Map<string, Flight>();
 const preferred = new Map<string, number>();
+let generation = 0;
+export function resetFeedRoutes() {
+  generation++;
+  preferred.clear();
+  // Let existing consumers finish. New readers must not join an old flight.
+  pending.clear();
+}
 const aborted = () => new DOMException('已取消', 'AbortError');
 export function networkKey(s: VodSource) {
   return JSON.stringify([s.id, s.url, s.useProxy, s.apiRoute ?? 'auto', s.backupUrls, s.format]);
@@ -82,7 +89,8 @@ function inspect(text: string, query: URLSearchParams): 'valid' | 'empty' {
   let data;
   try { data = JSON.parse(text.replace(/^\uFEFF/, '').trim()); }
   catch { throw new Error('接口未返回有效 JSON'); }
-  if (query.has('wd') && (Number(data?.code) === 403 ||
+  if (query.has('wd') && Number(data?.code) === 403) throw new Error('关键词请求临时受限');
+  if (query.has('wd') && (
       /forbids keyword search|禁止.{0,8}搜索|搜索.{0,8}(?:禁用|关闭)/i.test(data?.msg))) {
     throw new Error('接口禁止关键词搜索');
   }
@@ -113,6 +121,7 @@ function inspect(text: string, query: URLSearchParams): 'valid' | 'empty' {
 
 type Reader = (url: string, signal: AbortSignal) => Promise<string>;
 function race(source: VodSource, target: string, signal: AbortSignal, read: Reader): Promise<Result> {
+  const epoch = generation;
   const urls = candidates(source, target);
   const key = networkKey(source);
   const order = urls.map((_, i) => i);
@@ -155,7 +164,7 @@ function race(source: VodSource, target: string, signal: AbortSignal, read: Read
         const text = xml ? JSON.stringify(parseXmlCatalog(raw)) : raw;
         if (inspect(text, query) === 'valid') {
           if (preferred.size >= 256) preferred.clear();
-          preferred.set(key, idx);
+          if (epoch === generation) preferred.set(key, idx);
           finish({ text, endpoint, xml });
           return;
         }

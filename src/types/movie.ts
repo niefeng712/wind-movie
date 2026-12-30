@@ -15,7 +15,7 @@ export interface Episode {
 export interface PlaySourceLine {
   id: string;
   name: string;
-  format: 'hls' | 'mp4';
+  format: 'hls' | 'mp4' | 'file';
   episodes: Episode[];
 }
 

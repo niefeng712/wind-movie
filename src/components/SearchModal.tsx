@@ -24,6 +24,11 @@ export function SearchModal({
   onPlay,
   onOpenDetail,
 }: SearchModalProps) {
+  const active = useRef<AbortController | null>(null);
+  const cancel = () => {
+    active.current?.abort();
+    active.current = null;
+  };
   const inputRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(false);
@@ -32,8 +37,10 @@ export function SearchModal({
 
   useEffect(() => {
     if (open) {
-      window.setTimeout(() => inputRef.current?.focus(), 40);
+      const focus = window.setTimeout(() => inputRef.current?.focus(), 40);
+      return () => { window.clearTimeout(focus); cancel(); };
     } else {
+      setLoading(false);
       setQuery('');
       setResults([]);
       setHasSearched(false);
@@ -52,19 +59,27 @@ export function SearchModal({
   const executeSearch = async (term: string) => {
     const clean = term.trim();
     if (!clean) return;
+    cancel();
+    setResults([]);
     setQuery(clean);
     setLoading(true);
     setHasSearched(true);
     onSaveSearchTerm(clean);
 
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 9500);
+    active.current = controller;
+    const timer = window.setTimeout(() => controller.abort(), 21_000);
     try {
-      const grouped = await searchAllSources(clean, sources, controller.signal);
-      setResults(grouped);
+      const grouped = await searchAllSources(clean, sources, controller.signal, result => {
+        if (active.current === controller) setResults(old => [...old, result]);
+      });
+      if (active.current === controller) setResults(grouped);
     } finally {
       window.clearTimeout(timer);
-      setLoading(false);
+      if (active.current === controller) {
+        active.current = null;
+        setLoading(false);
+      }
     }
   };
 
@@ -97,7 +112,10 @@ export function SearchModal({
             ref={inputRef}
             type="text"
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => {
+              cancel(); setLoading(false); setResults([]); setHasSearched(false);
+              setQuery(e.target.value);
+            }}
             placeholder="搜索片名、导演、主演或标签，并发检索全部启用源..."
             className="flex-1 bg-transparent text-sm text-ink placeholder:text-ink-subtle focus:outline-none"
           />
@@ -105,7 +123,7 @@ export function SearchModal({
             <button
               type="button"
               onClick={() => {
-                setQuery('');
+                cancel(); setLoading(false); setQuery('');
                 setResults([]);
                 setHasSearched(false);
                 inputRef.current?.focus();
@@ -176,12 +194,12 @@ export function SearchModal({
           )}
 
           {loading && (
-            <div className="py-12 text-center text-xs text-ink-muted">
+            <div className="py-3 text-center text-xs text-ink-muted">
               正在并发检索已启用的数据源...
             </div>
           )}
 
-          {!loading && hasSearched && (
+          {hasSearched && (!loading || results.length > 0) && (
             <div className="space-y-6">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-ink-muted tabular-nums">
                 <span>共命中 {totalCount} 条结果</span>
@@ -204,7 +222,7 @@ export function SearchModal({
               {results.some(r => r.catalogOnly) && (
                 <p className="text-xs text-ink-muted">标有“片单内”的源只查最近加载的片单和相关分类，结果可能不全。</p>
               )}
-              {totalCount === 0 ? (
+              {!loading && totalCount === 0 ? (
                 <div className="py-10 text-center text-sm text-ink-muted">
                   未找到与「{query}」相关的影片
                 </div>
