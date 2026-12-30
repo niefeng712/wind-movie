@@ -229,3 +229,25 @@ test('手动刷新已重置连接，下次检查不重复刷新；外部切换�
   assert.equal(await networkChanged(), true);
   assert.equal(await networkChanged(), false);
 });
+
+test('Android 自动模式遇网关失败尝试原生直连，手动系统与直连各自独立', async t => {
+  const old = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const attempts: string[] = [];
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: {
+    location: { protocol:'https:', hostname:'localhost' }, Capacitor: {
+      getPlatform: () => 'android', isNativePlatform: () => true,
+      isPluginAvailable: (name: string) => name === 'WindTransport',
+      nativePromise: async (_plugin: string, method: string, args: {url:string}) => {
+        if (method === 'get') attempts.push('direct');
+        return {url:args.url,status:200,data:JSON.stringify({ list: [show] })};
+      },
+    },
+  }});
+  t.after(() => { if (old) Object.defineProperty(globalThis, 'window', old); else Reflect.deleteProperty(globalThis, 'window'); });
+  t.mock.method(globalThis, 'fetch', async () => { attempts.push('system'); return new Response('', {status:502}); });
+  const search = (apiRoute: VodSource['apiRoute']) => fetchRemoteCatalog({...bf,apiRoute}, {keyword:'美凤'});
+  assert.equal((await search('auto')).items.length, 1);
+  await assert.rejects(search('system'), /502/);
+  assert.equal((await search('direct')).items.length, 1);
+  assert.deepEqual(attempts, ['system','direct','system','direct']);
+});

@@ -380,6 +380,74 @@ async def search_race(browser):
     await page.close()
 
 
+async def android_transport(browser, folder):
+    # No live feeds. The ordinary WebView path is down, the direct native
+    # transport returns a real test playlist and real MPEG-TS bytes.
+    import base64
+    page = await browser.new_page(viewport=dict(width=390, height=844))
+    page.set_default_timeout(15000)
+    seen = []
+    async def transport(args):
+        path = urlsplit(args['url']).path
+        seen.append(path)
+        assert path.startswith('/0/0/')
+        file = folder / Path(path).name
+        return dict(url=args['url'], status=200, data=base64.b64encode(file.read_bytes()).decode() if args['binary'] else file.read_text())
+    await page.expose_function('nativeMedia', transport)
+    await page.add_init_script(INIT.replace('names.map', 'names.slice(0,1).map') + """
+      const original = window.__TAURI_INTERNALS__.invoke;
+      delete window.__TAURI_INTERNALS__;
+      window.Capacitor = {
+        getPlatform: () => 'android', isNativePlatform: () => true,
+        isPluginAvailable: name => name === 'WindTransport',
+        nativePromise: async (name, method, args) => {
+          if (method === 'cancel') return;
+          if (name !== 'WindTransport' || method !== 'get') throw Error('unexpected plugin');
+          if (args.url.includes('/vod/')) return {url:args.url, status:200, data:await original('native_fetch_text', args)};
+          return window.nativeMedia(args);
+        }
+      };
+    """)
+    async def serve(route):
+        path = urlsplit(route.request.url).path
+        if path == '/' or path.startswith('/assets/'):
+            return await route.fulfill(path=DIST / (path.strip('/') or 'index.html'))
+        return await route.fulfill(status=502, body='Gateway failure')
+    await page.route('**/*', serve)
+    await page.goto('https://wind.test')
+    await page.locator('[aria-label="播放 美凤有约"]').first.evaluate('el=>el.click()')
+    await page.wait_for_function("document.querySelector('video')?.currentTime > 2")
+    assert seen[:2] == ['/0/0/test.m3u8', '/0/0/test0.ts'], seen
+    print('OK Android bridge fallback after 502 produced frames')
+    await page.close()
+
+
+async def file_recovery(browser, folder):
+    page = await browser.new_page()
+    await page.add_init_script(INIT.replace('names.map', 'names.slice(0,1).map').replace('test.m3u8', 'test.mp4'))
+    attempts = []
+    async def serve(route):
+        path = urlsplit(route.request.url).path
+        if path == '/' or path.startswith('/assets/'):
+            return await route.fulfill(path=DIST / (path.strip('/') or 'index.html'))
+        if path.endswith('.mp4'):
+            attempts.append((path, route.request.headers.get('range')))
+            if len(attempts) == 1:
+                return await route.fulfill(status=502, body='Gateway failure')
+            data = (folder/'test.mp4').read_bytes()
+            offset = int((attempts[-1][1] or 'bytes=0-').split('=')[1].split('-')[0])
+            return await route.fulfill(status=206, body=data[offset:], content_type='video/mp4', headers={
+                'Content-Range':f'bytes {offset}-{len(data)-1}/{len(data)}', 'Accept-Ranges':'bytes'})
+        return await route.abort()
+    await page.route('**/*', serve)
+    await page.goto('https://wind.test')
+    await page.locator('[aria-label="播放 美凤有约"]').first.evaluate('el=>el.click()')
+    await page.wait_for_function("document.querySelector('video')?.currentTime > 1", timeout=9000)
+    assert len(attempts) >= 2 and all(p == '/0/0/test.mp4' and r for p,r in attempts), attempts
+    print('OK MP4 Range retry produced frames')
+    await page.close()
+
+
 async def main():
     with tempfile.TemporaryDirectory() as temp:
         async with async_playwright() as pw:
@@ -395,6 +463,10 @@ async def main():
             await automatic_failover(browser, folder)
             for mobile in (False, True):
                 await exercise(browser, folder, mobile)
+            subprocess.run([os.environ.get('FFMPEG_BINARY', 'ffmpeg'), '-loglevel', 'error', '-i', str(folder/'test.m3u8'),
+                            '-t', '8', '-c', 'copy', '-movflags', '+faststart', str(folder/'test.mp4')], check=True)
+            await file_recovery(browser, folder)
+            await android_transport(browser, folder)
             await browser.close()
 
 
