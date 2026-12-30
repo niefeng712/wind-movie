@@ -7,6 +7,8 @@ test('playlist compatibility policy runs before HLS receives the first encrypted
   const original = Hls.DefaultConfig.loader;
   const playlist = '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="key.bin"\n#EXTINF:2,\npart.ts\n#EXT-X-ENDLIST';
   class FixtureLoader extends original {
+    // The fixture never starts browser XHRs or timers to clean up.
+    destroy() {}
     load(context: LoaderContext, _config: LoaderConfiguration, callbacks: LoaderCallbacks<LoaderContext>) {
       callbacks.onSuccess({ url: context.url, data: playlist }, this.stats, context, null);
     }

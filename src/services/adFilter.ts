@@ -237,19 +237,21 @@ export function createAdFilterLoader(
         ...callbacks,
         onSuccess: (response, stats, ctx, networkDetails) => {
           if (typeof response.data === 'string') {
+            let playlistText = response.data;
             try {
               if (filterAds) {
-                const result = filterPlaylist(response.data, response.url || ctx.url);
+                const result = filterPlaylist(playlistText, response.url || ctx.url);
                 if (result.removedSegments) {
-                  response.data = result.text;
+                  playlistText = result.text;
                   onFiltered(result);
                 }
               }
             } catch (err) {
               console.warn('[adFilter] kept original playlist', err);
             }
+            response.data = playlistText;
             // Run before HLS parses the playlist and starts its first fragment.
-            onPlaylist?.(response.data);
+            onPlaylist?.(playlistText);
           }
           callbacks.onSuccess(response, stats, ctx, networkDetails);
         },
