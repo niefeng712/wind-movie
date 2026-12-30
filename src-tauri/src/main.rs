@@ -803,6 +803,68 @@ async fn send_media_get(
 #[cfg(test)]
 mod media_tests {
     use super::*;
+
+    #[test]
+    fn keyword_rejection_on_one_route_does_not_hide_a_working_route() {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/api?wd=test", upstream.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for status in ["403 Forbidden", "200 OK"] {
+                let (mut socket, _) = upstream.accept().unwrap();
+                let head = read_request_head(&mut socket).unwrap();
+                assert!(head.starts_with("GET /api?wd=test "));
+                write!(socket, "HTTP/1.1 {status}\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{{\"list\":[]}}").unwrap();
+            }
+        });
+        assert_eq!(tauri::async_runtime::block_on(fetch_feed(url, None)).unwrap(), r#"{"list":[]}"#);
+    }
+
+    // Environment changes are process-wide. Never change the parent test runner's
+    // proxy or the user's Internet Settings, even when a test assertion fails.
+    #[cfg(windows)]
+    #[test]
+    fn warm_feed_and_media_connections_follow_proxy_changes() {
+        const CHILD: &str = "WIND_PROXY_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "media_tests::warm_feed_and_media_connections_follow_proxy_changes",
+                       "--test-threads=1", "--nocapture"])
+                .env(CHILD, "1").env_remove("ALL_PROXY").env_remove("HTTPS_PROXY")
+                .env_remove("HTTP_PROXY").env_remove("NO_PROXY").status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        fn endpoint(label: &'static str) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                for mut socket in listener.incoming().flatten() {
+                    let Some(request) = read_request_head(&mut socket) else { continue };
+                    let body = if request.contains("index.m3u8") {
+                        format!("#EXTM3U\n#{label}\n#EXTINF:2,\na.ts\n")
+                    } else {
+                        format!("{{\"route\":\"{label}\"}}")
+                    };
+                    let _ = write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                }
+            });
+            format!("http://{address}")
+        }
+        let origin = endpoint("origin");
+        let proxy = endpoint("first");
+        let other = endpoint("second");
+        for (setting, expected) in [("", "origin"), (&proxy[..], "first"), (&other[..], "second"), ("", "origin")] {
+            if setting.is_empty() { std::env::remove_var("HTTP_PROXY"); }
+            else { std::env::set_var("HTTP_PROXY", setting); }
+            let api = tauri::async_runtime::block_on(fetch_feed(format!("{origin}/feed"), Some("system".into()))).unwrap();
+            let (media, _) = tauri::async_runtime::block_on(fetch_media(
+                &format!("{origin}/index.m3u8"), None, MediaRoute::Auto,
+            )).unwrap();
+            let text = String::from_utf8(media.body).unwrap();
+            assert!(api.contains(expected) && text.contains(expected), "expected {expected}: {api} / {text}");
+        }
+    }
+
     #[test]
     fn rejected_optional_feed_filter_does_not_retry_the_same_parameter_on_every_route() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

@@ -195,6 +195,90 @@ async def transient_segment_error(browser, folder):
     await page.close()
 
 
+async def initial_manifest_recovery(browser, folder):
+    page = await browser.new_page()
+    page.set_default_timeout(15000)
+    await page.add_init_script(INIT + """
+      localStorage.wind_movie_sources_v1 = JSON.stringify(JSON.parse(localStorage.wind_movie_sources_v1).slice(0,1));
+      window.reconnecting = false;
+      new MutationObserver(() => {
+        if (document.body?.innerText.includes('正在自动重连')) window.reconnecting = true;
+      }).observe(document, {childList:true, subtree:true});
+    """)
+    attempts = []
+
+    async def serve(route):
+        url = urlsplit(route.request.url)
+        path = url.path
+        if url.hostname != 'wind.test':
+            return await route.abort()
+        if path == '/' or path.startswith('/assets/'):
+            return await route.fulfill(path=DIST / (path.strip('/') or 'index.html'))
+        if path.endswith('m3u8'):
+            attempts.append(path)
+            if not await page.evaluate('window.reconnecting'):
+                return await route.fulfill(status=502, body='gateway unavailable')
+            return await route.fulfill(path=folder/'test.m3u8', content_type='application/vnd.apple.mpegurl')
+        if path.endswith('.ts'):
+            return await route.fulfill(path=folder/Path(path).name, content_type='video/mp2t')
+        return await route.abort()
+
+    await page.route('**/*', serve)
+    await page.goto('https://wind.test')
+    await page.locator('[aria-label="播放 美凤有约"]').first.evaluate("el=>el.click()")
+    await page.wait_for_function("window.reconnecting && document.querySelector('video')?.currentTime > 1")
+    assert 2 <= len(attempts) <= 4 and set(attempts) == {'/0/0/test.m3u8'}, attempts
+    print('PASS first manifest recovered after fatal 502; requests:', len(attempts))
+    await page.close()
+
+
+async def incremental_search(browser):
+    page = await browser.new_page()
+    page.set_default_timeout(8000)
+    await page.add_init_script(INIT + """
+      localStorage.wind_movie_sources_v1 = JSON.stringify(JSON.parse(localStorage.wind_movie_sources_v1).slice(0,2));
+      const original = window.__TAURI_INTERNALS__.invoke;
+      window.blocked = {};
+      window.cancelled = [];
+      window.__TAURI_INTERNALS__.invoke = async (cmd, args) => {
+        if (cmd === 'cancel_feed') { window.cancelled.push(args.requestId); return; }
+        if (cmd !== 'native_fetch_text') return original(cmd, args);
+        const url = new URL(args.url), word = url.searchParams.get('wd');
+        if (!word) return original(cmd, args);
+        if (url.pathname.endsWith('/1')) await new Promise(resolve => {
+          window.blocked[word] = {resolve, id:args.requestId};
+        });
+        return JSON.stringify({list:[{vod_id:1,vod_name:word + url.pathname.slice(-1)}]});
+      };
+    """)
+
+    async def serve(route):
+        url = urlsplit(route.request.url)
+        if url.hostname == 'wind.test' and (url.path == '/' or url.path.startswith('/assets/')):
+            return await route.fulfill(path=DIST / (url.path.strip('/') or 'index.html'))
+        return await route.abort()
+
+    await page.route('**/*', serve)
+    await page.goto('https://wind.test')
+    await page.keyboard.press('Control+k')
+    modal = page.get_by_role('dialog', name='多源聚合搜索')
+    query = modal.get_by_role('textbox')
+    for term in ['older', 'newer']:
+        await query.fill(term)
+        await query.press('Enter')
+        await modal.get_by_text(term + '0', exact=True).wait_for()
+    await page.wait_for_function('cancelled.includes(blocked.older.id)')
+    await page.evaluate('blocked.newer.resolve()')
+    await modal.get_by_text('newer1', exact=True).wait_for()
+    await page.evaluate('blocked.older.resolve()')
+    await page.evaluate('new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))')
+    assert await modal.get_by_text('older0', exact=True).count() == 0
+    assert await modal.get_by_text('newer0', exact=True).count() == 1
+    assert await query.input_value() == 'newer'
+    print('PASS fast source visible before slow source; superseded search cancelled')
+    await page.close()
+
+
 async def region_error(browser):
     page = await browser.new_page()
     page.set_default_timeout(10000)
@@ -292,6 +376,10 @@ async def automatic_failover(browser, folder):
     # No failed source may recur even after every matched source has failed.
     after = lists[lists.index('/3/209/test.m3u8') + 1:]
     assert not any(p.startswith(('/0/', '/1/')) for p in after), lists
+    failures.clear()
+    await page.get_by_role('button', name='重试播放', exact=True).click()
+    await page.wait_for_function("document.querySelector('video')?.currentTime > 34 && !document.querySelector('video').paused", timeout=6000)
+    assert await page.locator('video').evaluate('v=>[v.volume,v.muted,v.playbackRate]') == [.3, True, 1.5]
     print('OK automatic same-episode failover retains position, volume, mute and rate')
     await page.close()
 
@@ -305,6 +393,8 @@ async def main():
                             '-hls_list_size', '0', str(folder/'test.m3u8')], check=True)
             browser = await pw.chromium.launch(channel='chrome', headless=True, args=['--autoplay-policy=no-user-gesture-required'])
             await region_error(browser)
+            await initial_manifest_recovery(browser, folder)
+            await incremental_search(browser)
             await transient_segment_error(browser, folder)
             await automatic_failover(browser, folder)
             for mobile in (False, True):

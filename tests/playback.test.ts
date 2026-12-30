@@ -13,7 +13,10 @@ test('HLS 默认自动选路，按源选择优先直连，保留签名参数', (
     }
     assert.equal(clientMediaUrl(raw, true, null), raw);
     assert.equal(clientMediaUrl(raw, true, null, 'direct'), raw);
-    assert.equal(new URL(clientMediaUrl('https://demo.invalid/play?id=1', true, base, 'direct')).searchParams.get('route'), 'auto');
+    const extensionless = new URL(clientMediaUrl('https://demo.invalid/play?id=1', true, base, 'direct'));
+    assert.equal(extensionless.searchParams.get('route'), 'direct');
+    assert.equal(extensionless.searchParams.get('playlist'), '1');
+    assert.equal(extensionless.searchParams.get('url'), 'https://demo.invalid/play?id=1');
     assert.equal(clientMediaUrl(raw, false, base), raw);
 });
 

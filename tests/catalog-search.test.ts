@@ -20,7 +20,7 @@ function mockFeed(t: import('node:test').TestContext, read: (url: URL) => unknow
       if (cmd !== 'native_fetch_text') return;
       const request = new URL(url);
       calls.push(request);
-      const value = read(request);
+      const value = await read(request);
       return typeof value === 'string' ? value : JSON.stringify(value);
     }},
   }});
@@ -109,6 +109,36 @@ test('新导入的任意接口拒绝关键词时自动查本源，换源复用�
   assert.equal(edited.catalogOnly, false);
   const [backup] = await searchAllSources('美凤', [{...added, backupUrls:['https://normal.invalid/']}]);
   assert.equal(backup.catalogOnly, false);
+});
+
+test('临时 HTTP 拒绝或验证页可再次搜索，明确的业务限制继续使用片单', async t => {
+  let recovered = false;
+  const sources = ['403', '405', 'challenge', 'business'].map(id => ({ ...bf, id, url:`https://${id}.test/api` }));
+  const calls = mockFeed(t, u => {
+    if (!u.searchParams.has('wd')) return { list: [] };
+    if (recovered) return { list: [show] };
+    if (u.hostname === 'business.test') return { code: 1002, msg: 'Current API forbids keyword search.' };
+    if (u.hostname === 'challenge.test') return '<html>Just a moment</html>';
+    throw new Error('HTTP ' + u.hostname.split('.')[0]);
+  });
+  assert.ok((await searchAllSources('美凤', sources)).every(r => r.catalogOnly));
+  recovered = true;
+  const results = await searchAllSources('美凤', sources);
+  assert.deepEqual(results.map(r => r.items.length), [1, 1, 1, 0]);
+  assert.equal(calls.filter(u => u.hostname === 'business.test' && u.searchParams.has('wd')).length, 1);
+});
+
+test('换源校验搜索和详情年份，缺年份仍可按同名同集匹配', async t => {
+  const sources = ['original','conflict','summary','unknown','match'].map(id => ({ ...bf, id, url:`https://${id}.test/` }));
+  mockFeed(t, u => {
+    const summary = u.hostname === 'summary.test' && u.searchParams.has('wd');
+    const year = u.hostname === 'unknown.test' || summary ? '' :
+      ['conflict.test','summary.test'].includes(u.hostname) ? '1999' : '2025';
+    return {list: [{...show, vod_year: year, vod_play_url: summary ? '' : episode('HD')}]};
+  });
+  const [current] = (await fetchRemoteCatalog(sources[0])).items;
+  const matches = await findAlternativeSourcesForMedia(current, sources);
+  assert.deepEqual(matches.map(row => row.sourceId), ['original','unknown','match']);
 });
 
 test('新源的 XML、TVBox、验证页与业务拒绝共用回退，正常空结果与整站故障仍可区分', async t => {
