@@ -13,11 +13,14 @@ test('TVBox 发现到片库复用两页；刷新和换源重新请求', async t 
     assert.equal(imported.tvboxSpiderCount, 1);
     const source = imported.sources[0];
     let calls = 0;
+    let resets = 0;
     const old = Object.getOwnPropertyDescriptor(globalThis, 'window');
     Object.defineProperty(globalThis, 'window', {
         configurable: true, value: {
             __TAURI_INTERNALS__: {
-                invoke: async (_: string, { url }: { url: string }) => {
+                invoke: async (cmd: string, { url, reset }: { url: string; reset?: boolean }) => {
+                    if (cmd === 'network_generation') { if (reset) resets++; return '2'; }
+                    assert.equal(cmd, 'native_fetch_text');
                     calls++;
                     const pg = Number(new URL(url).searchParams.get('pg'));
                     await new Promise(resolve => setTimeout(resolve, 180));
@@ -38,6 +41,7 @@ test('TVBox 发现到片库复用两页；刷新和换源重新请求', async t 
     vod.clearCatalogPageCache();
     await vod.fetchAggregatedMacCmsCatalog([source]);
     assert.equal(calls, 4);
+    assert.equal(resets, 1);
     await vod.fetchRemoteCatalog({ ...source, url: 'https://other.invalid/api.php/provide/vod/' });
     assert.equal(calls, 5);
 });
@@ -142,11 +146,14 @@ test('短时缓存失效域名避免重复卡顿，清理缓存后立即重试',
         url: 'https://dead-cache.invalid/api.php/provide/vod/', priority: 1, useProxy: false,
     };
     let calls = 0;
+    let resets = 0;
     const old = Object.getOwnPropertyDescriptor(globalThis, 'window');
     Object.defineProperty(globalThis, 'window', {
         configurable: true, value: {
             __TAURI_INTERNALS__: {
-                invoke: async () => {
+                invoke: async (cmd: string, { reset }: { reset?: boolean }) => {
+                    if (cmd === 'network_generation') { if (reset) resets++; return '2'; }
+                    assert.equal(cmd, 'native_fetch_text');
                     calls++;
                     throw new Error('系统默认:超时；系统TLS直连:超时');
                 },
@@ -163,6 +170,7 @@ test('短时缓存失效域名避免重复卡顿，清理缓存后立即重试',
     vod.clearCatalogPageCache();
     await assert.rejects(() => vod.fetchRemoteCatalog(dead, { page: 1 }));
     assert.equal(calls, 2);
+    assert.equal(resets, 1);
 });
 
 test('失败冷却仅作用于同一源的普通片库，搜索、换线路及恢复后可重试', async t => {

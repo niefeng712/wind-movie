@@ -11,6 +11,10 @@ from playwright.async_api import async_playwright
 
 DIST = Path(__file__).resolve().parents[1] / 'dist'
 INIT = """
+// Mark only the bounded sampler in this same-origin fixture. Playlists no longer send Range.
+const request = window.fetch;
+window.fetch = (url, opts) => request(url, opts?.cache === 'no-store' ?
+  {...opts, headers: {...opts.headers, 'X-Fixture-Probe': '1'}} : opts);
 const names = ['暴风', '非凡', '无同名', '无本期', '无地址', '禁搜索'];
 localStorage.wind_movie_sources_v1 = JSON.stringify(names.map((name, i) => ({
   name, id:'demo'+i, type:'maccms', enabled:true, priority:i+1, url:'https://wind.test/vod/'+i
@@ -91,11 +95,11 @@ async def exercise(browser, folder, mobile):
         if path == '/' or path.startswith('/assets/'):
             return await route.fulfill(path=DIST / (path.strip('/') or 'index.html'))
         if path.endswith('m3u8'):
-            if route.request.headers.get('range') != 'bytes=0-262143':
+            if 'x-fixture-probe' not in route.request.headers:
                 playlists.append(path)
             return await route.fulfill(path=folder/'test.m3u8', content_type='application/vnd.apple.mpegurl')
         if path.endswith('.ts'):
-            if route.request.headers.get('range') != 'bytes=0-262143':
+            if 'x-fixture-probe' not in route.request.headers:
                 requests.append((path, time.monotonic()))
             await asyncio.sleep(.45)
             return await route.fulfill(path=folder/Path(path).name, content_type='video/mp2t')
@@ -116,11 +120,12 @@ async def exercise(browser, folder, mobile):
         assert await panel.get_by_text(name, exact=True).count() == 0
     await page.wait_for_function("document.querySelector('video')?.currentTime > 6")
     assert playlists[0] == '/0/357/test.m3u8', playlists
-    assert requests[1][1] - requests[0][1] < .4, requests[:2]
+    assert requests[1][1] - requests[0][1] >= .4, requests[:2]
+    assert requests[2][1] - requests[1][1] < .4, requests[:3]
     paths = [r[0] for r in requests]
     current_paths = [p for p in paths if p.startswith('/0/357/')]
     assert len(set(current_paths)) == len(current_paths), current_paths
-    print('Adjacent segment start gap (ms)', round((requests[1][1] - requests[0][1]) * 1000))
+    print('First and warm segment gaps (ms)', [round((requests[i+1][1] - requests[i][1]) * 1000) for i in range(2)])
     await panel.get_by_text('非凡', exact=True).click()
     await page.get_by_text('20261224期 · 非凡 · 线路', exact=True).wait_for()
     await page.wait_for_function("document.querySelector('video')?.currentTime > 6", timeout=5000)
@@ -173,11 +178,11 @@ async def transient_segment_error(browser, folder):
         if path == '/' or path.startswith('/assets/'):
             return await route.fulfill(path=DIST / (path.strip('/') or 'index.html'))
         if path.endswith('m3u8'):
-            if route.request.headers.get('range') != 'bytes=0-262143':
+            if 'x-fixture-probe' not in route.request.headers:
                 lists.append(path)
             return await route.fulfill(path=folder/'test.m3u8', content_type='application/vnd.apple.mpegurl')
         if path.endswith('.ts'):
-            if route.request.headers.get('range') != 'bytes=0-262143':
+            if 'x-fixture-probe' not in route.request.headers:
                 requests.append(path)
             if path.endswith('/test0.ts') and requests.count(path) == 1:
                 return await route.fulfill(status=502, body='Bad Gateway')
@@ -252,7 +257,7 @@ async def automatic_failover(browser, folder):
             return await route.fulfill(path=DIST / (path.strip('/') or 'index.html'))
         source = path.split('/')[1]
         if path.endswith('m3u8'):
-            if route.request.headers.get('range') != 'bytes=0-262143':
+            if 'x-fixture-probe' not in route.request.headers:
                 lists.append(path)
             if source in failures:
                 return await route.fulfill(status=502, body='temporary failure')
@@ -326,6 +331,51 @@ async def initial_manifest_recovery(browser, folder):
     await page.close()
 
 
+async def search_race(browser):
+    page = await browser.new_page()
+    page.set_default_timeout(7000)
+    await page.add_init_script(INIT.replace('names.map', 'names.slice(0,2).map') + """
+      const original = window.__TAURI_INTERNALS__.invoke;
+      window.cancels = 0;
+      window.__TAURI_INTERNALS__.invoke = async (cmd, args) => {
+        if (cmd === 'cancel_feed') window.cancels++;
+        if (cmd !== 'native_fetch_text') return original(cmd, args);
+        const url = new URL(args.url), wd = url.searchParams.get('wd');
+        if (!wd) return original(cmd, args);
+        const slow = url.pathname.endsWith('/1');
+        if (wd === 'older') await new Promise(r => window['old' + Number(slow)] = r);
+        else if (slow) await new Promise(r => window.finishNew = r);
+        return JSON.stringify({list:[{vod_id:7, vod_name:wd + (slow ? 'Slow' : 'Fast')}]});
+      };
+    """)
+    async def serve(route):
+        path = urlsplit(route.request.url).path
+        if path == '/' or path.startswith('/assets/'):
+            return await route.fulfill(path=DIST / (path.strip('/') or 'index.html'))
+        return await route.abort()
+    await page.route('**/*', serve)
+    await page.goto('https://wind.test')
+    await page.locator('[aria-label="播放 美凤有约"]').first.wait_for()
+    await page.keyboard.press('/')
+    box = page.get_by_role('dialog', name='多源聚合搜索').locator('input')
+    await box.fill('older')
+    await box.press('Enter')
+    await page.wait_for_function('!!window.old0 && !!window.old1')
+    await box.fill('newer')
+    await box.press('Enter')
+    await page.get_by_text('newerFast', exact=True).first.wait_for()
+    await page.wait_for_function('!!window.finishNew && window.cancels >= 2')
+    await page.evaluate('window.finishNew()')
+    await page.get_by_text('newerSlow', exact=True).first.wait_for()
+    await page.evaluate('''async () => { window.old0(); window.old1();
+      await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))); }''')
+    assert await box.input_value() == 'newer'
+    assert await page.get_by_text('newerFast', exact=True).first.is_visible()
+    assert not await page.get_by_text('olderFast', exact=True).count()
+    print('OK partial results, cancellation and late searches')
+    await page.close()
+
+
 async def main():
     with tempfile.TemporaryDirectory() as temp:
         async with async_playwright() as pw:
@@ -334,6 +384,7 @@ async def main():
                             '-t', '40', '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '48', '-hls_time', '2',
                             '-hls_list_size', '0', str(folder/'test.m3u8')], check=True)
             browser = await pw.chromium.launch(channel='chrome', headless=True, args=['--autoplay-policy=no-user-gesture-required'])
+            await search_race(browser)
             await initial_manifest_recovery(browser, folder)
             await region_error(browser)
             await transient_segment_error(browser, folder)

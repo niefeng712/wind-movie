@@ -7,12 +7,12 @@ import { createVodPrefetch } from '../src/services/vodPrefetch';
 type Context = FragmentLoaderContext;
 type Callbacks = LoaderCallbacks<Context>;
 
-function fixture(live = false) {
+function fixture(live = false, allow?: () => boolean) {
   const fragments = Array.from({ length: 4 }, (_, i) => ({
     sn: i + 10, type: 'main', level: 0, cc: 1, url: 'https://media.invalid/' + i + '.ts?k=a%2Bb',
   }));
   const player = { levels: [{ details: { fragments, live, startSN: 10 } }] };
-  const prefetch = createVodPrefetch(() => player as unknown as Hls);
+  const prefetch = createVodPrefetch(() => player as unknown as Hls, allow);
   const requests: { context: Context; callbacks: Callbacks; loader: MockLoader }[] = [];
   class MockLoader {
     stats = { loaded: 0 };
@@ -131,4 +131,19 @@ test('直播、范围请求和最后一个分片不触发预取', () => {
     load(index, rangeEnd);
     assert.equal(requests.length, 1);
   }
+});
+
+test('首片及弱网优先当前请求，恢复后再预取，卡顿时取消多余请求', () => {
+  let healthy = false;
+  const { load, requests, onStall } = fixture(false, () => healthy);
+  load(0);
+  assert.equal(requests.length, 1);
+  healthy = true;
+  load(1);
+  assert.deepEqual(requests.map(r => r.context.frag.sn), [10,11,12]);
+  healthy = false;
+  onStall();
+  assert.equal(requests[2].loader.stopped, true);
+  load(2);
+  assert.deepEqual(requests.map(r => r.context.frag.sn), [10,11,12,12]);
 });

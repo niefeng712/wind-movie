@@ -8,6 +8,8 @@
 
 ## 2. 已完成改动清单
 
+续接：用户确认“修复、云验并正式发布”。按 docs/plans/2026-12-30-network-recovery.md 执行，远端分支隔离、仅 Actions 编译测试、自行复核。阶段一：区分网络代次与真实片库调用、测速与播放清单；新增迟到搜索、冷启动预取、弱网退让和 Web 子清单与停滞流测试。
+
 - 权威源码为 GitHub。核对时 main 与 v3.3.1 均为 908ab8af7a54aab22c766c3e8eb75d99fdcc927a。已从此基线创建远端分支 **fix/network-recovery**，通过 GitHub Git Data API 在该分支提交。写本交接前最新代码为 **a1b776acf37624c26915f4e65ab2ea8df2a8fcda**。全部为待验证实现，未建发布草稿。
 - 628b0c0：docs/plans/2026-12-30-network-recovery.md、tests/catalog-search.test.ts、tests/switch_player.py、src-tauri/src/main.rs，增加临时 403、年份冲突、格式海报、首清单 502、手动重试及清单头容错回归。
 - d2af1d2：src-tauri/Cargo.toml、src-tauri/src/network.rs、src-tauri/src/main.rs。代理配置指纹和缓存代次、Pool 连接复用和主动失效、network_generation 命令、原生 PAC/TUN 诊断；fetch_feed 错峰并发最多两路，保留手动路由限制和总超时，关键词临时受限尝试其他线路。
@@ -16,6 +18,8 @@
 - a1b776a：src/components/PlayerView.tsx、src/services/playback.ts、src/services/sourceSpeed.ts、tests/playback.test.ts、tests/speed.test.ts。首次清单致命失败重新 loadSource；稳定播放 5 秒再恢复重试额度；按同一集保存重载位置，回拖重置进展判定，连续缓冲决定测速，普通文件转发与无扩展名 HLS 直连，测速区分清单和分片 Range。**本提交尚未运行云端验证。**
 
 ## 3. 已运行验证与真实结果
+
+#52701566105 原生已通过，web 两处桥调用计数和首清单超时。已对 d08aee9 触发 #52702221290。
 
 - 基线历史 Playback verification #52681747557 和 Release #52682590219 成功，仅适用于 v3.3.1。之前用内存事件模拟复现回拖 600→480 后正常播放至 511 秒误报，以及 100 个成功分片后再次致命错误直接报错，不是真机验收。
 - https://github.com/niefeng712/wind-movie/actions/runs/52700672979 （628b0c0，先加回归的基线）按预期失败。前端 not ok 17/18/19：临时 403、同名异年、普通媒体及海报断言；浏览器首次清单恢复 Page.wait_for_function: Timeout 18000ms exceeded；Windows 原生 25 passed; 1 failed，playlist_header_accepts_whitespace_without_accepting_markup 断言失败。
