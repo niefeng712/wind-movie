@@ -519,22 +519,20 @@ export function PlayerView({
           errorRetry: { maxNumRetry: 2, retryDelayMs: 500, maxRetryDelayMs: 2000 },
         } },
         fragLoadingMaxRetry: 2,
-        ...(settings.blockAds !== false
-          ? {
-            pLoader: createAdFilterLoader((r) =>
-              showToast(`已过滤插播广告约 ${Math.round(r.removedSeconds)} 秒`)
-            ),
-          }
-          : {}),
+        pLoader: createAdFilterLoader(
+          r => showToast(`已过滤插播广告约 ${Math.round(r.removedSeconds)} 秒`),
+          text => {
+            // Decide before the first fragment's loading mode is captured.
+            // Master playlists have no segments, so retain the media policy.
+            if (!/^#EXTINF:/m.test(text) || !hlsRef.current) return;
+            const encrypted = text.split(/\r?\n/).some(line =>
+              /^#EXT-X-KEY:/i.test(line) && !/\bMETHOD=NONE(?:,|\s|$)/i.test(line));
+            hlsRef.current.config.progressive = !encrypted;
+          },
+          settings.blockAds !== false
+        ),
       });
       hlsRef.current = hls;
-
-      // Whole encrypted fragments must reach the established HLS decryptor as
-      // one payload. Progressive chunks corrupted TS parsing on JinYing and
-      // other encrypted VOD feeds; clear streams keep progressive loading.
-      hls.on(Hls.Events.LEVEL_LOADED, (_event, data) => {
-        hls.config.progressive = !data.details.fragments.some(fragment => fragment.encrypted);
-      });
 
       hls.loadSource(effectiveUrl);
       hls.attachMedia(video);

@@ -222,7 +222,9 @@ export function filterPlaylist(text: string, baseUrl: string): AdFilterResult {
 
 /** hls.js playlist loader that filters ads before the playlist is parsed. */
 export function createAdFilterLoader(
-  onFiltered: (result: AdFilterResult) => void
+  onFiltered: (result: AdFilterResult) => void,
+  onPlaylist?: (text: string) => void,
+  filterAds = true
 ): HlsConfig['pLoader'] {
   const Base = Hls.DefaultConfig.loader;
   class AdFilterLoader extends Base {
@@ -236,14 +238,18 @@ export function createAdFilterLoader(
         onSuccess: (response, stats, ctx, networkDetails) => {
           if (typeof response.data === 'string') {
             try {
-              const result = filterPlaylist(response.data, response.url || ctx.url);
-              if (result.removedSegments) {
-                response.data = result.text;
-                onFiltered(result);
+              if (filterAds) {
+                const result = filterPlaylist(response.data, response.url || ctx.url);
+                if (result.removedSegments) {
+                  response.data = result.text;
+                  onFiltered(result);
+                }
               }
             } catch (err) {
               console.warn('[adFilter] kept original playlist', err);
             }
+            // Run before HLS parses the playlist and starts its first fragment.
+            onPlaylist?.(response.data);
           }
           callbacks.onSuccess(response, stats, ctx, networkDetails);
         },
