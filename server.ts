@@ -4,7 +4,8 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { Readable } from 'node:stream';
-import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
+import { pipeline } from 'node:stream/promises';
+import { readWithIdleTimeout, rewriteM3u8Content } from './src/services/webRelay.ts';
 import express, { type Request, type Response } from 'express';
 import dotenv from 'dotenv';
 
@@ -92,9 +93,8 @@ async function fetchWithTimeout(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
-    return await fetch(url.toString(), {
+    return await fetchExternal(url, {
       method: 'GET',
-      redirect: 'follow',
       signal: controller.signal,
       headers: {
         'User-Agent':
@@ -114,7 +114,7 @@ async function readTextCapped(res: globalThis.Response, capBytes = MAX_BODY_BYTE
   const chunks: Uint8Array[] = [];
   let total = 0;
   while (true) {
-    const { done, value } = await reader.read();
+    const { done, value } = await readWithIdleTimeout(reader);
     if (done) break;
     if (value) {
       total += value.byteLength;
@@ -128,38 +128,16 @@ async function readTextCapped(res: globalThis.Response, capBytes = MAX_BODY_BYTE
   return new TextDecoder('utf-8').decode(Buffer.concat(chunks));
 }
 
-function toProxyMediaUrl(absUrl: string): string {
-  if (/\.m3u8(\?|#|$)/i.test(absUrl)) {
-    return `/api/proxy/m3u8?url=${encodeURIComponent(absUrl)}`;
+async function fetchExternal(url: URL, init: RequestInit): Promise<globalThis.Response> {
+  for (let hops = 0; hops <= 5; hops++) {
+    const response = await fetch(url, { ...init, redirect: 'manual' });
+    if (![301,302,303,307,308].includes(response.status)) return response;
+    const location = response.headers.get('location');
+    await response.body?.cancel();
+    if (!location) throw new Error('重定向缺少目标');
+    url = await validateExternalUrl(new URL(location, url).href);
   }
-  return `/api/proxy/media?url=${encodeURIComponent(absUrl)}`;
-}
-
-function rewriteM3u8Content(content: string, baseUrl: string): string {
-  const lines = content.split(/\r?\n/);
-  return lines
-    .map((line) => {
-      const trimmed = line.trim();
-      if (!trimmed) return line;
-      if (trimmed.startsWith('#')) {
-        // Rewrite URI="..." inside tags like #EXT-X-KEY or #EXT-X-MAP
-        return line.replace(/URI="([^"]+)"/g, (_match, uri: string) => {
-          try {
-            const abs = new URL(uri, baseUrl).toString();
-            return `URI="${toProxyMediaUrl(abs)}"`;
-          } catch {
-            return `URI="${uri}"`;
-          }
-        });
-      }
-      try {
-        const abs = new URL(trimmed, baseUrl).toString();
-        return toProxyMediaUrl(abs);
-      } catch {
-        return line;
-      }
-    })
-    .join('\n');
+  throw new Error('重定向次数过多');
 }
 
 async function createServer() {
@@ -345,7 +323,7 @@ async function createServer() {
     const rawUrl = typeof req.query.url === 'string' ? req.query.url : '';
     const abortController = new AbortController();
     const timer = setTimeout(() => abortController.abort(), 25000);
-    req.on('close', () => {
+    res.on('close', () => {
       if (!res.writableEnded) abortController.abort();
     });
 
@@ -355,15 +333,15 @@ async function createServer() {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
         Accept: '*/*',
+        'Accept-Encoding': 'identity',
         Referer: `${target.origin}/`,
       };
       if (typeof req.headers.range === 'string' && req.headers.range.trim()) {
         headers.Range = req.headers.range;
       }
 
-      const upstream = await fetch(target.toString(), {
+      const upstream = await fetchExternal(target, {
         method: 'GET',
-        redirect: 'follow',
         signal: abortController.signal,
         headers,
       });
@@ -379,22 +357,27 @@ async function createServer() {
       if (contentLength) res.setHeader('Content-Length', contentLength);
       if (contentRange) res.setHeader('Content-Range', contentRange);
       if (acceptRanges) res.setHeader('Accept-Ranges', acceptRanges);
-      res.setHeader('Cache-Control', 'public, max-age=300');
+      res.setHeader('Cache-Control', upstream.ok ? 'private, max-age=300' : 'no-store');
 
       if (!upstream.body) {
         res.end();
         return;
       }
 
-      const nodeStream = Readable.fromWeb(upstream.body as unknown as NodeReadableStream);
-      nodeStream.on('error', () => {
-        if (!res.headersSent) res.status(502);
-        res.end();
-      });
-      nodeStream.pipe(res);
+      const reader = upstream.body.getReader();
+      async function* chunks() {
+        try {
+          while (true) {
+            const {done, value} = await readWithIdleTimeout(reader);
+            if (done) return;
+            yield value;
+          }
+        } finally { await reader.cancel().catch(() => {}); }
+      }
+      await pipeline(Readable.from(chunks(), { objectMode: false }), res);
     } catch (err) {
       clearTimeout(timer);
-      if (res.headersSent || abortController.signal.aborted && res.writableEnded) return;
+      if (res.headersSent || res.destroyed || res.writableEnded) return;
       const message =
         err instanceof Error
           ? err.name === 'AbortError'

@@ -492,8 +492,12 @@ export function PlayerView({
         setIsBuffering(false);
       });
     };
-    const prefetch = createVodPrefetch(() => hlsRef.current);
+    const connection = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
+    let warmed = false;
+    const prefetch = createVodPrefetch(() => hlsRef.current, () => warmed && !connection?.saveData &&
+      !['slow-2g', '2g'].includes(connection?.effectiveType ?? ''));
     const onSeek = () => {
+      warmed = false;
       previousTime = video.currentTime;
       position.current = { key: refreshKey, time: video.currentTime };
       setBufferedEnd(video.currentTime + bufferedAhead(video.buffered, video.currentTime));
@@ -504,6 +508,7 @@ export function PlayerView({
       if (!hlsRef.current || video.paused || video.seeking || video.ended ||
           !Number.isFinite(video.duration) || video.played.length === 0 ||
           video.duration - video.currentTime < 1 || refill !== undefined) return;
+      warmed = false;
       prefetch.onStall();
       const started = performance.now();
       cancelPendingRefill.current = cancelRefill;
@@ -563,6 +568,8 @@ export function PlayerView({
         if (data.frag.type !== 'main') return;
         const { loaded, loading } = data.frag.stats;
         const elapsed = loading.end - loading.start;
+        // Protect the first transfer and leave headroom for the current fragment.
+        warmed = loaded > 0 && elapsed > 0 && elapsed * Math.max(1, video.playbackRate) < data.frag.duration * 850;
         if (loaded > 0 && elapsed > 0) setSpeeds(old => ({ ...old, [item.sourceId]: {
           state: 'ready', bytesPerSecond: loaded * 1000 / elapsed, sampledAt: Date.now(), sample: false,
         } }));

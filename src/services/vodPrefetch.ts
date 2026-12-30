@@ -11,11 +11,14 @@ type Download = {
 
 // Start one segment ahead. On slow VOD, allow one extra in-flight segment.
 // The player still handles decryption, demuxing, retries and buffering in order.
-export function createVodPrefetch(player: () => Hls | null) {
+export function createVodPrefetch(player: () => Hls | null, allow: () => boolean = () => true) {
   const pending = new Map<Context['frag'], Download>();
   let boost = 0;
   let recovery = 0;
-  function onStall() { if (!recovery) boost = 6; }
+  function onStall() {
+    if (!allow()) reset();
+    else if (!recovery) boost = 6;
+  }
 
   function reset() {
     const discarded = [...pending.values()];
@@ -112,6 +115,7 @@ export function createVodPrefetch(player: () => Hls | null) {
       }
 
       if (!main || this.cancelled || recovery) return;
+      if (!allow()) { reset(); return; }
       const depth = boost > 0 ? 2 : 1;
       if (boost > 0) boost--;
       let previous = context;

@@ -17,9 +17,11 @@
 - dc4fafd、2c98db2、c596538：src-tauri/src/main.rs。MediaRequest / MediaPreferences 按网络代次、播放树及媒体源站学习完整传输成功路线；清单标记独立于选路，兼容 TLS、有限 Referer 回退、清单头识别；serve_media / serve_request / forward_media_stream 改为有界 Tokio 异步连接、断开取消、流式请求复用，补齐缓冲响应 await。原生单测覆盖树隔离及失效。
 - a1b776a：src/components/PlayerView.tsx、src/services/playback.ts、src/services/sourceSpeed.ts、tests/playback.test.ts、tests/speed.test.ts。首次清单致命失败重新 loadSource；稳定播放 5 秒再恢复重试额度；按同一集保存重载位置，回拖重置进展判定，连续缓冲决定测速，普通文件转发与无扩展名 HLS 直连，测速区分清单和分片 Range。**本提交尚未运行云端验证。**
 
+已加原生隔离子进程真实 HTTP 代理/直连、连接池淘汰与请求取消测试，以及刷新去重、测速变体和安装附件验证用例。Web 转发逐跳执行原访问限制，清单和媒体按读取空闲超时，处理中止和背压；首片、卡顿与弱网收紧预取。待最新验证。
+
 ## 3. 已运行验证与真实结果
 
-#52701566105 原生已通过，web 两处桥调用计数和首清单超时。已对 d08aee9 触发 #52702221290。
+#52701566105 原生已通过，web 两处桥调用计数和首清单超时。d08aee9 #52702221290 首清单 502 重发并出帧通过、原生通过；测速清单混入播放计数，后续并发策略取消该旧任务。fc8fe71 #52702656656 为预取、Web 转发测试先行任务。
 
 - 基线历史 Playback verification #52681747557 和 Release #52682590219 成功，仅适用于 v3.3.1。之前用内存事件模拟复现回拖 600→480 后正常播放至 511 秒误报，以及 100 个成功分片后再次致命错误直接报错，不是真机验收。
 - https://github.com/niefeng712/wind-movie/actions/runs/52700672979 （628b0c0，先加回归的基线）按预期失败。前端 not ok 17/18/19：临时 403、同名异年、普通媒体及海报断言；浏览器首次清单恢复 Page.wait_for_function: Timeout 18000ms exceeded；Windows 原生 25 passed; 1 failed，playlist_header_accepts_whitespace_without_accepting_markup 断言失败。
