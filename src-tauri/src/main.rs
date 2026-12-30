@@ -8,7 +8,11 @@ mod player_dock;
 
 use std::error::Error;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
+#[cfg(test)]
+use std::net::TcpStream;
+use tokio::net::TcpStream as AsyncSocket;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -1473,19 +1477,19 @@ async fn fetch_media(
     result
 }
 
-fn write_http_response(
-    stream: &mut TcpStream,
+async fn write_http_response(
+    stream: &mut AsyncSocket,
     status_code: u16,
     reason: &str,
     content_type: &str,
     content_range: Option<&str>,
     body: &[u8],
 ) {
-    write_marked_response(stream, status_code, reason, content_type, content_range, body, "local");
+    write_marked_response(stream, status_code, reason, content_type, content_range, body, "local").await;
 }
 
-fn write_marked_response(
-    stream: &mut TcpStream,
+async fn write_marked_response(
+    stream: &mut AsyncSocket,
     status_code: u16,
     reason: &str,
     content_type: &str,
@@ -1513,13 +1517,12 @@ Content-Length: {}\r\n",
     }
     header.push_str("Connection: close\r\n\r\n");
 
-    let _ = stream.write_all(header.as_bytes());
-    if !body.is_empty() {
-        let _ = stream.write_all(body);
+    if send_bytes(stream, header.as_bytes()).await.is_ok() {
+        let _ = send_bytes(stream, body).await;
     }
-    let _ = stream.flush();
 }
 
+#[cfg(test)]
 fn read_request_head(stream: &mut TcpStream) -> Option<String> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut buf = Vec::with_capacity(2048);
@@ -1542,38 +1545,41 @@ fn read_request_head(stream: &mut TcpStream) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-// A tiny bounded peek detects an abandoned loopback request without taking
-// ownership of the socket. No upstream download should survive a player seek.
-async fn player_disconnected(stream: &TcpStream) {
-    loop {
-        let mut byte = [0];
-        match stream.peek(&mut byte) {
-            Ok(0) => return,
-            Err(e) if !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return,
-            _ => tokio::time::sleep(Duration::from_millis(150)).await,
-        }
+async fn player_disconnected(stream: &AsyncSocket) {
+    let mut byte = [0];
+    if matches!(stream.peek(&mut byte).await, Ok(n) if n > 0) {
+        // The client pipelined a request; leave its bytes for the next read.
+        std::future::pending::<()>().await;
     }
 }
 
-async fn forward_media_stream(stream: &mut TcpStream, mut response: MediaUpstreamResponse) -> Result<u64, String> {
+async fn send_bytes(stream: &mut AsyncSocket, bytes: &[u8]) -> Result<(), String> {
+    tokio::time::timeout(Duration::from_secs(15), stream.write_all(bytes)).await
+        .map_err(|_| "播放器接收超时".to_string())?
+        .map_err(|_| "播放器已关闭".to_string())
+}
+
+async fn send_chunk(stream: &mut AsyncSocket, data: &[u8], chunked: bool) -> Result<(), String> {
+    if data.is_empty() { return Ok(()); }
+    if chunked { send_bytes(stream, format!("{:x}\r\n", data.len()).as_bytes()).await?; }
+    send_bytes(stream, data).await?;
+    if chunked { send_bytes(stream, b"\r\n").await?; }
+    Ok(())
+}
+
+async fn forward_media_stream(stream: &mut AsyncSocket, mut response: MediaUpstreamResponse, keep: bool) -> Result<u64, String> {
     let mut upstream = response.remaining.take().ok_or("没有媒体流")?;
+    let connection = if keep { "keep-alive" } else { "close" };
     let mut header = format!(
-        "HTTP/1.1 {} {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: Range, Content-Type\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, X-Wind-Origin\r\nX-Wind-Origin: upstream\r\nAccept-Ranges: bytes\r\nContent-Type: {}\r\nConnection: close\r\n",
+        "HTTP/1.1 {} {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: Range, Content-Type\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, X-Wind-Origin\r\nX-Wind-Origin: upstream\r\nAccept-Ranges: bytes\r\nContent-Type: {}\r\nConnection: {connection}\r\n",
         response.status_code, response.reason, response.content_type);
     let chunked = response.content_length.is_none();
     if let Some(length) = response.content_length { header.push_str(&format!("Content-Length: {length}\r\n")); }
     else { header.push_str("Transfer-Encoding: chunked\r\n"); }
     if let Some(range) = response.content_range { header.push_str(&format!("Content-Range: {range}\r\n")); }
     header.push_str("\r\n");
-    stream.write_all(header.as_bytes()).map_err(|_| "播放器已关闭")?;
-    let write = |socket: &mut TcpStream, data: &[u8]| -> Result<(), String> {
-        if data.is_empty() { return Ok(()); }
-        if chunked { write!(socket, "{:x}\r\n", data.len()).map_err(|_| "播放器已关闭")?; }
-        socket.write_all(data).map_err(|_| "播放器已关闭")?;
-        if chunked { socket.write_all(b"\r\n").map_err(|_| "播放器已关闭")?; }
-        Ok(())
-    };
-    write(stream, &response.body)?;
+    send_bytes(stream, header.as_bytes()).await?;
+    send_chunk(stream, &response.body, chunked).await?;
     let mut total = response.body.len() as u64;
     loop {
         let next = tokio::select! {
@@ -1583,79 +1589,112 @@ async fn forward_media_stream(stream: &mut TcpStream, mut response: MediaUpstrea
             },
         };
         let Some(data) = next else { break; };
-        write(stream, &data)?;
+        send_chunk(stream, &data, chunked).await?;
         total += data.len() as u64;
     }
     if response.content_length.is_some_and(|expected| expected != total) { return Err("分片响应不完整".into()); }
-    if chunked { stream.write_all(b"0\r\n\r\n").map_err(|_| "播放器已关闭")?; }
-    let _ = stream.flush();
+    if chunked { send_bytes(stream, b"0\r\n\r\n").await?; }
     Ok(total)
 }
 
-fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
-    let Some(head) = read_request_head(&mut stream) else {
-        return;
-    };
+#[cfg(test)]
+fn handle_media_connection(stream: TcpStream, proxy_base: String) {
+    stream.set_nonblocking(true).unwrap();
+    tauri::async_runtime::block_on(async move {
+        serve_media(AsyncSocket::from_std(stream).unwrap(), proxy_base, false).await;
+    });
+}
+
+async fn request_head(stream: &mut AsyncSocket) -> Option<String> {
+    let mut head = Vec::with_capacity(2048);
+    let mut buf = [0; 2048];
+    while head.len() < 32768 {
+        let n = stream.read(&mut buf).await.ok()?;
+        if n == 0 { return None; }
+        let start = head.len().saturating_sub(3);
+        head.extend_from_slice(&buf[..n]);
+        if head[start..].windows(4).any(|v| v == b"\r\n\r\n") {
+            if !head.ends_with(b"\r\n\r\n") { return None; }
+            return String::from_utf8(head).ok();
+        }
+    }
+    None
+}
+
+async fn serve_media(mut stream: AsyncSocket, proxy_base: String, reusable: bool) {
+    let _ = stream.set_nodelay(true);
+    loop {
+        let Ok(Some(head)) = tokio::time::timeout(Duration::from_secs(8), request_head(&mut stream)).await else { return };
+        let keep = reusable && head.lines().next().is_some_and(|line| line.ends_with(" HTTP/1.1"))
+            && !head.lines().any(|line| line.split_once(':').is_some_and(|(key, val)| {
+                key.eq_ignore_ascii_case("transfer-encoding") || key.eq_ignore_ascii_case("content-length") ||
+                (key.eq_ignore_ascii_case("connection") && val.trim().eq_ignore_ascii_case("close"))
+            }));
+        if !serve_request(&mut stream, &proxy_base, &head, keep).await { return; }
+    }
+}
+
+async fn serve_request(stream: &mut AsyncSocket, proxy_base: &str, head: &str, keep: bool) -> bool {
     let mut lines = head.split("\r\n");
     let Some(request_line) = lines.next() else {
-        return;
+        return false;
     };
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let raw_path = parts.next().unwrap_or("");
 
     if method.eq_ignore_ascii_case("OPTIONS") {
-        write_http_response(&mut stream, 204, "No Content", "text/plain", None, b"");
-        return;
+        write_http_response(stream, 204, "No Content", "text/plain", None, b"").await;
+        return false;
     }
 
     if !method.eq_ignore_ascii_case("GET") {
         write_http_response(
-            &mut stream,
+            stream,
             405,
             "Method Not Allowed",
             "text/plain; charset=utf-8",
             None,
             b"Method not allowed",
         );
-        return;
+        return false;
     }
 
     let (path, query) = raw_path.split_once('?').unwrap_or((raw_path, ""));
     if path != "/media" {
         write_http_response(
-            &mut stream,
+            stream,
             404,
             "Not Found",
             "text/plain; charset=utf-8",
             None,
             b"Not found",
         );
-        return;
+        return false;
     }
 
     let Some(target_url) = extract_query_param(query, "url") else {
         write_http_response(
-            &mut stream,
+            stream,
             400,
             "Bad Request",
             "text/plain; charset=utf-8",
             None,
             b"Missing url parameter",
         );
-        return;
+        return false;
     };
 
     if !target_url.starts_with("http://") && !target_url.starts_with("https://") {
         write_http_response(
-            &mut stream,
+            stream,
             400,
             "Bad Request",
             "text/plain; charset=utf-8",
             None,
             b"Only http/https URLs are supported",
         );
-        return;
+        return false;
     }
 
     let mut range_header: Option<String> = None;
@@ -1668,17 +1707,12 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
         }
     }
 
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(1)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_nodelay(true);
     let started = std::time::Instant::now();
     let request = MediaRequest::new(&target_url, query);
-    let result = tauri::async_runtime::block_on(async {
-        tokio::select! {
+    let result = tokio::select! {
             result = fetch_media(&target_url, range_header.as_deref(), &request) => result,
-            _ = player_disconnected(&stream) => Err("播放器已关闭".into()),
-        }
-    });
+            _ = player_disconnected(stream) => return false,
+    };
 
     // Log the host and stage only. Media paths and query parameters can contain signatures.
     let stage = if target_url.split('?').next().unwrap_or("").to_ascii_lowercase().ends_with(".m3u8")
@@ -1694,12 +1728,13 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
             if res.remaining.is_some() {
                 let first_byte_ms = started.elapsed().as_millis();
                 let used_recovery = res.used_recovery;
-                match tauri::async_runtime::block_on(forward_media_stream(&mut stream, res)) {
+                match forward_media_stream(stream, res, keep).await {
                     Ok(bytes) => {
                         request.complete(route, used_recovery);
                         if started.elapsed() >= Duration::from_secs(2) {
                             log_media(&format!("{route:?} 流式完成 {} KB，首批数据 {first_byte_ms}ms", bytes / 1024));
                         }
+                        return keep;
                     }
                     Err(reason) if reason != "播放器已关闭" => {
                         request.interrupted(used_recovery);
@@ -1709,7 +1744,7 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
                 }
                 // An interrupted response is closed without a successful end marker;
                 // never append a second HTTP response or replay bytes after headers.
-                return;
+                return false;
             }
             let trimmed_text = std::str::from_utf8(&res.body)
                 .ok()
@@ -1729,14 +1764,14 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
                     let prefix = route.child_prefix(&proxy_base).replace("&url=", &format!("&tree={}&url=", request.tree));
                     let rewritten = rewrite_m3u8_playlist(text, &res.final_url, &prefix);
                     write_http_response(
-                        &mut stream,
+                        stream,
                         200,
                         "OK",
                         "application/vnd.apple.mpegurl; charset=utf-8",
                         None,
                         rewritten.as_bytes(),
                     );
-                    return;
+                    return false;
                 }
             }
 
@@ -1752,20 +1787,20 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
                 log_media(&format!("{route:?} 慢响应 HTTP {} ({} KB)", res.status_code, res.body.len() / 1024));
             }
             write_marked_response(
-                &mut stream,
+                stream,
                 res.status_code,
                 res.reason,
                 &res.content_type,
                 res.content_range.as_deref(),
                 &res.body,
                 origin,
-            );
+            ).await;
         }
         Err(reason) => {
-            if reason == "播放器已关闭" { return; }
+            if reason == "播放器已关闭" { return false; }
             log_media(&reason);
             write_marked_response(
-                &mut stream,
+                stream,
                 502,
                 "Bad Gateway",
                 "text/plain; charset=utf-8",
@@ -1775,6 +1810,7 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
             );
         }
     }
+    false
 }
 
 fn start_local_media_proxy() {
@@ -1787,16 +1823,21 @@ fn start_local_media_proxy() {
         Err(_) => return,
     };
     let base = format!("http://127.0.0.1:{port}");
+    if listener.set_nonblocking(true).is_err() { return; }
     let _ = local_proxy_base_store().set(base.clone());
-
-    std::thread::spawn(move || {
-        for incoming in listener.incoming() {
-            if let Ok(stream) = incoming {
-                let base_clone = base.clone();
-                std::thread::spawn(move || {
-                    handle_media_connection(stream, base_clone);
-                });
-            }
+    tauri::async_runtime::spawn(async move {
+        let Ok(listener) = tokio::net::TcpListener::from_std(listener) else { return };
+        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(128));
+        while let Ok(permit) = slots.clone().acquire_owned().await {
+            let Ok((stream, _)) = listener.accept().await else {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            };
+            let base = base.clone();
+            tauri::async_runtime::spawn(async move {
+                let _permit = permit;
+                serve_media(stream, base, true).await;
+            });
         }
     });
 }
