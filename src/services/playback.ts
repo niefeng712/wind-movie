@@ -1,11 +1,29 @@
-// 普通视频交给系统按需读取，避免本机 HLS 转发器缓存整个文件。
+// A playlist hint is independent from the preferred transport. Ordinary media
+// stays streamable: the desktop relay preserves Range and Content-Range.
+export function isPlaylist(raw: string, format?: string) {
+    const path = raw.split(/[?#]/, 1)[0];
+    if (/\.(mp4|webm|mkv|flv)$/i.test(path)) return false;
+    return /\.m3u8$/i.test(path) || format === 'hls';
+}
+
 export function clientMediaUrl(raw: string, hls: boolean, base: string | null | undefined, playbackRoute?: 'auto' | 'direct'): string {
-    if (!hls || !/^https?:\/\//i.test(raw)) return raw;
+    if (!/^https?:\/\//i.test(raw)) return raw;
     if (base === undefined) return '';
     if (!base) return raw;
-    // The relay treats extensionless URLs as playlists only with route=auto.
-    const route = playbackRoute === 'direct' && /\.m3u8$/i.test(raw.split(/[?#]/, 1)[0]) ? 'direct' : 'auto';
-    return `${base}/media?route=${route}&url=${encodeURIComponent(raw)}`;
+    const route = playbackRoute === 'direct' ? 'direct' : hls ? 'auto' : 'system';
+    const kind = hls ? '&playlist=1' : '&file=1';
+    return base + '/media?route=' + route + kind + '&url=' + encodeURIComponent(raw);
+}
+
+export function progressWatch(now: number) {
+    let previous = -1, lastMovement = now;
+    return (position: number, at: number, suspended: boolean) => {
+        if (suspended || position < previous || position > previous + .05) {
+            previous = position;
+            lastMovement = at;
+        }
+        return at - lastMovement > 30_000;
+    };
 }
 
 export function preferNativeHls(mobile: boolean, support: CanPlayTypeResult): boolean {

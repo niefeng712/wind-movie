@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { probeVodSource, fetchRemoteCatalog, fetchAndParseSourceImportUrl } from '../src/services/vodAdapter';
-import { bufferedAhead, refillTarget, clientMediaUrl, preferNativeHls, resolveSwitchSourceEpisode } from '../src/services/playback';
+import { progressWatch, bufferedAhead, refillTarget, clientMediaUrl, preferNativeHls, resolveSwitchSourceEpisode } from '../src/services/playback';
 
 test('HLS 默认自动选路，按源选择优先直连，保留签名参数', () => {
     const base = 'http://127.0.0.1:12000';
@@ -13,8 +13,9 @@ test('HLS 默认自动选路，按源选择优先直连，保留签名参数', (
     }
     assert.equal(clientMediaUrl(raw, true, null), raw);
     assert.equal(clientMediaUrl(raw, true, null, 'direct'), raw);
-    assert.equal(new URL(clientMediaUrl('https://demo.invalid/play?id=1', true, base, 'direct')).searchParams.get('route'), 'auto');
-    assert.equal(clientMediaUrl(raw, false, base), raw);
+    const entry = new URL(clientMediaUrl('https://demo.invalid/play?id=1', true, base, 'direct'));
+    assert.equal(entry.searchParams.get('route'), 'direct');
+    assert.equal(entry.searchParams.get('playlist'), '1');
 });
 
 test('换源按日期匹配美凤有约，暴风第358项对应非凡第210项', () => {
@@ -45,14 +46,18 @@ test('换线路查找同集，缺集、重复标签或不同加更不自动切�
     assert.equal(resolveSwitchSourceEpisode([line('a', '下')], '上'), undefined);
 });
 
-test('桌面 HLS 保留查询参数，普通视频直接交给系统流式播放', () => {
+test('桌面 HLS 保留查询参数，普通视频交给支持 Range 的媒体转发', () => {
     const base = 'http://127.0.0.1:12000';
     const raw = 'https://example.org/a.m3u8?token=x%2By&v=1';
     assert.equal(new URL(clientMediaUrl(raw, true, base)).searchParams.get('url'), raw);
     assert.equal(clientMediaUrl(raw, true, null), raw);
     assert.equal(clientMediaUrl(raw, true, undefined), '');
     const mp4 = 'https://example.org/video.mp4';
-    assert.equal(clientMediaUrl(mp4, false, base), mp4);
+    const file = new URL(clientMediaUrl(mp4, false, base));
+    assert.equal(file.searchParams.get('route'), 'system');
+    assert.equal(file.searchParams.get('url'), mp4);
+    assert.equal(file.searchParams.has('playlist'), false);
+    assert.equal(clientMediaUrl(mp4, false, null), mp4);
     assert.equal(preferNativeHls(true, 'probably'), true);
     assert.equal(preferNativeHls(true, ''), false);
     assert.equal(preferNativeHls(false, 'maybe'), false);
@@ -228,4 +233,13 @@ test('切换网络后可重试上次超时的片源，编辑接口后不再复�
   assert.equal(recovered.length, 2);
   other.url = 'https://edited.invalid/api';
   assert.notEqual((await search())[1].item.id, recovered[1].item.id);
+});
+
+test('回拖120秒正常播放不换源，暂停不计时，真实停滞仍报错', () => {
+  const stalled = progressWatch(0);
+  assert.equal(stalled(600, 0, false), false);
+  for (let i = 1; i <= 45; i++) assert.equal(stalled(480 + i, i * 1000, false), false);
+  assert.equal(stalled(525, 90_000, true), false);
+  assert.equal(stalled(525, 119_000, false), false);
+  assert.equal(stalled(525, 121_000, false), true);
 });

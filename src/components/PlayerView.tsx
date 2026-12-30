@@ -4,7 +4,7 @@ import Hls from 'hls.js';
 import { DlnaPanel } from './DlnaPanel';
 import { supportsDlna } from '../services/dlna';
 import { SourceSwitcher, useSourceChoices } from './SourceSwitcher';
-import { resolveSwitchSourceEpisode, type EpisodeSelection, type PlaybackHandoff, bufferedAhead, refillTarget, clientMediaUrl, isRegionBlocked, mediaDiagnostic, preferNativeHls } from '../services/playback';
+import { isPlaylist, progressWatch, resolveSwitchSourceEpisode, type EpisodeSelection, type PlaybackHandoff, bufferedAhead, refillTarget, clientMediaUrl, isRegionBlocked, mediaDiagnostic, preferNativeHls } from '../services/playback';
 import { probeMediaSpeed, type SpeedReading } from '../services/sourceSpeed';
 import {
   AlertTriangle,
@@ -117,6 +117,7 @@ export function PlayerView({
   const cancelPendingRefill = useRef<(() => void) | null>(null);
   const wantsPlayback = useRef(true);
   const retryCountRef = useRef(0);
+  const position = useRef<{ key: string; time: number } | null>(null);
   const triedModeFallbackRef = useRef(false);
   const autoSkippedEpRef = useRef<string | null>(null);
   const hideControlsTimerRef = useRef<number | null>(null);
@@ -236,13 +237,13 @@ export function PlayerView({
     );
   }, [danmakuEnabled, episodeDanmaku, currentTime]);
 
-  const isHls = Boolean(activeEpisode?.url.toLowerCase().includes('.m3u8') || activeLine?.format === 'hls');
+  const isHls = isPlaylist(activeEpisode?.url ?? '', activeLine?.format);
   const playbackRoute = sources.find((source) => source.id === item.sourceId)?.playbackRoute;
   const effectiveUrl = useMemo(() => {
     const raw = activeEpisode?.url || '';
     if (!raw) return '';
     if (isDesktopApp) return clientMediaUrl(raw, isHls, localMediaProxyBase, playbackRoute);
-    if (!packagedApp && useProxyStream && raw.toLowerCase().includes('.m3u8')) {
+    if (!packagedApp && useProxyStream && isHls) {
       return `/api/proxy/m3u8?url=${encodeURIComponent(raw)}`;
     }
     return raw;
@@ -331,7 +332,7 @@ export function PlayerView({
       !failures.includes(row.sourceId));
     if (!next?.item || !next.selection) return;
     automaticSwitch.current = recoveryKey;
-    const time = videoRef.current?.currentTime || currentTime ||
+    const time = videoRef.current?.currentTime || (position.current?.key === refreshKey && position.current.time) || currentTime ||
       (initialEpisodeId === activeEpisode?.id ? initialResumeTime : 0) || 0;
     persistProgress(time, videoRef.current?.duration ?? duration);
     onSwitchSourceItem(next.item, next.selection, time, handoff(true));
@@ -354,7 +355,7 @@ export function PlayerView({
     const episode = line?.episodes.find(row => row.id === choice.selection?.episodeId);
     if (!episode?.url) return [];
     const mode = sources.find(source => source.id === choice.sourceId)?.playbackRoute;
-    const url = isDesktopApp ? clientMediaUrl(episode.url, line?.format === 'hls' || /\.m3u8(?:[?#]|$)/i.test(episode.url), localMediaProxyBase, mode) : episode.url;
+    const url = isDesktopApp ? clientMediaUrl(episode.url, isPlaylist(episode.url, line?.format), localMediaProxyBase, mode) : episode.url;
     return url ? [{ id: choice.sourceId, url }] : [];
   }));
   const canMeasure = !casting && !isBuffering && bufferedEnd - currentTime >= 10;
@@ -390,15 +391,12 @@ export function PlayerView({
   useEffect(() => { setSpeeds({}); measured.current.clear(); }, [refreshKey]);
 
   useEffect(() => {
-    let lastTime = -1;
-    let lastProgress = performance.now();
+    const stalled = progressWatch(performance.now());
     const timer = window.setInterval(() => {
       const video = videoRef.current;
-      if (!video || casting || !wantsPlayback.current || video.ended || video.seeking || document.hidden || streamError) {
-        lastProgress = performance.now(); return;
-      }
-      if (video.currentTime > lastTime + .05) { lastTime = video.currentTime; lastProgress = performance.now(); }
-      if (performance.now() - lastProgress > 30000) {
+      const suspended = !video || casting || !wantsPlayback.current || video.ended || video.seeking ||
+        (video.paused && video.readyState >= 1 && !cancelPendingRefill.current) || document.hidden || Boolean(streamError);
+      if (stalled(video?.currentTime ?? 0, performance.now(), suspended)) {
         setStreamError('播放长时间无进展，请重试或切换片源。');
         setIsBuffering(false);
       }
@@ -432,17 +430,35 @@ export function PlayerView({
       hlsRef.current = null;
     }
 
+    const resume = position.current?.key === refreshKey ? position.current.time
+      : initialEpisodeId === activeEpisode?.id ? initialResumeTime : undefined;
+    position.current = { key: refreshKey, time: resume ?? 0 };
+    let manifestReady = false;
+    let stableSeconds = 0;
+    let previousTime = 0;
+    const trackPlayback = () => {
+      const time = video.currentTime;
+      if (video.readyState < 1 || !Number.isFinite(time)) return;
+      if (time > 0) position.current = { key: refreshKey, time };
+      const delta = time - previousTime;
+      previousTime = time;
+      if (video.seeking || video.paused || delta <= 0 || delta > 2) return;
+      stableSeconds += delta;
+      // Successful network requests alone are insufficient: the decoder
+      // must actually be making progress before another recovery is allowed.
+      if (stableSeconds >= 5) {
+        retryCountRef.current = 0;
+        mediaRecoveryAttempts = 0;
+      }
+    };
+    video.addEventListener('timeupdate', trackPlayback);
     const applyInitialSeek = () => {
-      const target =
-        initialResumeTime &&
-          initialEpisodeId === activeEpisode?.id &&
-          initialResumeTime > 0
-          ? initialResumeTime
-          : skipConfig.introSeconds || settings.defaultSkipIntro || 0;
+      if (refresh.signal.aborted) return;
+      const target = resume && resume > 0 ? resume : skipConfig.introSeconds || settings.defaultSkipIntro || 0;
 
       if (target > 0 && Number.isFinite(video.duration) && video.duration > .25) {
         video.currentTime = Math.min(target, video.duration - .25);
-        if (initialResumeTime && initialEpisodeId === activeEpisode?.id && initialResumeTime > 5) {
+        if (resume && resume > 5) {
           showToast(`已续播至 ${formatTime(target)}`);
         } else if (target > 0) {
           showToast(`已自动跳过片头 ${target} 秒`);
@@ -452,8 +468,12 @@ export function PlayerView({
       // default rate tracks that choice; volume and mute already live on video.
       video.playbackRate = video.defaultPlaybackRate;
       if (castSession.current === refreshKey) return;
-      video.play().catch(() => {
-        // Autoplay might be blocked; user can press play
+      video.play().catch(error => {
+        if (!refresh.signal.aborted && error?.name === 'NotAllowedError') {
+          wantsPlayback.current = false;
+          setIsPlaying(false);
+          setIsBuffering(false);
+        }
       });
     };
 
@@ -474,6 +494,9 @@ export function PlayerView({
     };
     const prefetch = createVodPrefetch(() => hlsRef.current);
     const onSeek = () => {
+      previousTime = video.currentTime;
+      position.current = { key: refreshKey, time: video.currentTime };
+      setBufferedEnd(video.currentTime + bufferedAhead(video.buffered, video.currentTime));
       prefetch.reset();
       if (refill !== undefined) resumeFromRefill();
     };
@@ -503,7 +526,7 @@ export function PlayerView({
       const hls = new Hls({
         enableWorker: true,
         progressive: true,
-        startPosition: initialEpisodeId === activeEpisode?.id ? initialResumeTime ?? -1 : -1,
+        startPosition: resume ?? -1,
         ...(packagedApp ? { fLoader: prefetch.FragmentLoader } : {}),
         lowLatencyMode: false,
         backBufferLength: 30,
@@ -546,6 +569,7 @@ export function PlayerView({
       });
 
       hls.on(Hls.Events.MANIFEST_PARSED, (_evt, data) => {
+        manifestReady = true;
         const parsedLevels = data.levels
           .map((lvl, index) => ({
             index,
@@ -558,7 +582,8 @@ export function PlayerView({
       });
 
       hls.on(Hls.Events.ERROR, (_evt, data) => {
-        if (!data.fatal) return;
+        if (!data.fatal || refresh.signal.aborted) return;
+        stableSeconds = 0;
         const statusCode = data.response?.code || 0;
         if (localMediaProxyBase && isRegionBlocked(data.networkDetails)) {
           setStreamError(mediaDiagnostic(statusCode, Boolean(data.frag), data.networkDetails, localMediaProxyBase));
@@ -599,7 +624,7 @@ export function PlayerView({
         const canAutoFallback =
           !packagedApp &&
           Boolean(item.isRemote) &&
-          activeEpisode?.url.toLowerCase().includes('.m3u8') &&
+          isHls &&
           !triedModeFallbackRef.current;
 
         if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
@@ -619,7 +644,13 @@ export function PlayerView({
           if (!isHardHttpFailure && retryCountRef.current < 1) {
             retryCountRef.current += 1;
             showToast(`网络波动，正在自动重连 (${retryCountRef.current}/1)`);
-            hls.startLoad();
+            // HLS.js cannot resume levels before the master manifest exists.
+            // Defer until its fatal-error listeners have unwound.
+            queueMicrotask(() => {
+              if (refresh.signal.aborted || hlsRef.current !== hls) return;
+              if (!manifestReady) hls.loadSource(effectiveUrl);
+              else hls.startLoad(video.currentTime || position.current?.time || -1);
+            });
             return;
           }
 
@@ -659,6 +690,8 @@ export function PlayerView({
     }
 
     return () => {
+      video.removeEventListener('timeupdate', trackPlayback);
+      if (video.currentTime > 0) position.current = { key: refreshKey, time: video.currentTime };
       persistProgress(video.currentTime, video.duration);
       cancelRefill();
       video.removeEventListener('waiting', onStall);
@@ -1189,9 +1222,7 @@ export function PlayerView({
                 const video = videoRef.current;
                 if (!video) return;
                 setCurrentTime(video.currentTime);
-                if (video.buffered.length > 0) {
-                  setBufferedEnd(video.buffered.end(video.buffered.length - 1));
-                }
+                setBufferedEnd(video.currentTime + bufferedAhead(video.buffered, video.currentTime));
               }}
               onLoadedMetadata={() => {
                 const video = videoRef.current;
@@ -1250,7 +1281,12 @@ export function PlayerView({
                 <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
                   <button
                     type="button"
-                    onClick={() => { wantsPlayback.current = true; setReloadNonce((n) => n + 1); }}
+                    onClick={() => {
+                      wantsPlayback.current = true;
+                      refreshAttempt.current = '';
+                      triedModeFallbackRef.current = false;
+                      setReloadNonce((n) => n + 1);
+                    }}
                     className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#f5b742] px-4 py-2 text-xs font-semibold text-[#0a0b0e]"
                   >
                     <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />

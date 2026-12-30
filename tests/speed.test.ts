@@ -7,7 +7,7 @@ test('speed follows playlists and measures video bytes with a bounded Range', as
   let cancelled = false;
   const fetcher = (async (url, options) => {
     calls.push(String(url));
-    assert.equal((options?.headers as Record<string, string>).Range, 'bytes=0-262143');
+    assert.equal((options?.headers as Record<string, string>).Range, calls.length === 3 ? 'bytes=0-262143' : undefined);
     if (calls.length === 1) return new Response('#EXTM3U\nsub/index.m3u8\n');
     if (calls.length === 2) return new Response('#EXTM3U\n#EXTINF:4,\nsegment.ts?key=x%2By\n');
     return new Response(new ReadableStream({

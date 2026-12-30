@@ -18,7 +18,13 @@ export async function probeMediaSpeed(raw: string, signal: AbortSignal, request:
     let url = raw;
     for (let depth = 0; depth < 4; depth++) {
       const started = performance.now();
-      const response = await request(url, { signal: controller.signal, headers: { Range: 'bytes=0-262143' }, cache: 'no-store' });
+      const parsed = new URL(url, 'https://sample.invalid');
+      const relay = parsed.pathname === '/media' && parsed.searchParams.has('route');
+      const path = relay ? (parsed.searchParams.get('url') || '').split(/[?#]/)[0] : parsed.pathname;
+      const manifest = /\.m3u8$/i.test(path) || (relay && parsed.searchParams.has('playlist'));
+      const range = !manifest && (depth > 0 || /\.(mp4|webm|mkv|flv|ts|m4s)$/i.test(path));
+      const response = await request(url, { signal: controller.signal,
+        headers: range ? { Range: 'bytes=0-262143' } : {}, cache: 'no-store' });
       if (!response.ok) throw Error('测速请求失败');
       const reader = response.body?.getReader();
       if (!reader) throw Error('当前播放内核无法测速');
@@ -49,7 +55,7 @@ export async function probeMediaSpeed(raw: string, signal: AbortSignal, request:
         url = next.href;
         continue;
       }
-      if (!length || /^\s*</.test(text.slice(0, 80))) throw Error('未取得视频数据');
+      if (length < 8 || /^\s*</.test(text.slice(0, 80))) throw Error('未取得视频数据');
       return length * 1000 / Math.max(1, performance.now() - started);
     }
     throw Error('播放列表层级过深');
