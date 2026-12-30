@@ -37,15 +37,16 @@ window.fetch=(url,...rest)=>String(url).startsWith('https://pages.invalid/')
   ? getFeed(url).then(data=>new Response(data)) : rawFetch(url,...rest);
 """
 
-def page_names(page,count=80):
+def page_names(page,count=80,excluded=()):
     # Read completion, count and identities in one browser turn. Separate
     # protocol calls can straddle the render that clears a previous filter.
-    snapshot=page.wait_for_function("""count=>{
+    snapshot=page.wait_for_function("""({count,excluded})=>{
       if (!COMPLETED) return false;
       const buttons=[...document.querySelectorAll('article button[aria-label^="播放 "]')]
         .filter(button=>button.getClientRects().length);
-      return buttons.length===count ? buttons.map(button=>button.getAttribute('aria-label')) : false;
-    }""".replace('COMPLETED',FINISHED),arg=count)
+      const names=buttons.map(button=>button.getAttribute('aria-label'));
+      return names.length===count && !names.some(name=>excluded.includes(name)) ? names : false;
+    }""".replace('COMPLETED',FINISHED),arg=dict(count=count,excluded=list(excluded)))
     return set(snapshot.json_value())
 
 
@@ -86,7 +87,7 @@ def check(browser,android=False):
         settled()
         seen=names()
         page.get_by_role('button',name='下一页',exact=True).click();settled()
-        second=names();assert not seen&second,(filters,'duplicate second page');seen|=second
+        second=page_names(page,80,seen);assert not seen&second,(filters,'duplicate second page');seen|=second
         page.get_by_role('button',name='下一页',exact=True).click();settled(9)
         third=names(9);assert not seen&third,(filters,'duplicate last page');seen|=third
         assert len(seen)==169,(filters,len(seen))
@@ -129,7 +130,7 @@ def check_edges(browser):
             expect(titles).to_have_count(count)
             page.wait_for_function(FINISHED)
             expect(titles).to_have_count(count)
-            names=page_names(page,count)
+            names=page_names(page,count,seen)
             assert not seen&names,(group,label,'duplicate page')
             seen|=names
             if count!=9:page.get_by_role('button',name='下一页',exact=True).click()
@@ -148,7 +149,7 @@ def check_year246(browser):
         expect(titles).to_have_count(count)
         page.wait_for_function(FINISHED)
         expect(titles).to_have_count(count)
-        names=page_names(page,count)
+        names=page_names(page,count,seen)
         assert not seen&names,'2026 year filter repeats a page'
         seen|=names
         if count!=6:page.get_by_role('button',name='下一页',exact=True).click()
@@ -172,7 +173,7 @@ def check_small_upstream_pages(browser,android=False):
     page.locator('button[aria-label^="第 1 页"]').click()
     seen=set()
     for count in (80,80,80,65):
-        names=page_names(page,count)
+        names=page_names(page,count,seen)
         assert not seen&names,'Single-source page contains an earlier film'
         seen|=names
         if count!=65:page.get_by_role('button',name='下一页',exact=True).click()
@@ -184,7 +185,7 @@ def check_small_upstream_pages(browser,android=False):
     page.get_by_role('group',name='年份',exact=True).get_by_role('button',name='2026',exact=True).click()
     seen=set()
     for count in (80,80,80,65):
-        names=page_names(page,count)
+        names=page_names(page,count,seen)
         assert not seen&names,'Filtered single-source page contains an earlier film'
         seen|=names
         if count!=65:page.get_by_role('button',name='下一页',exact=True).click()
