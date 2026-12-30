@@ -507,11 +507,13 @@ async def main():
     with tempfile.TemporaryDirectory() as temp:
         async with async_playwright() as pw:
             folder = Path(temp)
-            subprocess.run([os.environ.get('FFMPEG_BINARY', 'ffmpeg'), '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=24',
-                            '-t', '40', '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '48', '-hls_time', '2',
+            ffmpeg = [os.environ.get('FFMPEG_BINARY', 'ffmpeg'), '-loglevel', 'error',
+                      '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=24']
+            subprocess.run([*ffmpeg, '-t', '40', '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '48', '-hls_time', '2',
                             '-hls_list_size', '0', str(folder/'test.m3u8')], check=True)
-            subprocess.run([os.environ.get('FFMPEG_BINARY', 'ffmpeg'), '-loglevel', 'error', '-i', str(folder/'test.m3u8'),
-                            '-t', '10', '-c', 'copy', '-movflags', '+faststart', str(folder/'video.mp4')], check=True)
+            # Generate MP4 independently: CI's FFmpeg 7.0.2 crashes remuxing the HLS fixture.
+            subprocess.run([*ffmpeg, '-t', '10', '-c:v', 'libx264', '-preset', 'ultrafast',
+                            '-pix_fmt', 'yuv420p', '-movflags', '+faststart', str(folder/'video.mp4')], check=True)
             browser = await pw.chromium.launch(channel='chrome', headless=True, args=['--autoplay-policy=no-user-gesture-required'])
             await region_error(browser)
             await initial_manifest_recovery(browser, folder)
