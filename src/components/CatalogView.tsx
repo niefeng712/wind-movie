@@ -70,7 +70,6 @@ const LANG_OPTIONS = ['全部', '国语', '粤语', '英语', '日语', '韩语'
 const PREFETCH_AHEAD_STANDARD = 2;
 const PREFETCH_AHEAD_DEEP = 1;
 const PREFETCH_DELAY_MS = 320;
-const MAX_AGG_FILL_ROUNDS = 2;
 
 function getMediaDedupeKey(item: MediaItem): string {
   const normTitle = normalizeMediaTitle(item.title);
@@ -437,15 +436,16 @@ export function CatalogView({
     ) => void,
     onPartialResult?: (partial: AggregatedCatalogResult) => void,
     background = false
-  ) => {
-    const isSequentialNext = targetPage === aggHighestEmittedPageRef.current + 1;
-
-    // Non-sequential jump (e.g. user jumps directly to page 50): start a fresh buffer at that page
-    if (!isSequentialNext) {
-      aggBufferRef.current = [];
-      aggSeenKeysRef.current.clear();
-      aggNextBatchPageRef.current = targetPage;
-      aggExhaustedRef.current = false;
+  ): Promise<AggregatedCatalogResult & { fetchedAny: boolean }> => {
+    // A logical page may contain several upstream pages. Build missing logical
+    // pages in order on a jump, retaining their overflow and deduplication state.
+    while (targetPage > aggHighestEmittedPageRef.current + 1) {
+      const missingPage = aggHighestEmittedPageRef.current + 1;
+      const filled = await fetchBufferedAggregatePage(missingPage, signal, undefined, undefined, background);
+      signal.throwIfAborted();
+      pageCacheRef.current.set(missingPage, filled);
+      syncCachedPages();
+      if (aggExhaustedRef.current && !aggBufferRef.current.length) return filled;
     }
 
     const workingBuffer = [...aggBufferRef.current];
@@ -456,7 +456,6 @@ export function CatalogView({
     let latestCategories: { id: string; name: string }[] = [];
     let latestTotal = 0;
     let latestSourceTotals: SourceTotalBreakdown[] = [];
-    let latestPageCount = 1;
     let matchedChannel = aggLastMatchedChannelRef.current;
     let matchedGenre = aggLastMatchedGenreRef.current;
     const roundFailed = new Map<string, FailedSourceInfo>();
@@ -465,8 +464,7 @@ export function CatalogView({
     let rounds = 0;
     while (
       workingBuffer.length < aggTargetPageSize &&
-      !exhausted &&
-      rounds < (isHomeAggregate ? MAX_AGG_FILL_ROUNDS : 1)
+      !exhausted
     ) {
       if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
 
@@ -520,7 +518,6 @@ export function CatalogView({
         if (mergedSum > 0) latestTotal = Math.max(latestTotal, mergedSum);
       }
       if (res.total > 0) latestTotal = Math.max(latestTotal, res.total);
-      if (res.pageCount > 0) latestPageCount = Math.max(latestPageCount, res.pageCount);
       matchedChannel = res.matchedChannelByTypeId;
       matchedGenre = res.matchedGenreByTypeId;
 
@@ -538,7 +535,6 @@ export function CatalogView({
           )
           : res.items;
 
-      const beforeLen = workingBuffer.length;
       filteredBatch.forEach((item) => {
         const key = isHomeAggregate ? getMediaDedupeKey(item) : item.id;
         if (!workingSeen.has(key)) {
@@ -549,8 +545,7 @@ export function CatalogView({
 
       if (
         (!hasChannelFilter && res.items.length === 0) ||
-        nextBatchPage > res.pageCount ||
-        (filteredBatch.length > 0 && workingBuffer.length === beforeLen)
+        nextBatchPage > res.pageCount
       ) {
         exhausted = true;
       }
@@ -572,7 +567,10 @@ export function CatalogView({
       items: pageItems,
       categories: latestCategories,
       page: targetPage,
-      pageCount: Math.max(latestPageCount, targetPage + Math.ceil(overflow.length / aggTargetPageSize)),
+      pageCount: exhausted
+        ? targetPage + Math.ceil(overflow.length / aggTargetPageSize)
+        : Math.max(targetPage + Math.ceil(overflow.length / aggTargetPageSize) + 1,
+          isHomeAggregate ? 1 : Math.ceil(latestTotal / aggTargetPageSize)),
       total: latestTotal,
       sourceTotals: latestSourceTotals,
       failedSources: roundFailed.size > 0 ? Array.from(roundFailed.values()) : undefined,
@@ -594,12 +592,14 @@ export function CatalogView({
     const seenIds = new Set(deepSeenIdsRef.current);
     const seenKeys = new Set(deepSeenKeysRef.current);
     let result = deepResultRef.current;
-    if (buffer.length < aggTargetPageSize && !deepExhaustedRef.current) {
+    let nextScanPage = deepNextScanPageRef.current;
+    let exhausted = deepExhaustedRef.current;
+    while (buffer.length < aggTargetPageSize && !exhausted) {
       const scanned = result?.scannedPages ?? 0;
       const next = await scanCatalogWithFilters(
         activeSourcesForQuery, { channel, genre, region, year, language },
         {
-          startPage: deepNextScanPageRef.current,
+          startPage: nextScanPage,
           explicitTypeId: !isHomeAggregate && remoteTypeId ? remoteTypeId : undefined,
           targetCount: aggTargetPageSize - buffer.length,
           maxRounds,
@@ -618,6 +618,9 @@ export function CatalogView({
         }
       );
       signal.throwIfAborted();
+      if (next.nextPage <= nextScanPage) throw new Error('筛选扫描未继续，请刷新后重试');
+      nextScanPage = next.nextPage;
+      exhausted = next.exhausted;
       for (const item of next.items) {
         seenIds.add(item.id);
         const key = isHomeAggregate ? getMediaDedupeKey(item) : item.id;
@@ -927,7 +930,8 @@ export function CatalogView({
           matchedChannelByTypeId: res.matchedChannelByTypeId,
           matchedGenreByTypeId: res.matchedGenreByTypeId,
         };
-        pageCacheRef.current.set(page, entry);
+        pageCacheRef.current.set(res.page, entry);
+        if (res.page !== page) setPage(res.page);
         syncCachedPages();
 
         setRemoteItems(finalItems);
@@ -942,8 +946,7 @@ export function CatalogView({
         if (res.sourceTotals.length || res.failedSources?.length) {
           setFailedSources(res.failedSources ?? []);
         }
-        if (page === 1) setPageCount(res.pageCount);
-        else setPageCount(prev => Math.max(prev, res.pageCount));
+        setPageCount(res.pageCount);
       })
       .catch((err) => {
         if (controller.signal.aborted) return;
@@ -1048,7 +1051,7 @@ export function CatalogView({
             });
             syncCachedPages();
             if (res.total > 0) setRemoteTotal((prev) => Math.max(prev, res.total));
-            if (res.pageCount > 1) setPageCount(prev => Math.max(prev, res.pageCount));
+            setPageCount(res.pageCount);
           } catch {
             // Silently stop background preloading on transient upstream error
             break;

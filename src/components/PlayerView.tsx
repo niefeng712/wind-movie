@@ -120,6 +120,7 @@ export function PlayerView({
   const triedModeFallbackRef = useRef(false);
   const autoSkippedEpRef = useRef<string | null>(null);
   const hideControlsTimerRef = useRef<number | null>(null);
+  const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
   const [lineId, setLineId] = useState(initialLineId || item.lines[0]?.id || '');
   const [episodeId, setEpisodeId] = useState(
     initialEpisodeId || item.lines[0]?.episodes[0]?.id || ''
@@ -424,6 +425,7 @@ export function PlayerView({
     setLevels([]);
     setCurrentLevel(-1);
     retryCountRef.current = 0;
+    let mediaRecoveryAttempts = 0;
 
     if (hlsRef.current) {
       hlsRef.current.destroy();
@@ -526,6 +528,13 @@ export function PlayerView({
           : {}),
       });
       hlsRef.current = hls;
+
+      // Whole encrypted fragments must reach the established HLS decryptor as
+      // one payload. Progressive chunks corrupted TS parsing on JinYing and
+      // other encrypted VOD feeds; clear streams keep progressive loading.
+      hls.on(Hls.Events.LEVEL_LOADED, (_event, data) => {
+        hls.config.progressive = !data.details.fragments.some(fragment => fragment.encrypted);
+      });
 
       hls.loadSource(effectiveUrl);
       hls.attachMedia(video);
@@ -630,8 +639,8 @@ export function PlayerView({
           setStreamError(reasonText);
           setIsBuffering(false);
         } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-          if (retryCountRef.current < 1) {
-            retryCountRef.current += 1;
+          if (mediaRecoveryAttempts < 1) {
+            mediaRecoveryAttempts += 1;
             showToast('检测到解码异常，正在自动恢复播放');
             hls.recoverMediaError();
           } else {
@@ -914,6 +923,15 @@ export function PlayerView({
     }
   }, [isPlaying]);
 
+  const handlePointerActivity = (event: React.PointerEvent<HTMLDivElement>) => {
+    const previous = lastPointerRef.current;
+    // WebView can resend pointer events at the same coordinates after a
+    // repaint or hit-test change. Only actual movement restarts the idle time.
+    if (previous?.x === event.clientX && previous.y === event.clientY) return;
+    lastPointerRef.current = { x: event.clientX, y: event.clientY };
+    revealControls();
+  };
+
   // Start the idle timer even when playback begins without a pointer movement.
   // Pausing and unmounting cancel the previous playback session's pending hide.
   useEffect(() => {
@@ -1133,9 +1151,9 @@ export function PlayerView({
         <div className="flex min-w-0 flex-col">
           <div
             ref={containerRef}
-            onPointerEnter={revealControls}
-            onPointerMove={revealControls}
-            onPointerLeave={revealControls}
+            onPointerEnter={handlePointerActivity}
+            onPointerMove={handlePointerActivity}
+            onPointerLeave={handlePointerActivity}
             onPointerDown={revealControls}
             onKeyDown={revealControls}
             className={mini ? 'relative aspect-video w-full bg-black' :
@@ -1160,7 +1178,7 @@ export function PlayerView({
                 setPlaybackRate(video.playbackRate);
               }}
               onWaiting={() => setIsBuffering(true)}
-              onPlaying={() => setIsBuffering(false)}
+              onPlaying={() => { setIsPlaying(true); setIsBuffering(false); }}
               onCanPlay={() => { if (!cancelPendingRefill.current) setIsBuffering(false); }}
               onEnded={() => {
                 const epKey = activeEpisode ? `${item.id}::${activeEpisode.id}` : '';
@@ -1275,11 +1293,11 @@ export function PlayerView({
 
             {/* Control bar */}
             <div
-              className={`absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/55 to-transparent px-4 pb-3 pt-10 transition-opacity duration-200 ${showControls || !isPlaying ? 'opacity-100' : 'pointer-events-none opacity-0'
+              className={`absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/45 to-transparent px-2.5 pb-1.5 pt-3 transition-opacity duration-200 ${showControls || !isPlaying ? 'opacity-100' : 'pointer-events-none opacity-0'
                 }`}
             >
               {/* Seekbar */}
-              <div className="group relative mb-3 flex h-4 cursor-pointer items-center">
+              <div className="group relative mb-1 flex h-3 cursor-pointer items-center">
                 <div className="relative h-1 w-full rounded-full bg-white/20 transition-all group-hover:h-1.5">
                   <div
                     className="absolute inset-y-0 left-0 rounded-full bg-white/35"
@@ -1313,8 +1331,8 @@ export function PlayerView({
                 />
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-2 text-white">
-                <div className="flex flex-wrap items-center gap-2 @[480px]:gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-white">
+                <div className="flex shrink-0 items-center gap-1 @[480px]:gap-1.5">
                   <button
                     type="button"
                     aria-label={isPlaying ? '暂停' : '播放'}
@@ -1377,7 +1395,7 @@ export function PlayerView({
                   </span>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-1.5 @[480px]:gap-2">
+                <div className="flex shrink-0 items-center gap-1 @[480px]:gap-1.5">
                   {canCast && <button type="button" onClick={() => setCastOpen(true)}
                     aria-label={casting ? '投屏中' : '投屏'} title={casting ? '投屏中' : '投屏'}
                     className="inline-flex cursor-pointer items-center gap-1 rounded-md p-1.5 text-xs hover:bg-white/15">

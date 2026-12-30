@@ -39,6 +39,8 @@ jobs:
       - run: python tests/android_signing.py
       - run: python tests/player_controls.py
         if: ${{ !cancelled() && steps.web-build.outcome == 'success' }}
+      - run: python tests/encrypted_player.py
+        if: ${{ !cancelled() && steps.web-build.outcome == 'success' }}
       - run: python tests/switch_player.py
         if: ${{ !cancelled() && steps.web-build.outcome == 'success' }}
       - run: python tests/mini_player.py

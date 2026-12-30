@@ -35,6 +35,9 @@ async def assert_controls(page, visible):
 async def check_idle_controls(page):
     video = page.locator('video')
     await page.wait_for_function("document.querySelector('video')?.currentTime > .3")
+    height = await page.get_by_role('slider', name='播放进度', exact=True).evaluate(
+        'el=>el.parentElement.parentElement.getBoundingClientRect().height')
+    assert height <= 100, f'Playback controls take too much picture height: {height}'
     await page.clock.pause_at(await page.evaluate('Date.now() + 100'))
     # Playback starts with the pointer elsewhere; no initial mouse move is required.
     await page.clock.fast_forward(3400)

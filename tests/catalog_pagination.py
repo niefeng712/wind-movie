@@ -175,7 +175,16 @@ def check_small_upstream_pages(browser,android=False):
     assert len(seen)==305
     expect(page.get_by_role('button',name='下一页',exact=True)).to_be_disabled()
     assert page.locator('button[aria-label^="第 5 页"]').count()==0,'Do not expose upstream page count'
-    page.get_by_role('button',name='重置',exact=True).count()
+    page.locator('button[aria-label^="第 1 页"]').click()
+    page_names(page,80)
+    page.get_by_role('group',name='年份',exact=True).get_by_role('button',name='2026',exact=True).click()
+    seen=set()
+    for count in (80,80,80,65):
+        names=page_names(page,count)
+        assert not seen&names,'Filtered single-source page contains an earlier film'
+        seen|=names
+        if count!=65:page.get_by_role('button',name='下一页',exact=True).click()
+    assert len(seen)==305
     page.close()
     print('Android' if android else 'Desktop','PASS 61-row upstream batches become 80/80/80/65 logical pages')
 
