@@ -298,7 +298,7 @@ async def retry_after_network_change(browser, folder):
       window.__TAURI_INTERNALS__.invoke = (cmd,args) =>
         cmd === 'network_revision' ? Promise.resolve(String(window.revision)) : previous(cmd,args);
     """)
-    attempts = []
+    attempts, probes = [], []
     recovered = False
 
     async def serve(route):
@@ -309,7 +309,12 @@ async def retry_after_network_change(browser, folder):
         if path == '/' or path.startswith('/assets/'):
             return await route.fulfill(path=DIST / (path.strip('/') or 'index.html'))
         if path.endswith('.m3u8'):
-            attempts.append(path)
+            # After playback resumes, fetch may probe the failed alternative
+            # before we inspect the player. HLS.js loads its manifest via XHR.
+            if route.request.resource_type == 'fetch':
+                probes.append(path)
+            else:
+                attempts.append(path)
             if not recovered or not path.startswith('/0/0/'):
                 return await route.fulfill(status=410, body='unavailable')
             return await route.fulfill(path=folder/'test.m3u8', content_type='application/vnd.apple.mpegurl')
@@ -327,8 +332,10 @@ async def retry_after_network_change(browser, folder):
     started = time.monotonic()
     await page.evaluate('window.revision++')
     await page.wait_for_function("document.querySelector('video')?.currentTime > .25")
+    await page.get_by_text('20221101期 · 暴风 · 线路', exact=True).wait_for()
     assert attempts[-1] == '/0/0/test.m3u8', attempts
-    print('PASS previously failed source usable after revision, recovery ms:', round((time.monotonic()-started)*1000))
+    print('PASS previously failed source usable after revision, recovery ms:', round((time.monotonic()-started)*1000),
+          'playback:', attempts, 'probes:', probes)
     await page.close()
 
 
