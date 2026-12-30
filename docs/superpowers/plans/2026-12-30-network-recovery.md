@@ -32,4 +32,4 @@ Late responses after a network change must not poison caches. A closed player is
 ### 3. Playback and verification
 
 - [x] Update `src/components/PlayerView.tsx`, `src/services/playback.ts` and `sourceSpeed.ts` for bounded same-episode retry, seek-aware progress, per-episode media detection and playlist reads without Range.
-- [ ] Run `git diff --check`, commit changes, push only the fix branch and dispatch `verify.yml` again. Require green web and native jobs for the exact commit. Record results and remaining device tests in the workspace handoff.
+- [x] Run `git diff --check`, commit changes, push only the fix branch and dispatch `verify.yml` again. Require green web and native jobs for the exact commit. Record results and remaining device tests in the workspace handoff. [Both jobs passed on `a7fbc35`](https://github.com/niefeng712/wind-movie/actions/runs/52710273068).

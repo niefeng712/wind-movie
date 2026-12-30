@@ -26,7 +26,14 @@
 
 1. 统一 package.json、Cargo.toml、tauri.conf.json 和源管理页的版本号。推送到 main 时自动构建 Windows 和 Android，无需预先创建标签。
 2. 需要手动触发时，在 Actions → Build and Release Multi-Platform → Run workflow 中选择 main。标签留空或填写与 package.json 一致的稳定版标签。仅在需要发布 Apple 平台时启用 `include_apple`。
-3. 发布前先由 GitHub Actions 运行播放、片库、文件导入导出和原生转发回归。所选平台构建成功且必需附件均已上传后，流程会生成 latest.json 并公开 Release。失败时检查 Actions 日志，保留草稿以便重试。v3.3.1 仅发布 Windows 和 Android。
+3. 发布前先由 GitHub Actions 运行播放、片库、文件导入导出和原生转发回归。所选平台构建成功且必需附件均已上传后，流程会生成 latest.json 并公开 Release。失败时检查 Actions 日志，保留草稿以便重试。v3.3.2 仅发布 Windows 和 Android。
+
+## v3.3.2 的代理切换、搜索与播放恢复
+
+- Windows 检测到代理设置变化后重建连接，刷新片库、搜索及候选片源。自动模式下慢请求可尝试备用线路；显式指定的接口网络仍按配置执行。应用不更改系统代理或 TUN 分流规则。
+- 搜索先展示返回较快的片源，切换关键词后取消旧请求。临时拒绝可手动重试，明确禁用关键词搜索的源继续按片单匹配。
+- 修复 HLS 首次清单失败后未重新请求、回拖后误判卡顿和部分 MP4 首次请求失败的问题。同集换源排除明确的年份冲突，保留进度、音量、静音和倍速。
+- v3.3.1 用户可在「源管理 → 版本与客户端更新 → 检查更新」升级。Windows 按安装方式选择安装包或便携包，Android 保持原包名及长期签名，版本代码从 3003001 升至 3003002。
 
 ## v3.3.1 的播放兼容、紧凑控制栏与单源分页
 
