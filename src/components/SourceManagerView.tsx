@@ -109,7 +109,7 @@ export function SourceManagerView({
 
   const installAndroid = androidInstaller();
   // In-app update check state
-  const CURRENT_VERSION = '3.3.1';
+  const CURRENT_VERSION = '3.3.2';
   const [pendingBackup, setPendingBackup] = useState<BackupPayload | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
