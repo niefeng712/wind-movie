@@ -31,3 +31,15 @@ test('errors and cancellation do not become a speed reading', async () => {
   assert.equal(formatTransferSpeed(1024 * 1024), '1.0 MB/s');
   assert.equal(formatTransferSpeed(1536), '2 KB/s');
 });
+
+test('无后缀变体不带范围，仅对分片有限采样', async () => {
+  const ranges: (string | null)[] = [];
+  const fetcher: typeof fetch = async (_url, options) => {
+    ranges.push(new Headers(options?.headers).get('range'));
+    if (ranges.length === 1) return new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nvariant');
+    if (ranges.length === 2) return new Response('#EXTM3U\n#EXTINF:4,\nsegment');
+    return new Response(new Uint8Array(100));
+  };
+  await probeMediaSpeed('https://media.invalid/start', new AbortController().signal, fetcher);
+  assert.deepEqual(ranges, [null, null, 'bytes=0-262143']);
+});

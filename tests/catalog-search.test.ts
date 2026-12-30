@@ -213,3 +213,19 @@ test('普通媒体和协议相对海报不会误作清单或占位图', async t 
     assert.equal(item.posterUrl, 'https://cdn.invalid/img.jpg');
   }
 });
+
+test('手动刷新已重置连接，下次检查不重复刷新；外部切换只通知一次', async t => {
+  const { networkChanged } = await import('../src/services/vodAdapter');
+  let epoch = 20;
+  const old = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', {configurable:true, value:{ __TAURI_INTERNALS__: {
+    invoke: async (_: string, {reset}: {reset: boolean}) => String(reset ? ++epoch : epoch),
+  }}});
+  t.after(() => { if (old) Object.defineProperty(globalThis, 'window', old); else Reflect.deleteProperty(globalThis, 'window'); });
+  await networkChanged();
+  clearCatalogPageCache();
+  assert.equal(await networkChanged(), false);
+  epoch++;
+  assert.equal(await networkChanged(), true);
+  assert.equal(await networkChanged(), false);
+});

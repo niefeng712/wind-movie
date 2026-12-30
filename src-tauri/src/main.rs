@@ -761,6 +761,76 @@ async fn send_media_get(
 #[cfg(test)]
 mod media_tests {
     use super::*;
+
+    #[test]
+    fn proxy_changes_rebuild_live_pools_and_cancel_the_slow_feed() {
+        // Only this disposable process has its environment changed. In particular,
+        // never change the runner's Internet Settings or affect parallel tests.
+        const CHILD: &str = "WIND_ISOLATED_PROXY_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "media_tests::proxy_changes_rebuild_live_pools_and_cancel_the_slow_feed", "--nocapture"])
+                .env(CHILD, "1").env_remove("ALL_PROXY").env_remove("all_proxy")
+                .env_remove("http_proxy").env_remove("no_proxy").status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        tauri::async_runtime::block_on(async {
+            use tokio::net::TcpListener;
+            async fn serve(listener: &TcpListener, via_proxy: bool, body: &str) -> AsyncSocket {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let head = request_head(&mut socket).await.unwrap();
+                assert_eq!(head.starts_with("GET http://"), via_proxy);
+                let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                socket.write_all(reply.as_bytes()).await.unwrap();
+                socket
+            }
+            async fn closed(socket: &mut AsyncSocket) {
+                let n = tokio::time::timeout(Duration::from_secs(3), socket.read(&mut [0; 32])).await
+                    .expect("obsolete connection still alive");
+                assert!(matches!(n, Ok(0) | Err(_)), "unexpected connection reuse");
+            }
+            let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/feed", origin.local_addr().unwrap());
+            std::env::set_var("HTTP_PROXY", format!("http://{}", proxy.local_addr().unwrap()));
+            std::env::set_var("NO_PROXY", "example.invalid");
+            let fetch = || fetch_feed(url.clone(), Some("system".into()));
+            let media = || async {
+                let client = media_proxy_client(false).unwrap();
+                client.get(&url).header("Range", "bytes=0-7").send().await.unwrap().text().await.unwrap()
+            };
+            let run = async {
+                let (data, mut old) = tokio::join!(fetch(), serve(&proxy, true, "proxy"));
+                assert_eq!(data.unwrap(), "proxy");
+                let (data, mut old_media) = tokio::join!(media(), serve(&proxy, true, "proxy-mp"));
+                assert_eq!(data, "proxy-mp");
+                std::env::set_var("NO_PROXY", "127.0.0.1");
+                let (data, mut direct) = tokio::join!(fetch(), serve(&origin, false, "direct"));
+                assert_eq!(data.unwrap(), "direct");
+                let (data, _) = tokio::join!(media(), serve(&origin, false, "local-mp"));
+                assert_eq!(data, "local-mp");
+                closed(&mut old).await;
+                closed(&mut old_media).await;
+                std::env::set_var("NO_PROXY", "example.invalid");
+                let slow = async {
+                    let (mut socket, _) = proxy.accept().await.unwrap();
+                    assert!(request_head(&mut socket).await.unwrap().starts_with("GET http://"));
+                    closed(&mut socket).await;
+                };
+                let start = std::time::Instant::now();
+                let (data, _, _) = tokio::join!(fetch_feed(url.clone(), None), slow, serve(&origin, false, "fallback"));
+                assert_eq!(data.unwrap(), "fallback");
+                println!("stalled proxy cancelled after direct response: {}ms", start.elapsed().as_millis());
+                closed(&mut direct).await;
+                drop(proxy);
+                network::generation(true);
+                let (data, _) = tokio::join!(fetch_feed(url.clone(), None), serve(&origin, false, "offline"));
+                assert_eq!(data.unwrap(), "offline");
+            };
+            tokio::time::timeout(Duration::from_secs(20), run).await.unwrap();
+        });
+    }
     #[test]
     fn rejected_optional_feed_filter_does_not_retry_the_same_parameter_on_every_route() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
