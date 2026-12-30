@@ -41,6 +41,8 @@ import {
   getDesktopAppLogs,
   getDesktopUpdateLabels,
   selectMobileAsset,
+  androidInstaller,
+  androidUpdate,
   type DesktopAppLogs,
   type DesktopUpdateInfo,
   type DesktopUpdateMode,
@@ -105,6 +107,7 @@ export function SourceManagerView({
 
   const isDesktopApp = useMemo(() => isTauriRuntime(), []);
 
+  const installAndroid = androidInstaller();
   // In-app update check state
   const CURRENT_VERSION = '3.3.1';
   const [pendingBackup, setPendingBackup] = useState<BackupPayload | null>(null);
@@ -127,6 +130,7 @@ export function SourceManagerView({
     latestVersion?: string;
     notes?: string;
     downloadUrl?: string;
+    apk?: ReturnType<typeof androidUpdate>;
     releasePage?: string;
     mode?: DesktopUpdateMode;
     error?: string;
@@ -216,6 +220,7 @@ export function SourceManagerView({
 
   const handleCheckUpdate = async () => {
     setCheckingUpdate(true);
+    setUpdateError(null);
     setUpdateInfo(null);
     try {
       if (isDesktopApp) {
@@ -237,14 +242,14 @@ export function SourceManagerView({
         tag_name?: string;
         body?: string;
         html_url?: string;
-        assets?: { name: string; browser_download_url: string }[];
+        assets?: { name: string; browser_download_url: string; digest?: string }[];
       };
       const latest = (data.tag_name || '').replace(/^v/i, '').trim();
       const assets = Array.isArray(data.assets) ? data.assets : [];
       const ua = navigator.userAgent.toLowerCase();
       const isIPadOS = ua.includes('mac') && navigator.maxTouchPoints > 1;
       const names = assets.map(a => a.name);
-      const name = ua.includes('android') ? selectMobileAsset(names, 'android')
+      const name = installAndroid || ua.includes('android') ? selectMobileAsset(names, 'android')
         : /iphone|ipad/.test(ua) || isIPadOS ? selectMobileAsset(names, 'ios')
           : ua.includes('mac') ? names.find(n => n.endsWith('.dmg'))
             : ua.includes('win') ? names.find(n => n.endsWith('-setup.exe')) : undefined;
@@ -256,6 +261,7 @@ export function SourceManagerView({
         latestVersion: latest || CURRENT_VERSION,
         notes: data.body || '',
         downloadUrl: preferred,
+        apk: installAndroid ? androidUpdate(latest, assets) : undefined,
         releasePage: data.html_url || 'https://github.com/niefeng712/wind-movie/releases',
       });
     } catch (err) {
@@ -269,6 +275,18 @@ export function SourceManagerView({
   };
 
   const handleInstallUpdate = async (target: string) => {
+    if (installAndroid) {
+      if (!updateInfo?.apk) {
+        setUpdateError('无法核对正式 APK 及其 SHA-256，请重试检查更新。');
+        return;
+      }
+      setInstallingUpdate(true);
+      setUpdateError(null);
+      try { await installAndroid(updateInfo.apk); }
+      catch (err) { setUpdateError(err instanceof Error ? err.message : '无法安装更新，请重试。'); }
+      finally { setInstallingUpdate(false); }
+      return;
+    }
     if (!isDesktopApp) {
       window.location.href = target;
       return;
@@ -1373,7 +1391,8 @@ export function SourceManagerView({
                           ? installingUpdate
                             ? getDesktopUpdateLabels(updateInfo.mode).progressLabel
                             : getDesktopUpdateLabels(updateInfo.mode).actionLabel
-                          : '获取当前平台更新包'}
+                          : installAndroid ? (installingUpdate ? '正在下载、校验并等待系统安装…' : '下载校验并安装')
+                            : '获取当前平台更新包'}
                       </span>
                     </button>
                   )}
@@ -1388,6 +1407,7 @@ export function SourceManagerView({
                   )}
                 </div>
 
+                {installAndroid && updateError && <p role="alert" className="text-rose-500">{updateError}</p>}
                 {isDesktopApp && updateProgress && (
                   <div className="space-y-2.5 rounded-xl border border-hairline bg-surface p-3.5">
                     <div className="flex items-center justify-between gap-2 text-[11px]">

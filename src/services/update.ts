@@ -16,6 +16,27 @@ export function selectMobileAsset(names: string[], platform: 'android' | 'ios') 
     return names.find(name => name.startsWith('wind-movie-') && name.endsWith(suffix));
 }
 
+type ReleaseAsset = { name: string; browser_download_url: string; digest?: string | null };
+export function androidUpdate(version: string, assets: ReleaseAsset[]) {
+    if (!/^\d+\.\d+\.\d+$/.test(version)) return;
+    const name = 'wind-movie-v' + version + '-android.apk';
+    const url = 'https://github.com/niefeng712/wind-movie/releases/download/v' + version + '/' + name;
+    const item = assets.find(asset => asset.name === name && asset.browser_download_url === url);
+    const digest = /^sha256:([a-f0-9]{64})$/i.exec(item?.digest ?? '');
+    if (digest) return { version, sha256: digest[1].toLowerCase() };
+}
+
+export function androidInstaller() {
+    const { Capacitor } = window as unknown as { Capacitor?: {
+        getPlatform?: () => string;
+        nativePromise: (plugin: string, method: string, args: object) => Promise<void>;
+    } };
+    if (Capacitor?.getPlatform?.() === 'android') {
+        return (args: NonNullable<ReturnType<typeof androidUpdate>>) =>
+            Capacitor.nativePromise('WindUpdate', 'install', args);
+    }
+}
+
 export function getDesktopUpdateLabels(mode?: DesktopUpdateMode): {
     actionLabel: string;
     progressLabel: string;

@@ -334,6 +334,8 @@ async function readClientText(url: string, signal?: AbortSignal, apiRoute: VodSo
   try {
     let text: string;
     if (isTauriRuntime()) {
+      if (resetting) await Promise.race([resetting, stopped]);
+      if (controller.signal.aborted) throw new DOMException('已取消', 'AbortError');
       try {
         const requestId = globalThis.crypto?.randomUUID?.() ?? Date.now() + '-' + (++requestSequence);
         const cancelNative = () => { void invokeNetwork('cancel_feed', {requestId}).catch(() => {}); };
@@ -557,14 +559,31 @@ const catalogPages = new Map<string, { expires: number; network: string; page: R
 const catalogFailures = new Map<string, { expires: number; message: string }>();
 const searchRestrictedUntil = new Map<string, number>();
 let catalogGeneration = 0;
-export async function networkGeneration(reset = false) {
+let lastNetwork = '';
+let resetting: Promise<void> | undefined;
+async function networkGeneration(reset = false) {
   if (!isTauriRuntime()) return '';
   return invokeNetwork('network_generation', { reset }).catch(() => '');
 }
 
+// An explicit refresh already invalidated all catalog data. Consume its
+// resulting generation here rather than starting a second reload on the next poll.
+export async function networkChanged() {
+  if (resetting) await resetting;
+  const before = catalogGeneration;
+  const next = await networkGeneration();
+  if (!next || before !== catalogGeneration) return false;
+  const changed = Boolean(lastNetwork && lastNetwork !== next);
+  lastNetwork = next;
+  return changed;
+}
+
 export function clearCatalogPageCache(resetNetwork = true) {
   resetFeedRoutes();
-  if (resetNetwork && isTauriRuntime()) void networkGeneration(true);
+  if (resetNetwork && isTauriRuntime() && !resetting) {
+    resetting = networkGeneration(true).then(epoch => { lastNetwork = epoch; })
+      .finally(() => { resetting = undefined; });
+  }
   if (typeof window !== 'undefined') window.dispatchEvent?.(new Event('wind-network-refresh'));
   catalogGeneration++;
   catalogPages.clear();

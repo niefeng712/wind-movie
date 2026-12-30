@@ -246,6 +246,7 @@ async def automatic_failover(browser, folder):
     page.set_default_timeout(45000)
     await page.add_init_script(INIT.replace('if (i === 1) labels[209]', 'if (i === 1 || i === 3) labels[209]'))
     failures = set()
+    recovered = False
     lists = []
 
     async def serve(route):
@@ -265,7 +266,7 @@ async def automatic_failover(browser, folder):
         if path.endswith('.ts'):
             index = int(Path(path).stem.removeprefix('test'))
             if (source == '0' and index >= 12) or (source == '3' and index >= 16):
-                while source not in failures:
+                while not recovered and source not in failures:
                     await asyncio.sleep(.05)
             if source in failures:
                 return await route.fulfill(status=502, body='temporary failure')
@@ -297,9 +298,12 @@ async def automatic_failover(browser, folder):
     # No failed source may recur even after every matched source has failed.
     after = lists[lists.index('/3/209/test.m3u8') + 1:]
     assert not any(p.startswith(('/0/', '/1/')) for p in after), lists
+    recovered = True
     failures.clear()
+    previous = len(lists)
     await page.get_by_role('button', name='重试播放', exact=True).click()
     await page.wait_for_function("document.querySelector('video')?.currentTime > 34", timeout=9000)
+    assert lists[previous:] == ['/3/209/test.m3u8'], lists
     assert await page.locator('video').evaluate('v=>[v.volume,v.muted,v.playbackRate]') == [.3, True, 1.5]
     print('OK automatic same-episode failover retains position, volume, mute and rate')
     await page.close()

@@ -16,12 +16,13 @@ export async function probeMediaSpeed(raw: string, signal: AbortSignal, request:
   const timer = setTimeout(cancel, 8000);
   try {
     let url = raw;
+    let variant = false;
     for (let depth = 0; depth < 4; depth++) {
       const started = performance.now();
       const parsed = new URL(url, 'https://sample.invalid');
       const relay = parsed.pathname === '/media' && parsed.searchParams.has('route');
       const path = relay ? (parsed.searchParams.get('url') || '').split(/[?#]/)[0] : parsed.pathname;
-      const manifest = /\.m3u8$/i.test(path) || (relay && parsed.searchParams.has('playlist'));
+      const manifest = variant || /\.m3u8$/i.test(path) || (relay && parsed.searchParams.has('playlist'));
       const range = !manifest && (depth > 0 || /\.(mp4|webm|mkv|flv|ts|m4s)$/i.test(path));
       const response = await request(url, { signal: controller.signal,
         headers: range ? { Range: 'bytes=0-262143' } : {}, cache: 'no-store' });
@@ -52,6 +53,7 @@ export async function probeMediaSpeed(raw: string, signal: AbortSignal, request:
         if (!uri || lines.some(line => line.startsWith('#EXT-X-BYTERANGE'))) throw Error('无法有限采样');
         const next = new URL(uri, response.url || url);
         if (!/^https?:$/.test(next.protocol)) throw Error('不支持的地址');
+        variant = lines.slice(0, lines.indexOf(uri)).some(line => line.startsWith('#EXT-X-STREAM-INF:'));
         url = next.href;
         continue;
       }

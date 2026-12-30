@@ -17,7 +17,7 @@ import {
 import {
   dedupeMediaItems,
   clearCatalogPageCache,
-  networkGeneration,
+  networkChanged,
   clearSourceFailure,
   fetchAggregatedMacCmsCatalog,
   fetchRemoteCatalog,
@@ -654,16 +654,13 @@ export function CatalogView({
     };
     const connection = (navigator as Navigator & { connection?: EventTarget & {type?: string} }).connection;
     let previous = connection?.type;
-    let epoch = '';
     let stopped = false, busy = false;
     const check = async () => {
       if (document.hidden || busy) return;
       busy = true;
-      const next = await networkGeneration();
+      const changed = await networkChanged();
       busy = false;
-      if (stopped || !next) return;
-      if (epoch && next !== epoch) recover();
-      epoch = next;
+      if (!stopped && changed) recover();
     };
     void check();
     const poll = window.setInterval(check, 2500);

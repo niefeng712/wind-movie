@@ -408,7 +408,7 @@ jobs:
           python3 - <<'EOF'
           p = 'android/app/src/main/AndroidManifest.xml'
           s = open(p, encoding='utf-8').read()
-          for name in ('ACCESS_NETWORK_STATE', 'ACCESS_WIFI_STATE', 'CHANGE_WIFI_MULTICAST_STATE'):
+          for name in ('REQUEST_INSTALL_PACKAGES', 'ACCESS_NETWORK_STATE', 'ACCESS_WIFI_STATE', 'CHANGE_WIFI_MULTICAST_STATE'):
               permission = 'android.permission.' + name
               if permission not in s:
                   s = s.replace('<application', f'<uses-permission android:name="{permission}" />\n    <application', 1)
