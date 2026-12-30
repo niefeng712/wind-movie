@@ -1656,7 +1656,7 @@ async fn serve_request(stream: &mut AsyncSocket, proxy_base: &str, head: &str, k
             "text/plain; charset=utf-8",
             None,
             b"Method not allowed",
-        );
+        ).await;
         return false;
     }
 
@@ -1669,7 +1669,7 @@ async fn serve_request(stream: &mut AsyncSocket, proxy_base: &str, head: &str, k
             "text/plain; charset=utf-8",
             None,
             b"Not found",
-        );
+        ).await;
         return false;
     }
 
@@ -1681,7 +1681,7 @@ async fn serve_request(stream: &mut AsyncSocket, proxy_base: &str, head: &str, k
             "text/plain; charset=utf-8",
             None,
             b"Missing url parameter",
-        );
+        ).await;
         return false;
     };
 
@@ -1693,7 +1693,7 @@ async fn serve_request(stream: &mut AsyncSocket, proxy_base: &str, head: &str, k
             "text/plain; charset=utf-8",
             None,
             b"Only http/https URLs are supported",
-        );
+        ).await;
         return false;
     }
 
@@ -1770,7 +1770,7 @@ async fn serve_request(stream: &mut AsyncSocket, proxy_base: &str, head: &str, k
                         "application/vnd.apple.mpegurl; charset=utf-8",
                         None,
                         rewritten.as_bytes(),
-                    );
+                    ).await;
                     return false;
                 }
             }
@@ -1807,7 +1807,7 @@ async fn serve_request(stream: &mut AsyncSocket, proxy_base: &str, head: &str, k
                 None,
                 b"Media connection failed",
                 "transport",
-            );
+            ).await;
         }
     }
     false
