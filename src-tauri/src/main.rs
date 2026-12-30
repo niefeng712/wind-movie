@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod dlna;
+mod network;
 mod player_dock;
 
 use std::error::Error;
@@ -68,34 +69,9 @@ fn build_client(disable_proxy: bool, timeout_secs: u64) -> Result<reqwest::Clien
     build_client_with_options(disable_proxy, timeout_secs, 8, false, false, false)
 }
 
-fn proxy_client_slot() -> &'static std::sync::Mutex<Option<(std::time::Instant, reqwest::Client)>> {
-    static CLIENT: std::sync::Mutex<Option<(std::time::Instant, reqwest::Client)>> =
-        std::sync::Mutex::new(None);
-    &CLIENT
-}
-
-fn invalidate_proxy_client() {
-    if let Ok(mut slot) = proxy_client_slot().lock() {
-        *slot = None;
-    }
-}
-
-fn proxy_client(refresh: bool) -> Result<reqwest::Client, String> {
-    // Follow system proxy when ON and go direct when OFF with a warm 5s pool;
-    // invalidated immediately on connect-refused/timeout so proxy toggles recover right away.
-    let mut slot = proxy_client_slot()
-        .lock()
-        .map_err(|_| "请求客户端不可用".to_string())?;
-    if !refresh {
-        if let Some((created_at, client)) = slot.as_ref() {
-            if created_at.elapsed() < Duration::from_secs(5) {
-                return Ok(client.clone());
-            }
-        }
-    }
-    let client = build_client_with_options(false, 14, 10, false, true, false)?;
-    *slot = Some((std::time::Instant::now(), client.clone()));
-    Ok(client)
+#[tauri::command]
+fn network_revision() -> String {
+    network::current().revision.to_string()
 }
 
 fn feed_tls_config() -> Result<rustls::ClientConfig, String> {
@@ -120,25 +96,13 @@ fn feed_tls_config() -> Result<rustls::ClientConfig, String> {
 }
 
 fn direct_ipv4_client() -> Result<reqwest::Client, String> {
-    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            client_builder(14, 10)
-                .no_proxy()
-                .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
-                .http1_only()
-                .use_preconfigured_tls(feed_tls_config()?)
-                .build()
-                .map_err(|e| format_error_chain(&e))
-        })
-        .clone()
-}
-
-fn native_tls_direct_client() -> Result<reqwest::Client, String> {
-    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| build_client_with_options(true, 14, 10, true, true, false))
-        .clone()
+    client_builder(14, 10)
+        .no_proxy()
+        .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+        .http1_only()
+        .use_preconfigured_tls(feed_tls_config()?)
+        .build()
+        .map_err(|e| format_error_chain(&e))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -167,13 +131,17 @@ impl FetchRoute {
         false
     }
 
-    fn client(self) -> Result<reqwest::Client, String> {
+    fn system(self) -> bool {
+        matches!(self, Self::SystemDefault | Self::SystemNative)
+    }
+
+    fn client(self, network: &network::Network) -> Result<reqwest::Client, String> {
         match self {
-            FetchRoute::SystemDefault => proxy_client(false),
+            FetchRoute::SystemDefault => network.feed.client(5, || build_client_with_options(false, 14, 10, false, true, false)),
             FetchRoute::SystemNative => build_client_with_options(false, 12, 6, true, true, false),
             FetchRoute::DirectIpv4Native => build_client_with_options(true, 12, 6, true, true, true),
-            FetchRoute::DirectNativeTls => native_tls_direct_client(),
-            FetchRoute::DirectIpv4Rustls => direct_ipv4_client(),
+            FetchRoute::DirectNativeTls => network.direct_native.client(180, || build_client_with_options(true, 14, 10, true, true, false)),
+            FetchRoute::DirectIpv4Rustls => network.direct_ipv4.client(180, direct_ipv4_client),
         }
     }
 }
@@ -204,74 +172,6 @@ fn api_routes(mode: &str, preferred: Option<FetchRoute>) -> Vec<FetchRoute> {
         "system" => vec![FetchRoute::SystemDefault, FetchRoute::SystemNative],
         _ => ordered_fetch_routes(preferred),
     }
-}
-
-fn host_route_cache(
-) -> &'static std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, FetchRoute)>>
-{
-    static CACHE: OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, FetchRoute)>>,
-    > = OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-fn get_cached_route(host: &str) -> Option<FetchRoute> {
-    let map = host_route_cache().lock().ok()?;
-    let (saved_at, route) = map.get(host)?;
-    if saved_at.elapsed() < Duration::from_secs(180) {
-        Some(*route)
-    } else {
-        None
-    }
-}
-
-fn set_cached_route(host: &str, route: FetchRoute) {
-    if let Ok(mut map) = host_route_cache().lock() {
-        if map.len() >= 64 {
-            map.clear();
-        }
-        map.insert(host.to_string(), (std::time::Instant::now(), route));
-    }
-}
-
-fn clear_cached_route(host: &str) {
-    if let Ok(mut map) = host_route_cache().lock() {
-        map.remove(host);
-    }
-}
-
-fn media_proxy_client(refresh: bool, recovery: bool) -> Result<reqwest::Client, String> {
-    // Reuse pooled media connections for a minute (and immediately on retry)
-    // so toggling proxy ON/OFF takes effect during playback without restarting.
-    static CLIENT: std::sync::Mutex<Option<(std::time::Instant, reqwest::Client)>> =
-        std::sync::Mutex::new(None);
-    static NATIVE: std::sync::Mutex<Option<(std::time::Instant, reqwest::Client)>> =
-        std::sync::Mutex::new(None);
-    let pool = if recovery { &NATIVE } else { &CLIENT };
-    let mut slot = pool.lock().map_err(|_| "媒体客户端不可用".to_string())?;
-    if !refresh {
-        if let Some((created_at, client)) = slot.as_ref() {
-            if created_at.elapsed() < Duration::from_secs(60) {
-                return Ok(client.clone());
-            }
-        }
-    }
-    let client = if recovery {
-        build_client_with_options(false, 25, 8, true, true, false)?
-    } else {
-        build_client(false, 25)?
-    };
-    *slot = Some((std::time::Instant::now(), client.clone()));
-    Ok(client)
-}
-
-fn media_direct_client() -> Result<&'static reqwest::Client, String> {
-    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    CLIENT
-        // Without a system proxy the two routes otherwise use identical TLS and HTTP settings.
-        .get_or_init(|| build_client_with_options(true, 25, 8, true, true, false))
-        .as_ref()
-        .map_err(|e| e.clone())
 }
 
 fn origin_referer(target: &str) -> Option<String> {
@@ -460,113 +360,96 @@ async fn native_fetch_text(url: String, api_route: Option<String>, request_id: S
     result
 }
 
-async fn fetch_feed(url: String, api_route: Option<String>) -> Result<String, String> {
-    let trimmed = url.trim();
-    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
-        return Err("仅支持 http 或 https 协议".to_string());
-    }
+type FeedResult = Result<(String, FetchRoute), (bool, String)>;
 
-    let host = reqwest::Url::parse(trimmed)
-        .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
-    let preferred = host.as_deref().and_then(get_cached_route);
-    let keyword = reqwest::Url::parse(trimmed).is_ok_and(|u| u.query_pairs().any(|(k, _)| k == "wd"));
-    let filter_hint = reqwest::Url::parse(trimmed)
-        .is_ok_and(|u| u.query_pairs().any(|(k, _)| matches!(k.as_ref(), "area" | "year" | "lang")));
-    let mode = api_route.as_deref().unwrap_or("auto");
-    let routes = api_routes(mode, preferred);
-    let preferred = if mode == "auto" { preferred } else { None };
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    let started_at = std::time::Instant::now();
-    let host_label = host.as_deref().unwrap_or("unknown");
-    let mut attempts: Vec<String> = Vec::with_capacity(3);
-    let mut last_http: Option<String> = None;
-
-    let count = routes.len();
-    for (idx, route) in routes.into_iter().enumerate() {
-        if std::time::Instant::now() >= deadline {
-            break;
-        }
-        let client = match route.client() {
-            Ok(c) => c,
-            Err(_) => continue,
+// The two lanes differ in proxy policy. TLS variants within a lane stay serial.
+// Dropping the losing future also cancels the upstream read on view teardown.
+async fn fetch_lane(network: &network::Network, url: &reqwest::Url, routes: &[FetchRoute],
+                    deadline: std::time::Instant) -> FeedResult {
+    let keyword = url.query_pairs().any(|(k, _)| k == "wd");
+    let filter = url.query_pairs().any(|(k, _)| matches!(k.as_ref(), "area" | "year" | "lang"));
+    let mut attempts = Vec::new();
+    for (index, &route) in routes.iter().enumerate() {
+        let Ok(client) = route.client(network) else { continue };
+        let started = std::time::Instant::now();
+        let remaining = deadline.saturating_duration_since(started);
+        if remaining.is_zero() { break; }
+        let budget = if index + 1 == routes.len() { remaining } else { remaining.min(Duration::from_secs(6)) };
+        let (retryable, err) = match send_get(&client, url.as_str(), route.send_referer(), budget).await {
+            Ok(text) => return Ok((text, route)),
+            Err(error) => error,
         };
-        let route_started = std::time::Instant::now();
-        // Reserve time for every remaining transport, even if the first one stalls.
-        let remaining = deadline.saturating_duration_since(route_started)
-            .saturating_sub(Duration::from_secs(2 * (count - idx - 1) as u64));
-        match send_get(&client, trimmed, route.send_referer(), remaining).await {
-            Ok(text) => {
-                if let Some(ref h) = host {
-                    if mode == "auto" { set_cached_route(h, route); }
-                }
-                append_app_log(&format!(
-                    "[源请求] {host_label} -> {} OK ({}ms)",
-                    route.label(),
-                    started_at.elapsed().as_millis()
-                ));
-                return Ok(text);
-            }
-            Err((retryable, err)) => {
-                if keyword && matches!(err.as_str(), "HTTP 403" | "HTTP 405" | "返回了网页HTML(需要验证)") {
-                    return Err("接口禁止关键词搜索".to_string());
-                }
-                // Optional server filters are only hints. Let the caller try
-                // the same category without them and verify metadata locally,
-                // instead of repeating a rejected parameter on five routes.
-                if filter_hint && matches!(err.as_str(), "HTTP 400" | "HTTP 403" | "HTTP 405" | "HTTP 422") {
-                    return Err(format!("{}:{err}({}ms)", route.label(), route_started.elapsed().as_millis()));
-                }
-                if route == FetchRoute::SystemDefault
-                    && matches!(err.as_str(), "连接被拒绝" | "超时" | "建立连接超时")
-                {
-                    // Proxy may have just been turned ON/OFF; drop the cached client immediately.
-                    invalidate_proxy_client();
-                }
-                if preferred == Some(route) {
-                    if let Some(ref h) = host {
-                        clear_cached_route(h);
-                    }
-                }
-                if err.starts_with("HTTP ") {
-                    last_http = Some(err.clone());
-                }
-                attempts.push(format!(
-                    "{}:{err}({}ms)",
-                    route.label(),
-                    route_started.elapsed().as_millis()
-                ));
-                if !retryable {
-                    let detail = attempts.join("；");
-                    append_app_log(&format!(
-                        "[源请求] {host_label} -> FAIL ({}ms) {detail}",
-                        started_at.elapsed().as_millis()
-                    ));
-                    return Err(detail);
-                }
+        let detail = format!("{}:{err}({}ms)", route.label(), started.elapsed().as_millis());
+        // Repeating a rejected query with another TLS stack on the same path
+        // is unhelpful. A different path may still accept keyword searches.
+        if keyword && matches!(err.as_str(), "HTTP 403" | "HTTP 405" | "返回了网页HTML(需要验证)") {
+            return Err((true, detail));
+        }
+        if filter && matches!(err.as_str(), "HTTP 400" | "HTTP 403" | "HTTP 405" | "HTTP 422") {
+            return Err((false, detail));
+        }
+        if route == FetchRoute::SystemDefault && !err.starts_with("HTTP ") {
+            network.feed.invalidate();
+        }
+        network.forget(&url.origin().ascii_serialization(), route);
+        attempts.push(detail);
+        if !retryable { return Err((false, attempts.join("；"))); }
+    }
+    if attempts.is_empty() { attempts.push("请求客户端初始化失败".into()); }
+    Err((true, attempts.join("；")))
+}
 
-            }
+async fn fetch_feed(url: String, api_route: Option<String>) -> Result<String, String> {
+    let url = reqwest::Url::parse(url.trim()).map_err(|_| "接口地址无效")?;
+    if !matches!(url.scheme(), "http" | "https") { return Err("仅支持 http 或 https 协议".into()); }
+    let network = network::current();
+    let origin = url.origin().ascii_serialization();
+    let mode = api_route.as_deref().unwrap_or("auto");
+    let routes = api_routes(mode, network.preferred(&origin));
+    let system_first = routes[0].system();
+    let (first, other): (Vec<_>, Vec<_>) = routes.into_iter().partition(|r| r.system() == system_first);
+    let started = std::time::Instant::now();
+    let deadline = started + Duration::from_secs(15);
+    let primary = fetch_lane(&network, &url, &first, deadline);
+    tokio::pin!(primary);
+    let result = if other.is_empty() {
+        primary.await
+    } else {
+        let alternate = fetch_lane(&network, &url, &other, deadline);
+        tokio::pin!(alternate);
+        let combine = |err: String, result: FeedResult| {
+            result.map_err(|(_, second)| (false, format!("{err}；{second}")))
+        };
+        match tokio::time::timeout(Duration::from_millis(800), &mut primary).await {
+            Ok(Err((true, err))) => combine(err, alternate.await),
+            Ok(done) => done,
+            Err(_) => tokio::select! {
+                result = &mut primary => match result {
+                    Err((_, err)) => combine(err, alternate.await),
+                    ok => ok,
+                },
+                result = &mut alternate => match result {
+                    Err((_, err)) => combine(err, primary.await),
+                    ok => ok,
+                },
+            },
+        }
+    };
+    let host = url.host_str().unwrap_or("unknown");
+    let elapsed = started.elapsed().as_millis();
+    match result {
+        Ok((text, route)) => {
+            if mode == "auto" { network.remember(&origin, route); }
+            append_app_log(&format!("[源请求] {host} -> {} OK ({elapsed}ms)", route.label()));
+            Ok(text)
+        }
+        Err((_, detail)) => {
+            #[cfg(windows)]
+            log_network_snapshot();
+            append_app_log(&format!("[源请求] {host} -> FAIL ({elapsed}ms) {detail}"));
+            Err(detail)
         }
     }
-
-    #[cfg(target_os = "windows")]
-    log_network_snapshot();
-    if attempts.is_empty() {
-        append_app_log(&format!("[源请求] {host_label} -> FAIL 请求客户端初始化失败"));
-        return Err("请求客户端初始化失败".to_string());
-    }
-    let detail = attempts.join("；");
-    append_app_log(&format!(
-        "[源请求] {host_label} -> FAIL ({}ms) {detail}",
-        started_at.elapsed().as_millis()
-    ));
-    if let Some(http) = last_http {
-        if attempts.iter().all(|a| a.contains(&http)) {
-            return Err(http);
-        }
-    }
-    Err(detail)
 }
 
 // ---------------------------------------------------------------------------
@@ -668,6 +551,10 @@ fn rewrite_uri_attrs(line: &str, base_url: &reqwest::Url, prefix: &str) -> Strin
 
 fn rewrite_m3u8_playlist(body: &str, base_url: &reqwest::Url, prefix: &str) -> String {
     let mut out = String::with_capacity(body.len() * 2);
+    let playlist_prefix = format!("{prefix}playlist=1&url=");
+    let asset_prefix = format!("{prefix}asset=1&url=");
+    let segment_prefix = format!("{prefix}url=");
+    let mut variant = false;
     for raw_line in body.lines() {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
@@ -675,8 +562,10 @@ fn rewrite_m3u8_playlist(body: &str, base_url: &reqwest::Url, prefix: &str) -> S
             continue;
         }
         if trimmed.starts_with('#') {
+            if trimmed.starts_with("#EXT-X-STREAM-INF:") { variant = true; }
             if trimmed.contains("URI=\"") {
-                out.push_str(&rewrite_uri_attrs(trimmed, base_url, prefix));
+                let playlist = trimmed.starts_with("#EXT-X-MEDIA:") || trimmed.starts_with("#EXT-X-I-FRAME-STREAM-INF:");
+                out.push_str(&rewrite_uri_attrs(trimmed, base_url, if playlist { &playlist_prefix } else { &asset_prefix }));
             } else {
                 out.push_str(trimmed);
             }
@@ -684,15 +573,17 @@ fn rewrite_m3u8_playlist(body: &str, base_url: &reqwest::Url, prefix: &str) -> S
         } else if let Ok(resolved) = base_url.join(trimmed) {
             let s = resolved.as_str();
             if s.starts_with("http://") || s.starts_with("https://") {
-                out.push_str(prefix);
+                out.push_str(if variant { &playlist_prefix } else { &segment_prefix });
                 out.push_str(&percent_encode(s));
             } else {
                 out.push_str(trimmed);
             }
             out.push('\n');
+            variant = false;
         } else {
             out.push_str(trimmed);
             out.push('\n');
+            variant = false;
         }
     }
     out
@@ -857,9 +748,9 @@ mod media_tests {
             if setting.is_empty() { std::env::remove_var("HTTP_PROXY"); }
             else { std::env::set_var("HTTP_PROXY", setting); }
             let api = tauri::async_runtime::block_on(fetch_feed(format!("{origin}/feed"), Some("system".into()))).unwrap();
-            let (media, _) = tauri::async_runtime::block_on(fetch_media(
-                &format!("{origin}/index.m3u8"), None, MediaRoute::Auto,
-            )).unwrap();
+            let target = format!("{origin}/index.m3u8");
+            let request = MediaRequest::new(&target, "route=auto").unwrap();
+            let (media, _) = tauri::async_runtime::block_on(fetch_media(&request, None)).unwrap();
             let text = String::from_utf8(media.body).unwrap();
             assert!(api.contains(expected) && text.contains(expected), "expected {expected}: {api} / {text}");
         }
@@ -1083,7 +974,7 @@ mod media_tests {
     fn chosen_route_propagates_to_children_without_changing_their_queries() {
         let base = reqwest::Url::parse("https://demo.invalid/v/main.m3u8").unwrap();
         for route in [MediaRoute::Default, MediaRoute::System, MediaRoute::Direct] {
-            let prefix = route.child_prefix("http://127.0.0.1:12345");
+            let prefix = route.child_prefix("http://127.0.0.1:12345", 7);
             let list = rewrite_m3u8_playlist(
                 "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\nsub.m3u8\nseg.ts?k=x%2By&route=foo",
                 &base, &prefix,
@@ -1091,6 +982,7 @@ mod media_tests {
             assert_eq!(list.matches(&prefix).count(), 3);
             let query = list.lines().last().unwrap().split_once('?').unwrap().1;
             assert_eq!(MediaRoute::from_query(query), route);
+            assert_eq!(extract_query_param(query, "tree").as_deref(), Some("7"));
             assert_eq!(extract_query_param(query, "url").as_deref(), Some("https://demo.invalid/v/seg.ts?k=x%2By&route=foo"));
         }
     }
@@ -1222,14 +1114,29 @@ mod media_tests {
     }
 
     #[test]
-    fn fragment_recovery_only_for_transport_and_transient_gateway_failures() {
+    fn playlist_and_segment_recovery_only_for_transport_and_transient_gateway_failures() {
         for code in [None, Some(502), Some(503), Some(504)] {
-            assert!(should_recover_fragment(false, code));
-            assert!(!should_recover_fragment(true, code));
+            assert!(should_recover_transport(code));
         }
         for code in [200, 206, 401, 403, 404, 410, 429] {
-            assert!(!should_recover_fragment(false, Some(code)));
+            assert!(!should_recover_transport(Some(code)));
         }
+    }
+
+    #[test]
+    fn extensionless_variants_are_playlists_and_keys_cannot_train_segment_routes() {
+        let base = reqwest::Url::parse("https://demo.invalid/master").unwrap();
+        let root = MediaRequest::new(base.as_str(), "route=direct&playlist=1").unwrap();
+        assert!(root.playlist);
+        assert_eq!(root.route(), MediaRoute::Direct);
+        let prefix = root.route().child_prefix("http://127.0.0.1:12345", root.key.0);
+        let list = rewrite_m3u8_playlist("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nsub?id=2", &base, &prefix);
+        let query = list.lines().last().unwrap().split_once('?').unwrap().1;
+        let sub = MediaRequest::new("https://demo.invalid/sub?id=2", query).unwrap();
+        assert!(sub.playlist);
+        assert_eq!(sub.key, root.key);
+        let key = MediaRequest::new("https://demo.invalid/key", "tree=7&route=direct&asset=1").unwrap();
+        assert!(!key.segment);
     }
 
     #[test]
@@ -1244,7 +1151,7 @@ mod media_tests {
     #[test]
     fn relative_playlists_and_segments_keep_signed_query() {
         let base = reqwest::Url::parse("https://example.org/a/main.m3u8").unwrap();
-        let local = "http://127.0.0.1:12345/media?url=";
+        let local = "http://127.0.0.1:12345/media?";
         for (line, expected) in [("sub/list.m3u8", "https://example.org/a/sub/list.m3u8"),
             ("../seg.ts?k=x%2By&v=1", "https://example.org/seg.ts?k=x%2By&v=1")] {
             let text = rewrite_m3u8_playlist(line, &base, local);
@@ -1280,13 +1187,13 @@ impl MediaRoute {
         }
     }
 
-    fn child_prefix(self, base: &str) -> String {
+    fn child_prefix(self, base: &str, tree: u64) -> String {
         let hint = match self {
             Self::Default => "",
             Self::Direct => "route=direct&",
             Self::Auto | Self::System => "route=system&",
         };
-        format!("{base}/media?{hint}url=")
+        format!("{base}/media?{hint}tree={tree}&")
     }
 }
 
@@ -1419,8 +1326,7 @@ where
     fetch_raced(preferred, playlist, progress, stagger, budget, get).await
 }
 
-// Keep the playlist's routing order. A failed fragment changes only the TLS
-// clients used for that media origin on the next player retry, never the URL.
+// Transient failures can switch TLS stacks without changing the signed URL.
 #[derive(Default)]
 struct FragmentRecovery(std::collections::HashMap<String, std::time::Instant>);
 
@@ -1441,60 +1347,85 @@ impl FragmentRecovery {
     }
 }
 
-fn should_recover_fragment(playlist: bool, status: Option<u16>) -> bool {
-    !playlist && matches!(status, None | Some(502..=504))
+fn should_recover_transport(status: Option<u16>) -> bool {
+    matches!(status, None | Some(502..=504))
 }
 
-fn fragment_recovery() -> &'static std::sync::Mutex<FragmentRecovery> {
-    static RECOVERY: OnceLock<std::sync::Mutex<FragmentRecovery>> = OnceLock::new();
-    RECOVERY.get_or_init(Default::default)
+struct MediaRequest<'a> {
+    target: &'a str,
+    network: std::sync::Arc<network::Network>,
+    key: (u64, String),
+    hint: MediaRoute,
+    playlist: bool,
+    segment: bool,
+}
+
+impl<'a> MediaRequest<'a> {
+    fn new(target: &'a str, query: &str) -> Option<Self> {
+        static NEXT_TREE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let url = reqwest::Url::parse(target).ok()?;
+        let hint = MediaRoute::from_query(query);
+        let playlist = hint == MediaRoute::Auto || extract_query_param(query, "playlist").as_deref() == Some("1")
+            || url.path().to_ascii_lowercase().ends_with(".m3u8");
+        let parent = extract_query_param(query, "tree").and_then(|s| s.parse::<u64>().ok());
+        let segment = parent.is_some() && hint != MediaRoute::Default && !playlist
+            && extract_query_param(query, "asset").is_none();
+        let tree = parent.unwrap_or_else(|| NEXT_TREE.fetch_add(1, Ordering::Relaxed));
+        Some(Self {
+            target, network: network::current(), key: (tree, url.origin().ascii_serialization()),
+            hint, playlist, segment,
+        })
+    }
+
+    fn route(&self) -> MediaRoute {
+        if self.segment {
+            self.network.segment_route(&self.key).unwrap_or(self.hint)
+        } else { self.hint }
+    }
+
+    fn recovery_key(&self) -> String {
+        format!("{}:{}", if self.playlist { "playlist" } else { "fragment" }, self.key.1)
+    }
+
+    fn failed(&self, recovery: bool) {
+        if self.hint != MediaRoute::Default {
+            if let Ok(mut state) = self.network.recovery.lock() {
+                state.failed(&self.recovery_key(), recovery, std::time::Instant::now());
+            }
+        }
+    }
 }
 
 async fn fetch_media(
-    target: &str,
+    request: &MediaRequest<'_>,
     range_header: Option<&str>,
-    route: MediaRoute,
 ) -> Result<(MediaUpstreamResponse, MediaRoute), String> {
-    let playlist = route == MediaRoute::Auto || target.split(['?', '#']).next()
-        .is_some_and(|path| path.to_ascii_lowercase().ends_with(".m3u8"));
+    let route = request.route();
+    let playlist = request.playlist;
+    let network = &request.network;
     let auto_playlist = route != MediaRoute::Default && playlist;
-    let state = fragment_recovery();
-    let origin = if !playlist && route != MediaRoute::Default {
-        reqwest::Url::parse(target).ok().map(|url| url.origin().ascii_serialization())
-    } else {
-        None
-    };
-    let recovery = origin.as_deref().is_some_and(|key| {
-        state.lock().is_ok_and(|s| s.active(key, std::time::Instant::now()))
-    });
-    let mut attempt: u8 = 0;
+    let recovery = route != MediaRoute::Default && network.recovery.lock()
+        .is_ok_and(|s| s.active(&request.recovery_key(), std::time::Instant::now()));
     let progress = &AtomicBool::new(false);
-    let mut result = fetch_with_fallback(route, playlist, progress, |direct| {
-        // Parallel segments should share established connections, even on the alternate route.
-        let refresh = playlist && attempt > 0;
-        attempt = attempt.saturating_add(1);
-        async move {
-            let client = if direct && recovery {
-                direct_ipv4_client()
-            } else if direct {
-                media_direct_client().cloned()
-            } else {
-                media_proxy_client(refresh, recovery)
-            }.map_err(|_| "媒体客户端不可用".to_string())?;
-            send_media_get(&client, target, range_header, auto_playlist, progress).await
-        }
+    let mut result = fetch_with_fallback(route, playlist, progress, |direct| async move {
+        let pool = match (direct, recovery) {
+            (true, true) => &network.direct_ipv4,
+            (true, false) => &network.direct_media,
+            (false, _) => &network.media[recovery as usize],
+        };
+        let client = pool.client(60, || match (direct, recovery) {
+            (true, true) => direct_ipv4_client(),
+            (true, false) => build_client_with_options(true, 25, 8, true, true, false),
+            (false, true) => build_client_with_options(false, 25, 8, true, true, false),
+            (false, false) => build_client(false, 25),
+        }).map_err(|_| "媒体客户端不可用".to_string())?;
+        let response = send_media_get(&client, request.target, range_header, auto_playlist, progress).await;
+        if response.is_err() { pool.invalidate(); }
+        response
     }).await;
     if let Ok((response, _)) = &mut result { response.used_recovery = recovery; }
     let status = result.as_ref().ok().map(|(response, _)| response.status_code);
-    if let Some(key) = origin {
-        if should_recover_fragment(playlist, status) {
-            if let Ok(mut s) = state.lock() {
-                s.failed(&key, recovery, std::time::Instant::now());
-            }
-            let next = if recovery { "常规" } else { "兼容" };
-            append_app_log(&format!("[媒体] {key} 分片下次请求使用{next}连接"));
-        }
-    }
+    if should_recover_transport(status) { request.failed(recovery); }
     result
 }
 
@@ -1693,20 +1624,23 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
         }
     }
 
+    let Some(request) = MediaRequest::new(&target_url, query) else {
+        write_http_response(&mut stream, 400, "Bad Request", "text/plain", None, b"Invalid media URL");
+        return;
+    };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(1)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_nodelay(true);
     let started = std::time::Instant::now();
     let result = tauri::async_runtime::block_on(async {
         tokio::select! {
-            result = fetch_media(&target_url, range_header.as_deref(), MediaRoute::from_query(query)) => result,
+            result = fetch_media(&request, range_header.as_deref()) => result,
             _ = player_disconnected(&stream) => Err("播放器已关闭".into()),
         }
     });
 
     // Log the host and stage only. Media paths and query parameters can contain signatures.
-    let stage = if target_url.split('?').next().unwrap_or("").to_ascii_lowercase().ends_with(".m3u8")
-        || MediaRoute::from_query(query) == MediaRoute::Auto { "播放列表" } else { "分片或密钥" };
+    let stage = if request.playlist { "播放列表" } else { "分片或密钥" };
     let log_media = |outcome: &str| {
         if let Ok(url) = reqwest::Url::parse(&target_url) {
             append_app_log(&format!("[媒体] {} {stage} {outcome} ({}ms)",
@@ -1718,16 +1652,19 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
             if res.remaining.is_some() {
                 let first_byte_ms = started.elapsed().as_millis();
                 let used_recovery = res.used_recovery;
+                let learn = request.segment && range_header.is_none() && res.status_code == 200;
                 match tauri::async_runtime::block_on(forward_media_stream(&mut stream, res)) {
-                    Ok(bytes) if started.elapsed() >= Duration::from_secs(2) =>
-                        log_media(&format!("{route:?} 流式完成 {} KB，首批数据 {first_byte_ms}ms", bytes / 1024)),
+                    Ok(bytes) => {
+                        if learn { request.network.prefer_segment(&request.key, route, started); }
+                        if started.elapsed() >= Duration::from_secs(2) {
+                            log_media(&format!("{route:?} 流式完成 {} KB，首批数据 {first_byte_ms}ms", bytes / 1024));
+                        }
+                    }
                     Err(reason) if reason != "播放器已关闭" => {
-                        if let Ok(url) = reqwest::Url::parse(&target_url) {
-                            if let Ok(mut state) = fragment_recovery().lock() {
-                                let key = url.origin().ascii_serialization();
-                                let now = std::time::Instant::now();
-                                state.failed(&key, used_recovery, now);
-                            }
+                        request.failed(used_recovery);
+                        if learn {
+                            let other = if route == MediaRoute::Direct { MediaRoute::System } else { MediaRoute::Direct };
+                            request.network.prefer_segment(&request.key, other, started);
                         }
                         log_media(&format!("{route:?} 流式中断 {reason}"));
                     }
@@ -1752,7 +1689,7 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
             if is_m3u8 {
                 if let Some(text) = trimmed_text {
                     log_media(&format!("{route:?} HTTP {}", res.status_code));
-                    let prefix = route.child_prefix(&proxy_base);
+                    let prefix = route.child_prefix(&proxy_base, request.key.0);
                     let rewritten = rewrite_m3u8_playlist(text, &res.final_url, &prefix);
                     write_http_response(
                         &mut stream,
@@ -3340,6 +3277,7 @@ fn main() {
             dlna::dlna_discover,
             dlna::dlna_command,
             cancel_feed,
+            network_revision,
             native_fetch_text,
             save_json_file,
             log_webview_result,

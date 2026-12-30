@@ -1,7 +1,29 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { probeVodSource, fetchRemoteCatalog, fetchAndParseSourceImportUrl } from '../src/services/vodAdapter';
-import { bufferedAhead, refillTarget, clientMediaUrl, preferNativeHls, resolveSwitchSourceEpisode } from '../src/services/playback';
+import { bufferedAhead, refillTarget, clientMediaUrl, preferNativeHls, resolveSwitchSourceEpisode,
+    isHlsMedia, createProgressWatch } from '../src/services/playback';
+
+test('回拖后用当前位置判断进展，暂停和拖动不占用卡顿时间', () => {
+    const stalled = createProgressWatch();
+    assert.equal(stalled(600, true, 0), false);
+    for (let second = 1; second <= 40; second++) {
+        assert.equal(stalled(480 + second, true, second * 1000), false);
+    }
+    assert.equal(stalled(520, false, 90000), false);
+    assert.equal(stalled(520, true, 130000), false);
+    assert.equal(stalled(520, true, 159000), false);
+    assert.equal(stalled(520, true, 161000), true);
+    assert.equal(stalled(521, true, 162000), false);
+});
+
+test('混合线路按本集路径识别格式，签名参数中的文件名不影响选择', () => {
+    for (const ext of ['mp4', 'WEBM', 'mkv', 'flv']) {
+        assert.equal(isHlsMedia(`https://media.test/file.${ext}?next=other.m3u8`, 'hls'), false);
+    }
+    assert.equal(isHlsMedia('https://media.test/file.m3u8?name=other.mp4', 'mp4'), true);
+    assert.equal(isHlsMedia('https://media.test/play?id=7', 'hls'), true);
+});
 
 test('HLS 默认自动选路，按源选择优先直连，保留签名参数', () => {
     const base = 'http://127.0.0.1:12000';

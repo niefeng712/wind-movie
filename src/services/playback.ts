@@ -3,9 +3,28 @@ export function clientMediaUrl(raw: string, hls: boolean, base: string | null | 
     if (!hls || !/^https?:\/\//i.test(raw)) return raw;
     if (base === undefined) return '';
     if (!base) return raw;
-    // The relay treats extensionless URLs as playlists only with route=auto.
-    const route = playbackRoute === 'direct' && /\.m3u8$/i.test(raw.split(/[?#]/, 1)[0]) ? 'direct' : 'auto';
-    return `${base}/media?route=${route}&url=${encodeURIComponent(raw)}`;
+    return `${base}/media?route=${playbackRoute ?? 'auto'}&playlist=1&url=${encodeURIComponent(raw)}`;
+}
+
+// An explicit episode extension overrides the line's first sample. Query
+// parameters can contain unrelated filenames and must not choose a decoder.
+export function isHlsMedia(url: string, format?: string) {
+    const path = url.split(/[?#]/, 1)[0];
+    if (/\.(mp4|webm|mkv|flv)$/i.test(path)) return false;
+    return /\.m3u8$/i.test(path) || format === 'hls';
+}
+
+export function createProgressWatch() {
+    let position: number | undefined;
+    let since = 0;
+    return (time: number, playing: boolean, now: number) => {
+        // A short seek can start and finish between successive timer ticks.
+        if (!playing || position === undefined || Math.abs(time - position) > .05) {
+            position = playing ? time : undefined;
+            since = now;
+        }
+        return now - since > 30000;
+    };
 }
 
 export function preferNativeHls(mobile: boolean, support: CanPlayTypeResult): boolean {

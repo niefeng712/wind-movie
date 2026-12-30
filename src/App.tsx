@@ -41,6 +41,7 @@ import {
   fetchAggregatedMacCmsCatalog,
   isRealMacCmsSource,
   isTauriRuntime,
+  watchNetwork,
 } from './services/vodAdapter';
 import type { EpisodeSelection, PlaybackHandoff } from './services/playback';
 import type {
@@ -143,7 +144,10 @@ export default function App() {
   // Real AppleCMS home feed for Discover page
   // Probe diagnostics change independently of the feeds used for browsing.
   const feedConfig = JSON.stringify(sources.map(({lastProbe: _probe, ...s}) => s));
-  const browsingSources = useMemo(() => JSON.parse(feedConfig) as VodSource[], [feedConfig]);
+  const [networkEpoch, setNetworkEpoch] = useState(0);
+  useEffect(() => watchNetwork(() => setNetworkEpoch(n => n + 1)), []);
+  // Restart discovery, searches and alternative lookups together on a new network.
+  const browsingSources = useMemo(() => JSON.parse(feedConfig) as VodSource[], [feedConfig, networkEpoch]);
   const macCmsSources = useMemo(
     () => browsingSources.filter(isRealMacCmsSource),
     [browsingSources]
@@ -383,6 +387,7 @@ export default function App() {
       initialLineId={playback.lineId}
       initialEpisodeId={playback.episodeId}
       initialResumeTime={playback.resumeTime}
+      networkEpoch={networkEpoch}
       failedSourceIds={playback.failedSourceIds ?? []}
       initialPreferences={playback.preferences}
       isBookmarked={bookmarkMap.has(playback.item.id)}
@@ -696,6 +701,7 @@ export default function App() {
           <div className={view === 'catalog' ? '' : 'hidden'}>
             <CatalogView
               active={view === 'catalog'}
+              networkEpoch={networkEpoch}
               sources={browsingSources}
               genres={genres}
               history={history}
@@ -770,7 +776,7 @@ export default function App() {
 
       <SearchModal
         open={searchOpen}
-        sources={sources}
+        sources={browsingSources}
         searchHistory={searchHistory}
         onClose={() => setSearchOpen(false)}
         onSaveSearchTerm={handleSaveSearchTerm}

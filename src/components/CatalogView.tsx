@@ -35,6 +35,7 @@ import type { MediaItem, VodSource, WatchHistoryItem } from '../types/movie';
 import { PosterCard } from './PosterCard';
 
 interface CatalogViewProps {
+  networkEpoch: number;
   sources: VodSource[];
   genres: string[];
   history: WatchHistoryItem[];
@@ -190,6 +191,7 @@ function FilterRow({
 }
 
 export function CatalogView({
+  networkEpoch,
   sources,
   genres,
   history,
@@ -365,6 +367,7 @@ export function CatalogView({
         language,
         remoteTypeId,
         refreshTick,
+        networkEpoch,
         isDeepFilterActive,
       }),
     [
@@ -377,6 +380,7 @@ export function CatalogView({
       language,
       remoteTypeId,
       refreshTick,
+      networkEpoch,
       isDeepFilterActive,
     ]
   );
@@ -645,26 +649,9 @@ export function CatalogView({
   // Recheck only failed feeds. Keep showing the working catalog until a feed recovers.
   const retryStep = useRef(0);
   useEffect(() => {
-    const recover = () => {
-      retryStep.current = 0;
-      clearCatalogPageCache();
-      queryCacheRef.current.clear();
-      setRefreshTick(t => t + 1);
-    };
-    const connection = (navigator as Navigator & { connection?: EventTarget & {type?: string} }).connection;
-    let previous = connection?.type;
-    const changed = () => {
-      if (previous === connection?.type) return;
-      previous = connection?.type;
-      if (navigator.onLine !== false) recover();
-    };
-    window.addEventListener('online', recover);
-    connection?.addEventListener('change', changed);
-    return () => {
-      window.removeEventListener('online', recover);
-      connection?.removeEventListener('change', changed);
-    };
-  }, []);
+    retryStep.current = 0;
+    queryCacheRef.current.clear();
+  }, [networkEpoch]);
 
   const wasActive = useRef(active);
   useEffect(() => {

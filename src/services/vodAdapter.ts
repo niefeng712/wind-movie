@@ -1,4 +1,5 @@
-import { catalogOnlyFeed, networkKey as sourceNetworkKey, readSharedFeed, validBackupUrls } from './feedNetwork';
+import { catalogOnlyFeed, networkKey as sourceNetworkKey, readSharedFeed, resetFeedNetwork, validBackupUrls } from './feedNetwork';
+import { isHlsMedia } from './playback';
 import { BUILTIN_SOURCE_ID, CURATED_CATALOG } from '../data/catalog';
 import { xmlSourceList } from './xmlFeed';
 import type {
@@ -95,8 +96,7 @@ function parsePlayLines(playFrom = '', playUrl = '', fallbackId: string): PlaySo
     });
 
     if (episodes.length > 0) {
-      const sampleUrl = episodes[0].url.toLowerCase();
-      const format: 'hls' | 'mp4' = sampleUrl.includes('.mp4') ? 'mp4' : 'hls';
+      const format = isHlsMedia(episodes[0].url, 'hls') ? 'hls' : 'mp4';
       lines.push({
         id: `${fallbackId}-line-${groupIdx}`,
         name: lineNames[groupIdx] || `线路 ${groupIdx + 1}`,
@@ -292,7 +292,7 @@ function looksLikeHtml(text: string) {
   return /^\s*<(?!\?xml\b|rss\b|sites\b|sources\b|!--)/i.test(text);
 }
 
-const searchDenied = /接口禁止关键词搜索|HTTP\s*(403|405)\b/i;
+const searchDenied = /接口禁止关键词搜索|关键词请求暂时受限|网页HTML\(需要验证\)|HTTP\s*(403|405)\b/i;
 function searchChallenge(url: string, text: string) {
   return new URL(url).searchParams.has('wd') && looksLikeHtml(text) &&
     /Just a moment|cf-chl-|captcha|安全验证|人机验证/i.test(text.slice(0, 8192));
@@ -348,7 +348,7 @@ async function readClientText(url: string, signal?: AbortSignal, apiRoute: VodSo
         // Skip WebView2 fallback when every native route already timed out to avoid adding extra hang to dead hosts.
         const nativeMsg = nativeErr instanceof Error ? nativeErr.message : String(nativeErr);
         if (new URL(url).searchParams.has('wd') && searchDenied.test(nativeMsg)) {
-          throw new Error('接口禁止关键词搜索');
+          throw new Error('关键词请求暂时受限');
         }
         const params = new URL(url).searchParams;
         const rejectedHint = ['area', 'year', 'lang'].some(key => params.has(key)) &&
@@ -397,7 +397,7 @@ async function readClientText(url: string, signal?: AbortSignal, apiRoute: VodSo
       });
       text = await Promise.race([request, stopped]);
     }
-    if (searchChallenge(url, text)) throw new Error('接口禁止关键词搜索');
+    if (searchChallenge(url, text)) throw new Error('关键词请求暂时受限');
     if (!text.trim() || looksLikeHtml(text)) throw new Error('源未返回有效数据，请检查接口地址及格式');
     return text;
   } catch (error) {
@@ -445,8 +445,8 @@ export async function refreshEpisodeUrl(source: VodSource, item: MediaItem, line
   const raw = data.list?.find(entry => String(entry.vod_id) === ids);
   if (!raw || signal.aborted) return;
   const updated = mapMacCmsItem(raw, source);
-  if (updated.title !== item.title) return;
-  const matches = updated.lines.filter(l => l.name === line).flatMap(l => l.episodes.filter(e => e.name === episode));
+  if (updated.title !== item.title || conflictingYear(item, updated)) return;
+  const matches = updated.lines.filter(l => l.name === line).flatMap(l => l.episodes.filter(e => !e.generatedName && e.name === episode));
   if (matches.length === 1) return matches[0].url;
 }
 
@@ -553,7 +553,7 @@ export async function probeVodSource(source: VodSource): Promise<ProbeResult> {
 // 仅在内存中短时复用成功片单及失败片库请求，离开片库后仍可命中；刷新后旧请求不能重新填充缓存。
 const catalogPages = new Map<string, { expires: number; network: string; page: RemoteCatalogPage }>();
 const catalogFailures = new Map<string, { expires: number; message: string }>();
-const searchRestrictedUntil = new Map<string, number>();
+const searchRestrictedUntil = new Map<string, { until: number; temporary: boolean }>();
 let catalogGeneration = 0;
 export function clearCatalogPageCache() {
   catalogGeneration++;
@@ -568,6 +568,52 @@ export function clearCatalogPageCache() {
 
 export function clearSourceFailure(source: VodSource) {
   catalogFailures.delete(sourceNetworkKey(source));
+}
+
+// Windows proxy changes do not necessarily fire an online or connection event.
+// Avoid overlapping IPC reads; no proxy address or other configuration leaves Rust.
+export function watchNetwork(onChange: () => void) {
+  let closed = false, checking = false;
+  let revision: string | undefined;
+  const connection = (navigator as Navigator & { connection?: EventTarget & { type?: string } }).connection;
+  let type = connection?.type;
+  const recover = () => {
+    clearCatalogPageCache();
+    resetFeedNetwork();
+    onChange();
+  };
+  const changed = () => {
+    if (type === connection?.type) return;
+    type = connection?.type;
+    if (navigator.onLine !== false) recover();
+  };
+  const check = async () => {
+    if (checking || closed) return;
+    checking = true;
+    try {
+      const next = await invokeNetwork('network_revision', {});
+      if (closed || typeof next !== 'string' || !next) return;
+      if (revision !== undefined && revision !== next) recover();
+      revision = next;
+    } catch {
+      // Older shells can still recover via online and connection events.
+    } finally { checking = false; }
+  };
+  window.addEventListener('online', recover);
+  connection?.addEventListener('change', changed);
+  let timer: number | undefined;
+  if (isTauriRuntime()) {
+    void check();
+    timer = window.setInterval(check, 2000);
+    window.addEventListener('focus', check);
+  }
+  return () => {
+    closed = true;
+    window.clearInterval(timer);
+    window.removeEventListener('focus', check);
+    window.removeEventListener('online', recover);
+    connection?.removeEventListener('change', changed);
+  };
 }
 
 export async function fetchRemoteCatalog(
@@ -1390,18 +1436,23 @@ export async function scanCatalogWithFilters(
   };
 }
 
-// An empty array is a valid search result. Only a confirmed restriction selects local matching.
-async function keywordSearch(source: VodSource, keyword: string, signal?: AbortSignal): Promise<MediaItem[] | undefined> {
+// Reuse transient rejections briefly for automatic lookups only. An explicit
+// search must be able to recover immediately, even without an online event.
+async function keywordSearch(source: VodSource, keyword: string, signal?: AbortSignal, automatic = false): Promise<MediaItem[] | undefined> {
   const key = sourceNetworkKey(source);
-  if (catalogOnlyFeed(source) || (searchRestrictedUntil.get(key) ?? 0) > Date.now()) return;
+  const restriction = searchRestrictedUntil.get(key);
+  if (catalogOnlyFeed(source) || (restriction && restriction.until > Date.now() && (automatic || !restriction.temporary))) return;
   const generation = catalogGeneration;
   try {
-    return (await fetchRemoteCatalog(source, { keyword, page: 1 }, signal)).items;
+    const result = await fetchRemoteCatalog(source, { keyword, page: 1 }, signal);
+    if (generation === catalogGeneration && !signal?.aborted) searchRestrictedUntil.delete(key);
+    return result.items;
   } catch (err) {
     if (signal?.aborted || !(err instanceof Error && searchDenied.test(err.message))) throw err;
     if (generation === catalogGeneration) {
       if (searchRestrictedUntil.size >= 128) searchRestrictedUntil.clear();
-      searchRestrictedUntil.set(key, Date.now() + 10 * 60_000);
+      const temporary = !err.message.split('；').every(message => message.includes('接口禁止关键词搜索'));
+      searchRestrictedUntil.set(key, { until: Date.now() + (temporary ? 3000 : 10 * 60_000), temporary });
     }
   }
 }
@@ -1452,7 +1503,8 @@ async function matchCatalog(
 export async function searchAllSources(
   keyword: string,
   sources: VodSource[],
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onResult?: (result: SourceSearchResult) => void
 ): Promise<SourceSearchResult[]> {
   const q = keyword.trim().toLowerCase();
   if (!q) return [];
@@ -1484,8 +1536,7 @@ export async function searchAllSources(
       });
     }
   });
-  const settled = await Promise.allSettled(
-    enabled.map(async (source, index): Promise<SourceSearchResult> => {
+  const searchOne = async (source: VodSource, index: number): Promise<SourceSearchResult> => {
       if (source.id === BUILTIN_SOURCE_ID || source.type === 'builtin') {
         const items = CURATED_CATALOG.filter(
           (item) =>
@@ -1516,20 +1567,18 @@ export async function searchAllSources(
         catalogOnly: found === undefined,
         latencyMs: Math.round(performance.now() - start),
       };
-    })
-  );
-
-  return settled.map((result, idx) => {
-    const source = enabled[idx];
-    if (result.status === 'fulfilled') return result.value;
-    return {
+  };
+  return Promise.all(enabled.map(async (source, index) => {
+    const result = await searchOne(source, index).catch((reason: unknown): SourceSearchResult => ({
       sourceId: source.id,
       sourceName: source.name,
       items: [],
-      latencyMs: 0,
-      error: result.reason instanceof Error ? result.reason.message : '搜索超时或失败',
-    };
-  });
+      latencyMs: Math.round(performance.now() - start),
+      error: reason instanceof Error ? reason.message : '搜索超时或失败',
+    }));
+    if (!signal?.aborted) onResult?.(result);
+    return result;
+  }));
 }
 
 export interface AlternativeSourceMatch {
@@ -1600,13 +1649,17 @@ const alternativeSourceCache = new Map<
 >();
 const ALT_CACHE_TTL_MS = 5 * 60 * 1000;
 
+function conflictingYear(a: MediaItem, b: MediaItem) {
+  return a.year > 0 && b.year > 0 && a.year !== b.year;
+}
+
 function pickBestTitleMatch(
   candidates: MediaItem[],
   targetItem: MediaItem,
   targetNorm: string
 ): MediaItem | null {
   return candidates
-    .filter(c => targetNorm && normalizeMediaTitle(c.title) === targetNorm)
+    .filter(c => targetNorm && normalizeMediaTitle(c.title) === targetNorm && !conflictingYear(targetItem, c))
     .sort((a, b) => score(b) - score(a))[0] ?? null;
 
   function score(c: MediaItem) {
@@ -1626,8 +1679,9 @@ async function lookupSource(src: VodSource, current: MediaItem, signal?: AbortSi
   const start = performance.now();
   const target = normalizeMediaTitle(current.title);
   const sourceId = src.id;
-  const found = await keywordSearch(src, extractSearchTitle(current.title), signal);
-  const candidates = found ?? await matchCatalog(src, item => normalizeMediaTitle(item.title) === target, current, signal);
+  const found = await keywordSearch(src, extractSearchTitle(current.title), signal, true);
+  const candidates = found ?? await matchCatalog(src, item =>
+    normalizeMediaTitle(item.title) === target && !conflictingYear(current, item), current, signal);
 
   let best = pickBestTitleMatch(candidates, current, target);
   if (!best) return { sourceId, message: found === undefined ? '片单内未找到' : '未搜到同名影片' };
@@ -1636,7 +1690,11 @@ async function lookupSource(src: VodSource, current: MediaItem, signal?: AbortSi
     if (/^\d+$/.test(ids)) {
       const data = await fetchJsonViaSource(src, buildVodApiUrl(src.url, { ac: detailAction(src), ids }), signal);
       const raw = data.list?.find(row => String(row.vod_id) === ids);
-      if (raw && normalizeMediaTitle(raw.vod_name || '') === target) best = mapMacCmsItem(raw, src);
+      if (raw && normalizeMediaTitle(raw.vod_name || '') === target) {
+        const detail = mapMacCmsItem(raw, src);
+        if (conflictingYear(current, detail) || conflictingYear(best, detail)) return { sourceId, message: '年份不符' };
+        best = { ...detail, year: detail.year || best.year };
+      }
     }
     if (!best.lines.length) return { sourceId, message: '无播放地址' };
   }

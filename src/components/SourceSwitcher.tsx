@@ -16,11 +16,11 @@ interface Choice {
 
 export function useSourceChoices(item: MediaItem | null, sources: VodSource[], episodeName?: string) {
   const [refresh, setRefresh] = useState(0);
-  const [results, setResults] = useState<Map<string, SourceLookup>>(new Map());
+  const [lookup, setLookup] = useState<{ item: MediaItem; sources: VodSource[]; results: Map<string, SourceLookup> }>();
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
-    setResults(new Map());
+    setLookup(undefined);
     if (!item?.isRemote) {
       setLoading(false);
       return;
@@ -31,7 +31,9 @@ export function useSourceChoices(item: MediaItem | null, sources: VodSource[], e
     void findAlternativeSourcesForMedia(item, sources, {
       signal, forceRefresh: refresh > 0,
       onResult: result => {
-        if (!signal.aborted) setResults(prev => new Map(prev).set(result.sourceId, result));
+        if (!signal.aborted) setLookup(prev => ({
+          item, sources, results: new Map(prev?.results).set(result.sourceId, result),
+        }));
       },
     }).finally(() => {
       if (!signal.aborted) setLoading(false);
@@ -44,7 +46,9 @@ export function useSourceChoices(item: MediaItem | null, sources: VodSource[], e
     const rows: Choice[] = [{ sourceId: item.sourceId, name: item.sourceName, label: '当前', current: true }];
     for (const source of sources) {
       if (source.id === item.sourceId || !isRealMacCmsSource(source)) continue;
-      const result = results.get(source.id);
+      // Effects run after render. Never offer the previous item's candidates
+      // in the render that starts a new lookup.
+      const result = lookup?.item === item && lookup.sources === sources ? lookup.results.get(source.id) : undefined;
       if (!result?.match) continue;
       const row: Choice = { sourceId: source.id, name: source.name,
         label: result?.message ?? (loading || !result ? '检索中' : '检索失败') };
@@ -66,7 +70,7 @@ export function useSourceChoices(item: MediaItem | null, sources: VodSource[], e
       if (row.item) rows.push(row);
     }
     return rows;
-  }, [item, sources, results, loading, episodeName]);
+  }, [item, sources, lookup, loading, episodeName]);
 
   return { choices, loading, reload: () => setRefresh(t => t + 1) };
 }

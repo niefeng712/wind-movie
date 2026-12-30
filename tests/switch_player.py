@@ -91,7 +91,9 @@ async def exercise(browser, folder, mobile):
         if path == '/' or path.startswith('/assets/'):
             return await route.fulfill(path=DIST / (path.strip('/') or 'index.html'))
         if path.endswith('m3u8'):
-            if route.request.headers.get('range') != 'bytes=0-262143':
+            # The HLS playlist loader uses XHR. Speed probes use fetch, and
+            # now request complete manifests rather than partial byte ranges.
+            if route.request.resource_type == 'xhr':
                 playlists.append(path)
             return await route.fulfill(path=folder/'test.m3u8', content_type='application/vnd.apple.mpegurl')
         if path.endswith('.ts'):
@@ -173,7 +175,7 @@ async def transient_segment_error(browser, folder):
         if path == '/' or path.startswith('/assets/'):
             return await route.fulfill(path=DIST / (path.strip('/') or 'index.html'))
         if path.endswith('m3u8'):
-            if route.request.headers.get('range') != 'bytes=0-262143':
+            if route.request.resource_type == 'xhr':
                 lists.append(path)
             return await route.fulfill(path=folder/'test.m3u8', content_type='application/vnd.apple.mpegurl')
         if path.endswith('.ts'):
@@ -240,15 +242,18 @@ async def incremental_search(browser):
       const original = window.__TAURI_INTERNALS__.invoke;
       window.blocked = {};
       window.cancelled = [];
+      window.revision = 0;
       window.__TAURI_INTERNALS__.invoke = async (cmd, args) => {
+        if (cmd === 'network_revision') return String(window.revision);
         if (cmd === 'cancel_feed') { window.cancelled.push(args.requestId); return; }
         if (cmd !== 'native_fetch_text') return original(cmd, args);
         const url = new URL(args.url), word = url.searchParams.get('wd');
         if (!word) return original(cmd, args);
-        if (url.pathname.endsWith('/1')) await new Promise(resolve => {
+        if (!window.revision && url.pathname.endsWith('/1')) await new Promise(resolve => {
           window.blocked[word] = {resolve, id:args.requestId};
         });
-        return JSON.stringify({list:[{vod_id:1,vod_name:word + url.pathname.slice(-1)}]});
+        const title = (window.revision ? 'recovered-' : '') + word + url.pathname.slice(-1);
+        return JSON.stringify({list:[{vod_id:1,vod_name:title}]});
       };
     """)
 
@@ -275,6 +280,9 @@ async def incremental_search(browser):
     assert await modal.get_by_text('older0', exact=True).count() == 0
     assert await modal.get_by_text('newer0', exact=True).count() == 1
     assert await query.input_value() == 'newer'
+    await page.evaluate('window.revision++')
+    await modal.get_by_text('recovered-newer1', exact=True).wait_for()
+    assert await modal.get_by_text('newer1', exact=True).count() == 0
     print('PASS fast source visible before slow source; superseded search cancelled')
     await page.close()
 
@@ -325,6 +333,7 @@ async def automatic_failover(browser, folder):
     page.set_default_timeout(45000)
     await page.add_init_script(INIT.replace('if (i === 1) labels[209]', 'if (i === 1 || i === 3) labels[209]'))
     failures = set()
+    restored = False
     lists = []
 
     async def serve(route):
@@ -336,7 +345,7 @@ async def automatic_failover(browser, folder):
             return await route.fulfill(path=DIST / (path.strip('/') or 'index.html'))
         source = path.split('/')[1]
         if path.endswith('m3u8'):
-            if route.request.headers.get('range') != 'bytes=0-262143':
+            if route.request.resource_type == 'xhr':
                 lists.append(path)
             if source in failures:
                 return await route.fulfill(status=502, body='temporary failure')
@@ -344,7 +353,7 @@ async def automatic_failover(browser, folder):
         if path.endswith('.ts'):
             index = int(Path(path).stem.removeprefix('test'))
             if (source == '0' and index >= 12) or (source == '3' and index >= 16):
-                while source not in failures:
+                while not restored and source not in failures:
                     await asyncio.sleep(.05)
             if source in failures:
                 return await route.fulfill(status=502, body='temporary failure')
@@ -376,6 +385,7 @@ async def automatic_failover(browser, folder):
     # No failed source may recur even after every matched source has failed.
     after = lists[lists.index('/3/209/test.m3u8') + 1:]
     assert not any(p.startswith(('/0/', '/1/')) for p in after), lists
+    restored = True
     failures.clear()
     await page.get_by_role('button', name='重试播放', exact=True).click()
     await page.wait_for_function("document.querySelector('video')?.currentTime > 34 && !document.querySelector('video').paused", timeout=6000)

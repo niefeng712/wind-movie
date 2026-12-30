@@ -28,15 +28,23 @@ export function SearchModal({
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(false);
   const [results, setResults] = useState<SourceSearchResult[]>([]);
-  const [hasSearched, setHasSearched] = useState(false);
+  const [search, setSearch] = useState<{ term: string } | null>(null);
+  const [timedOut, setTimedOut] = useState(false);
+
+  const resetSearch = () => {
+    setSearch(null);
+    setLoading(false);
+    setResults([]);
+    setTimedOut(false);
+  };
 
   useEffect(() => {
     if (open) {
-      window.setTimeout(() => inputRef.current?.focus(), 40);
+      const focus = window.setTimeout(() => inputRef.current?.focus(), 40);
+      return () => window.clearTimeout(focus);
     } else {
       setQuery('');
-      setResults([]);
-      setHasSearched(false);
+      resetSearch();
     }
   }, [open]);
 
@@ -49,24 +57,36 @@ export function SearchModal({
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
 
-  const executeSearch = async (term: string) => {
+  const executeSearch = (term: string) => {
     const clean = term.trim();
     if (!clean) return;
     setQuery(clean);
-    setLoading(true);
-    setHasSearched(true);
+    setSearch({ term: clean });
     onSaveSearchTerm(clean);
-
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 9500);
-    try {
-      const grouped = await searchAllSources(clean, sources, controller.signal);
-      setResults(grouped);
-    } finally {
-      window.clearTimeout(timer);
-      setLoading(false);
-    }
   };
+
+  useEffect(() => {
+    if (!open || !search) return;
+    setLoading(true);
+    setResults([]);
+    setTimedOut(false);
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      controller.abort();
+      setLoading(false);
+      setTimedOut(true);
+    }, 20000);
+    void searchAllSources(search.term, sources, controller.signal, result => {
+      if (!controller.signal.aborted) setResults(rows => [...rows, result]);
+    }).finally(() => {
+      window.clearTimeout(timer);
+      if (!controller.signal.aborted) setLoading(false);
+    });
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [open, search, sources]);
 
   if (!open) return null;
 
@@ -97,7 +117,7 @@ export function SearchModal({
             ref={inputRef}
             type="text"
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => { setQuery(e.target.value); if (search) resetSearch(); }}
             placeholder="搜索片名、导演、主演或标签，并发检索全部启用源..."
             className="flex-1 bg-transparent text-sm text-ink placeholder:text-ink-subtle focus:outline-none"
           />
@@ -106,8 +126,7 @@ export function SearchModal({
               type="button"
               onClick={() => {
                 setQuery('');
-                setResults([]);
-                setHasSearched(false);
+                resetSearch();
                 inputRef.current?.focus();
               }}
               aria-label="清空搜索词"
@@ -125,7 +144,7 @@ export function SearchModal({
         </form>
 
         <div className="flex-1 overflow-y-auto p-5">
-          {!hasSearched && (
+          {!search && (
             <div>
               {searchHistory.length > 0 && (
                 <div className="mb-6">
@@ -176,12 +195,13 @@ export function SearchModal({
           )}
 
           {loading && (
-            <div className="py-12 text-center text-xs text-ink-muted">
+            <div role="status" className="pb-4 text-center text-xs text-ink-muted">
               正在并发检索已启用的数据源...
             </div>
           )}
 
-          {!loading && hasSearched && (
+          {timedOut && <p role="status" className="pb-4 text-xs text-ink-muted">部分片源响应超时，已保留返回的结果。</p>}
+          {search && (results.length > 0 || !loading) && (
             <div className="space-y-6">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-ink-muted tabular-nums">
                 <span>共命中 {totalCount} 条结果</span>
@@ -204,9 +224,9 @@ export function SearchModal({
               {results.some(r => r.catalogOnly) && (
                 <p className="text-xs text-ink-muted">标有“片单内”的源只查最近加载的片单和相关分类，结果可能不全。</p>
               )}
-              {totalCount === 0 ? (
+              {totalCount === 0 && !loading && !timedOut ? (
                 <div className="py-10 text-center text-sm text-ink-muted">
-                  未找到与「{query}」相关的影片
+                  {results.length > 0 && results.every(r => r.error) ? '片源连接失败，请稍后重试。' : `未找到与「${search.term}」相关的影片`}
                 </div>
               ) : (
                 results

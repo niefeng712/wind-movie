@@ -8,7 +8,8 @@ export function formatTransferSpeed(bytesPerSecond: number) {
 
 // Measure video bytes, never the catalog API. Limit both time and traffic, and
 // cancel the body even when the origin ignores Range.
-export async function probeMediaSpeed(raw: string, signal: AbortSignal, request: typeof fetch = fetch): Promise<number> {
+export async function probeMediaSpeed(raw: string, signal: AbortSignal, request: typeof fetch = fetch,
+  playlistRequest = /\.m3u8(?:[?#]|$)/i.test(raw) || /[?&]playlist=1&/.test(raw)): Promise<number> {
   const controller = new AbortController();
   const cancel = () => controller.abort();
   if (signal.aborted) cancel();
@@ -18,7 +19,8 @@ export async function probeMediaSpeed(raw: string, signal: AbortSignal, request:
     let url = raw;
     for (let depth = 0; depth < 4; depth++) {
       const started = performance.now();
-      const response = await request(url, { signal: controller.signal, headers: { Range: 'bytes=0-262143' }, cache: 'no-store' });
+      const response = await request(url, { signal: controller.signal,
+        headers: playlistRequest ? undefined : { Range: 'bytes=0-262143' }, cache: 'no-store' });
       if (!response.ok) throw Error('测速请求失败');
       const reader = response.body?.getReader();
       if (!reader) throw Error('当前播放内核无法测速');
@@ -46,6 +48,7 @@ export async function probeMediaSpeed(raw: string, signal: AbortSignal, request:
         if (!uri || lines.some(line => line.startsWith('#EXT-X-BYTERANGE'))) throw Error('无法有限采样');
         const next = new URL(uri, response.url || url);
         if (!/^https?:$/.test(next.protocol)) throw Error('不支持的地址');
+        playlistRequest = !lines.some(line => line.startsWith('#EXTINF:'));
         url = next.href;
         continue;
       }
