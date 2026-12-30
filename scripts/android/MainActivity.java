@@ -8,6 +8,7 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(WindExportPlugin.class);
         registerPlugin(WindUpdatePlugin.class);
+        registerPlugin(WindTransportPlugin.class);
         registerPlugin(WindDlnaPlugin.class);
         super.onCreate(savedInstanceState);
     }

@@ -463,10 +463,15 @@ async def main():
             await automatic_failover(browser, folder)
             for mobile in (False, True):
                 await exercise(browser, folder, mobile)
-            subprocess.run([os.environ.get('FFMPEG_BINARY', 'ffmpeg'), '-loglevel', 'error', '-i', str(folder/'test.m3u8'),
-                            '-t', '8', '-c', 'copy', '-movflags', '+faststart', str(folder/'test.mp4')], check=True)
-            await file_recovery(browser, folder)
-            await android_transport(browser, folder)
+            subprocess.run([os.environ.get('FFMPEG_BINARY', 'ffmpeg'), '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=24',
+                            '-t', '8', '-c:v', 'libx264', '-preset', 'ultrafast', '-movflags', '+faststart', str(folder/'test.mp4')], check=True)
+            outcomes = await asyncio.gather(file_recovery(browser, folder), android_transport(browser, folder), return_exceptions=True)
+            for result in outcomes:
+                if isinstance(result, Exception):
+                    print('Playback failure:', str(result)[:200])
+            for result in outcomes:
+                if isinstance(result, Exception):
+                    raise result
             await browser.close()
 
 
