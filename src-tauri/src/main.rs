@@ -802,7 +802,9 @@ mod media_tests {
             while std::time::Instant::now() < end {
                 match listener.accept() {
                     Ok((mut socket, _)) => {
-                        socket.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                        // Winsock inherits nonblocking mode from the listener. Only
+                        // accept should poll; read_request_head has its own timeout.
+                        socket.set_nonblocking(false).unwrap();
                         heads.push(read_request_head(&mut socket).unwrap());
                         socket.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                     }
