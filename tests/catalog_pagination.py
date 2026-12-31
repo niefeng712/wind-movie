@@ -202,9 +202,11 @@ def check_later_page_recovery(browser, android=False):
     page.evaluate('window.recovered=true')
     retry.click()
     page.get_by_role('button', name='播放 Page5Title0', exact=True).wait_for()
-    page_names(page, 80, first)
+    second = page_names(page, 80, first)
     page.get_by_role('button', name='上一页', exact=True).click()
-    assert page_names(page) == first
+    # Both pages contain 80 titles. Wait for the previous page's render before
+    # comparing identities, as in the other cached-page navigation checks.
+    assert page_names(page, 80, second) == first
     print('Android' if android else 'Desktop', 'PASS filtered page two recovers at the original position')
     page.close()
 
