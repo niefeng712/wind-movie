@@ -245,15 +245,22 @@ export function PlayerView({
 
   const isHls = isHlsMedia(activeEpisode?.url || '', activeLine?.format);
   const playbackRoute = sources.find((source) => source.id === item.sourceId)?.playbackRoute;
+  // Desktop hands the address to the player, as a browser and the Android app
+  // do: one request on WebView's own network settings. The local relay is only
+  // the second attempt, and the first one for sources set to 直连.
+  const relayBase = useRef(localMediaProxyBase);
+  relayBase.current = localMediaProxyBase;
+  const [relayKey, setRelayKey] = useState('');
+  const viaRelay = playbackRoute === 'direct' || relayKey === refreshKey;
   const effectiveUrl = useMemo(() => {
     const raw = activeEpisode?.url || '';
     if (!raw) return '';
-    if (isDesktopApp) return clientMediaUrl(raw, isHls, localMediaProxyBase, playbackRoute);
+    if (isDesktopApp) return viaRelay ? clientMediaUrl(raw, isHls, localMediaProxyBase, playbackRoute) : raw;
     if (!packagedApp && useProxyStream && isHls) {
       return `/api/proxy/m3u8?url=${encodeURIComponent(raw)}`;
     }
     return raw;
-  }, [activeEpisode?.url, isHls, isDesktopApp, localMediaProxyBase, playbackRoute, useProxyStream, packagedApp]);
+  }, [activeEpisode?.url, isHls, isDesktopApp, viaRelay, localMediaProxyBase, playbackRoute, useProxyStream, packagedApp]);
 
   const persistProgress = useCallback(
     (timeOverride?: number, durOverride?: number) => {
@@ -328,8 +335,17 @@ export function PlayerView({
   const backup = sourceChoices.choices.find(row => row.item && row.selection);
   const automaticSwitch = useRef('');
   const failures = activeEpisode?.id === initialEpisodeId ? failedSourceIds : [];
+  // True when the second attempt is starting instead of an error.
+  const tryRelay = () => {
+    if (!isDesktopApp || !isHls || viaRelay || !relayBase.current) return false;
+    showToast('直接播放失败，改用本机中转重试');
+    setIsBuffering(true);
+    setRelayKey(refreshKey);
+    return true;
+  };
   const retryPlayback = () => {
     wantsPlayback.current = true;
+    setRelayKey('');
     setStreamError(null);
     setReloadNonce(n => n + 1);
   };
@@ -377,8 +393,11 @@ export function PlayerView({
     if (!episode?.url) return [];
     const mode = sources.find(source => source.id === choice.sourceId)?.playbackRoute;
     const hls = isHlsMedia(episode.url, line?.format);
-    const url = isDesktopApp ? clientMediaUrl(episode.url, hls, localMediaProxyBase, mode) : episode.url;
-    return url ? [{ id: choice.sourceId, url, hls }] : [];
+    if (isDesktopApp && hls && localMediaProxyBase === undefined) return [];
+    // Probe the way playback would reach it.
+    const relay = isDesktopApp ? clientMediaUrl(episode.url, hls, localMediaProxyBase, mode) : episode.url;
+    const url = mode === 'direct' ? relay : episode.url;
+    return [{ id: choice.sourceId, url, hls, fallback: relay !== url ? relay : undefined }];
   }));
   // Sample right away, even during playback: a rough number beats no number.
   // Casting and buffering do not postpone it.
@@ -397,7 +416,7 @@ export function PlayerView({
       const video = videoRef.current;
       const playing = !!video && !casting && wantsPlayback.current && !video.paused && !video.ended &&
         !video.seeking && !document.hidden && !streamError;
-      if (stalled(video?.currentTime ?? 0, playing, performance.now())) {
+      if (stalled(video?.currentTime ?? 0, playing, performance.now()) && !tryRelay()) {
         setStreamError('播放长时间无进展，请重试或切换片源。');
         setIsBuffering(false);
       }
@@ -574,6 +593,7 @@ export function PlayerView({
 
       hls.on(Hls.Events.ERROR, (_evt, data) => {
         if (!data.fatal) return;
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && tryRelay()) return;
         const statusCode = data.response?.code || 0;
         if (localMediaProxyBase && isRegionBlocked(data.networkDetails)) {
           setStreamError(mediaDiagnostic(statusCode, Boolean(data.frag), data.networkDetails, localMediaProxyBase));

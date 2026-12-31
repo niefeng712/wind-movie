@@ -446,6 +446,55 @@ async def region_error(browser):
     await page.close()
 
 
+async def direct_then_relay(browser, folder):
+    for refused in (False, True):
+        page = await browser.new_page()
+        page.set_default_timeout(20000)
+        await page.add_init_script(INIT + """
+          localStorage.wind_movie_sources_v1 = JSON.stringify(JSON.parse(localStorage.wind_movie_sources_v1).slice(0,1));
+          const invoke = window.__TAURI_INTERNALS__.invoke;
+          window.__TAURI_INTERNALS__.invoke = (cmd, args) =>
+            cmd === 'get_local_media_proxy_base' ? Promise.resolve('http://127.0.0.1:31555') : invoke(cmd, args);
+        """)
+        direct, relayed = [], []
+
+        async def serve(route):
+            url = urlsplit(route.request.url)
+            path = url.path
+            headers = {'Access-Control-Allow-Origin': '*'}
+            if url.hostname == '127.0.0.1':
+                if path == '/media':
+                    relayed.append(url.query)
+                    name, kind = 'test.m3u8', 'application/vnd.apple.mpegurl'
+                else:
+                    name, kind = Path(path).name, 'video/mp2t'
+                return await route.fulfill(path=folder/name, content_type=kind, headers=headers)
+            if url.hostname != 'wind.test':
+                return await route.abort()
+            if path == '/' or path.startswith('/assets/'):
+                return await route.fulfill(path=DIST / (path.strip('/') or 'index.html'))
+            if path.endswith('.m3u8'):
+                direct.append(path)
+                if refused:
+                    return await route.abort()
+                return await route.fulfill(path=folder/'test.m3u8', content_type='application/vnd.apple.mpegurl')
+            if path.endswith('.ts'):
+                return await route.fulfill(path=folder/Path(path).name, content_type='video/mp2t')
+            return await route.abort()
+
+        await page.route('**/*', serve)
+        await page.goto('https://wind.test')
+        await page.locator('[aria-label="播放 美凤有约"]').first.evaluate("el=>el.click()")
+        await page.wait_for_function("document.querySelector('video')?.currentTime > 4")
+        assert direct and set(direct) == {'/0/0/test.m3u8'}, direct
+        if refused:
+            assert relayed and relayed[0].startswith('route=auto&'), relayed
+        else:
+            assert not relayed, relayed
+        print('PASS', 'relay after refused direct playback' if refused else 'direct playback without the relay')
+        await page.close()
+
+
 async def automatic_failover(browser, folder):
     page = await browser.new_page(viewport=dict(width=1366, height=850))
     page.set_default_timeout(45000)
@@ -530,6 +579,7 @@ async def main():
             await retry_after_network_change(browser, folder)
             await transient_segment_error(browser, folder)
             await automatic_failover(browser, folder)
+            await direct_then_relay(browser, folder)
             for mobile in (False, True):
                 await native_file_playback(browser, folder, mobile)
                 await exercise(browser, folder, mobile)

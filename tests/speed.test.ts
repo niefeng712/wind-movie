@@ -42,6 +42,20 @@ test('sampling starts at once, stays bounded and keeps running probes as sources
   assert.equal(readings.get('b'), 'measuring', 'a stopped sampler reports nothing more');
 });
 
+test('a sample the player cannot fetch directly is measured through its fallback', async () => {
+  const calls: string[] = [];
+  const readings: SpeedReading[] = [];
+  const sampler = createSpeedSampler((_id, reading) => readings.push(reading), async url => {
+    calls.push(url);
+    if (url === 'direct') throw Error('blocked');
+    return 2048;
+  });
+  sampler.add([{ id: 'a', url: 'direct', fallback: 'relay', hls: true }]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ['direct', 'relay']);
+  assert.deepEqual(readings.map(r => r.state), ['measuring', 'ready']);
+});
+
 test('errors and cancellation do not become a speed reading', async () => {
   await assert.rejects(probeMediaSpeed('https://media.invalid/a.ts', new AbortController().signal,
     (async () => new Response('Bad Gateway', { status: 502 })) as typeof fetch));

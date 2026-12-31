@@ -6,7 +6,7 @@ export function formatTransferSpeed(bytesPerSecond: number) {
     : `${Math.max(1, Math.round(bytesPerSecond / 1024))} KB/s`;
 }
 
-export type SpeedSample = { id: string; url: string; hls: boolean };
+export type SpeedSample = { id: string; url: string; hls: boolean; fallback?: string };
 
 // The desktop relay serves probes and playback from one origin, where the
 // browser allows about six connections. Keep the rest free for video.
@@ -19,9 +19,12 @@ export function createSpeedSampler(report: (id: string, reading: SpeedReading) =
   let running = 0;
   function drain() {
     while (running < limit && queue.length && !controller.signal.aborted) {
-      const { url, hls } = queue.shift()!;
+      const { url, hls, fallback } = queue.shift()!;
       running++;
-      void probe(url, controller.signal, hls).then(
+      void probe(url, controller.signal, hls).catch(error => {
+        if (!fallback || controller.signal.aborted) throw error;
+        return probe(fallback, controller.signal, hls);
+      }).then(
         (bytesPerSecond): SpeedReading => ({ state: 'ready', bytesPerSecond, sampledAt: Date.now(), sample: true }),
         (): SpeedReading => ({ state: 'unavailable' }),
       ).then(reading => {
