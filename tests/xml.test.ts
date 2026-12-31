@@ -35,6 +35,17 @@ test('TVBox type=0 保留 XML 接口路径和查询参数，重新导入不丢�
   assert.equal(saved.url, source.url);
 });
 
+test('不同入口只根据明确的 MacCMS 地址标记识别 XML，保留原地址和自定义线路', () => {
+  for (const url of ['https://a.invalid/api.php/provide/vod/at/xml/?key=x', 'https://b.invalid/api.php/provide/vod/?at=xml&key=x']) {
+    const [fromList] = parseSourceImportDetailed(JSON.stringify([{name:'甲', url, apiRoute:'system', playbackRoute:'direct'}])).sources;
+    const [fromSite] = parseSourceImportDetailed(JSON.stringify({sites:[{name:'乙', type:1, api:url}]})).sources;
+    assert.deepEqual([fromList.format, fromList.url, fromList.apiRoute, fromList.playbackRoute], ['xml',url,'system','direct']);
+    assert.deepEqual([fromSite.format, fromSite.url], ['xml',url]);
+  }
+  const [custom] = parseSourceImportDetailed('[{"name":"甲","url":"https://xml.invalid/custom?key=/at/xml/"}]').sources;
+  assert.equal(custom.format, undefined);
+});
+
 test('XML 源列表支持属性或子元素，拒绝非 HTTP 地址，片单不能当作订阅文本', () => {
   const summary = parseSourceImportDetailed(`<sources><source name="甲" url="https://a.invalid/?a=1&amp;b=2"/>
       <source><name>乙</name><url><![CDATA[https://b.invalid/xml]]></url></source>

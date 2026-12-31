@@ -16,6 +16,7 @@ import {
 } from '../data/catalog';
 import {
   dedupeMediaItems,
+  CategoryLoadError,
   clearCatalogPageCache,
   clearSourceFailure,
   fetchAggregatedMacCmsCatalog,
@@ -406,9 +407,16 @@ export function CatalogView({
       });
     }
 
+    if (remoteTypeId) {
+      return scanCatalogWithFilters(activeSourcesForQuery, { channel, genre, region, year, language }, {
+        startPage: targetPage, explicitTypeId: remoteTypeId, maxRounds: 1, pagesPerSourcePerRound: 1,
+        signal, onPartialResult,
+      });
+    }
+
     const res = await fetchRemoteCatalog(
       activeRemoteSource!,
-      { page: targetPage, typeId: remoteTypeId || undefined },
+      { page: targetPage },
       signal
     );
     return {
@@ -421,8 +429,8 @@ export function CatalogView({
         },
       ],
       failedSources: undefined,
-      matchedByTypeId: Boolean(remoteTypeId),
-      matchedChannelByTypeId: Boolean(remoteTypeId),
+      matchedByTypeId: false,
+      matchedChannelByTypeId: false,
       matchedGenreByTypeId: false,
     };
   };
@@ -492,7 +500,7 @@ export function CatalogView({
       }
       if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
 
-      if (background && !isHomeAggregate && res.failedSources?.length) {
+      if (background && (!isHomeAggregate || hasChannelFilter) && res.failedSources?.length) {
         throw new Error('分类尚未完整加载');
       }
 
@@ -500,7 +508,10 @@ export function CatalogView({
       rounds += 1;
       nextBatchPage += 1;
 
-      res.sourceTotals.forEach(({ id }) => roundFailed.delete(id));
+      // A later page from this source cannot fill an earlier missing category.
+      res.sourceTotals.forEach(({ id }) => {
+        if (!roundFailed.get(id)?.retryPage) roundFailed.delete(id);
+      });
       if (res.failedSources && res.failedSources.length > 0) {
         res.failedSources.forEach((fs) => {
           roundFailed.set(fs.id, fs);
@@ -591,7 +602,8 @@ export function CatalogView({
     targetPage: number,
     signal: AbortSignal,
     maxRounds: number,
-    onProgress?: (info: { items: MediaItem[]; scannedPages: number }) => void
+    onProgress?: (info: { items: MediaItem[]; scannedPages: number }) => void,
+    background = false
   ): Promise<ScanCatalogResult> => {
     const buffer = [...deepBufferRef.current];
     const seenIds = new Set(deepSeenIdsRef.current);
@@ -599,6 +611,7 @@ export function CatalogView({
     let result = deepResultRef.current;
     let nextScanPage = deepNextScanPageRef.current;
     let exhausted = deepExhaustedRef.current;
+    const failed = new Map<string, FailedSourceInfo>();
     while (buffer.length < aggTargetPageSize && !exhausted) {
       const scanned = result?.scannedPages ?? 0;
       const next = await scanCatalogWithFilters(
@@ -623,6 +636,8 @@ export function CatalogView({
         }
       );
       signal.throwIfAborted();
+      if (background && next.failedSources?.length) throw new Error('分类尚未完整加载');
+      next.failedSources?.forEach(f => failed.set(f.id, f));
       if (next.nextPage <= nextScanPage) throw new Error('筛选扫描未继续，请刷新后重试');
       nextScanPage = next.nextPage;
       exhausted = next.exhausted;
@@ -631,7 +646,8 @@ export function CatalogView({
         const key = isHomeAggregate ? getMediaDedupeKey(item) : item.id;
         if (!seenKeys.has(key)) { seenKeys.add(key); buffer.push(item); }
       }
-      result = { ...next, scannedPages: scanned + next.scannedPages };
+      result = { ...next, failedSources: failed.size ? [...failed.values()] : undefined,
+        scannedPages: scanned + next.scannedPages };
     }
     signal.throwIfAborted();
     if (!result) throw new Error('筛选结果不可用，请重试');
@@ -662,8 +678,8 @@ export function CatalogView({
       retryStep.current = 0;
       return;
     }
-    const failed = new Set(failedSources.map(f => f.id));
-    const targets = activeSourcesForQuery.filter(s => error || failed.has(s.id));
+    const failed = new Map(failedSources.map(f => [f.id, f.retryPage]));
+    const targets = activeSourcesForQuery.filter(s => failed.size ? failed.has(s.id) : !!error);
     if (!targets.length) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
@@ -681,13 +697,16 @@ export function CatalogView({
       }
       running = true;
       retryStep.current = Math.min(4, retryStep.current + 1);
-      const checks = await Promise.allSettled(targets.map(source => {
+      const checks = await Promise.allSettled(targets.map(async source => {
         clearSourceFailure(source);
-        return fetchRemoteCatalog(source, { page: 1, fresh: true }, controller.signal);
+        const request = failed.get(source.id);
+        const result = await fetchRemoteCatalog(source, { page: 1, ...request, fresh: true }, controller.signal);
+        // A valid filtered page can be empty, including at the end of a category.
+        return !!request || result.items.length > 0;
       }));
       if (controller.signal.aborted) return;
       running = false;
-      if (checks.some(check => check.status === 'fulfilled' && check.value.items.length > 0)) {
+      if (checks.some(check => check.status === 'fulfilled' && check.value)) {
         queryCacheRef.current.clear();
         setRefreshTick(t => t + 1);
       } else {
@@ -835,6 +854,7 @@ export function CatalogView({
         })
         .catch((err) => {
           if (controller.signal.aborted) return;
+          if (err instanceof CategoryLoadError) setFailedSources(err.failures);
           setError(err instanceof Error ? err.message : '读取苹果CMS源失败');
           setRemoteItems([]);
           setMatchedChannelByTypeId(false);
@@ -938,6 +958,7 @@ export function CatalogView({
       })
       .catch((err) => {
         if (controller.signal.aborted) return;
+        if (err instanceof CategoryLoadError) setFailedSources(err.failures);
         setError(err instanceof Error ? err.message : '读取苹果CMS源失败');
         setRemoteItems([]);
         if (page === 1) {
@@ -956,7 +977,7 @@ export function CatalogView({
 
   // Sequential background preloader: once current page is ready, preload next pages one by one
   useEffect(() => {
-    if (!active || !shouldUseRemote || activeSourcesForQuery.length === 0 || loading || error) {
+    if (!active || !shouldUseRemote || activeSourcesForQuery.length === 0 || loading || error || failedSources.length) {
       setPrefetchingPage(null);
       return;
     }
@@ -985,7 +1006,7 @@ export function CatalogView({
           if (!ok || controller.signal.aborted) break;
 
           try {
-            const res = await fetchBufferedFilteredPage(nextLogicalPage, controller.signal, 3);
+            const res = await fetchBufferedFilteredPage(nextLogicalPage, controller.signal, 3, undefined, true);
             if (controller.signal.aborted) break;
 
             setScanExhausted(res.exhausted);
@@ -1064,6 +1085,7 @@ export function CatalogView({
     page,
     loading,
     error,
+    failedSources.length,
     pageCount,
     shouldUseRemote,
     isDeepFilterActive,

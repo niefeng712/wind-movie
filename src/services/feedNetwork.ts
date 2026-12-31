@@ -15,6 +15,18 @@ export function networkKey(s: VodSource) {
   return JSON.stringify([s.id, s.url, s.useProxy, s.apiRoute ?? 'auto', s.backupUrls, s.format]);
 }
 
+// An explicit MacCMS format marker is stronger than the default JSON choice.
+// Do not guess the format from a hostname, token or unrelated custom path.
+export function hasXmlApiHint(address: string) {
+  try {
+    const url = new URL(address);
+    return /\/api\.php\/provide\/vod\/at\/xml\/?$/i.test(url.pathname) ||
+      (/\/api\.php\/provide\/vod\/?$/i.test(url.pathname) && url.searchParams.get('at')?.toLowerCase() === 'xml');
+  } catch {
+    return false;
+  }
+}
+
 export function validBackupUrls(primary: string, values: unknown): string[] {
   if (!Array.isArray(values)) return [];
   const urls: string[] = [];

@@ -26,7 +26,14 @@
 
 1. 统一 package.json、Cargo.toml、tauri.conf.json 和源管理页的版本号。推送到 main 时自动构建 Windows 和 Android，无需预先创建标签。
 2. 需要手动触发时，在 Actions → Build and Release Multi-Platform → Run workflow 中选择 main。标签留空或填写与 package.json 一致的稳定版标签。仅在需要发布 Apple 平台时启用 `include_apple`。
-3. 发布前先由 GitHub Actions 运行播放、片库、文件导入导出和原生转发回归。所选平台构建成功且必需附件均已上传后，流程会生成 latest.json 并公开 Release。失败时检查 Actions 日志，保留草稿以便重试。v3.3.5 仅发布 Windows 和 Android。
+3. 发布前先由 GitHub Actions 运行播放、片库、文件导入导出和原生转发回归。所选平台构建成功且必需附件均已上传后，流程会生成 latest.json 并公开 Release。失败时检查 Actions 日志，保留草稿以便重试。v3.3.6 仅发布 Windows 和 Android。
+
+## v3.3.6 的单站导入与分类恢复
+
+- 「源管理 → 批量导入源 → 从链接导入」支持直接填写 MacCMS JSON 或 XML 片单接口。单站默认按域名命名，保留原地址及参数。手动添加、源列表和 TVBox 导入会识别标准接口中的 `/at/xml/` 或 `?at=xml` 标记。
+- 分类目录请求因连接中断失败时，先复用第一页的分类，缺少分类时再尝试一次目录请求。分类片单遇到临时断连时，保留已返回的结果，按源逐个重试中断的页面。仍有失败时显示提示，后台复查使用原分类、页码和筛选参数。
+- 保留证书校验、用户指定的网络线路和既有播放策略。站点持续不可用或拒绝访问时仍可能加载失败。本次不需要删除已有源或重新导入。
+- Android 沿用原包名和长期签名，版本代码从 3003005 升至 3003006。
 
 ## v3.3.5 的首页与顶部搜索栏
 

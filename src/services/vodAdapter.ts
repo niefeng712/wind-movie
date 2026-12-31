@@ -1,4 +1,4 @@
-import { catalogOnlyFeed, inspectFeed, networkKey as sourceNetworkKey, readSharedFeed, resetFeedNetwork, validBackupUrls } from './feedNetwork';
+import { catalogOnlyFeed, hasXmlApiHint, inspectFeed, networkKey as sourceNetworkKey, readSharedFeed, resetFeedNetwork, validBackupUrls } from './feedNetwork';
 import { isHlsMedia } from './playback';
 import { BUILTIN_SOURCE_ID, CURATED_CATALOG } from '../data/catalog';
 import { xmlSourceList } from './xmlFeed';
@@ -769,7 +769,7 @@ export async function fetchSourceCategories(
     return sourceCategoryCache.get(key)!;
   }
   const generation = catalogGeneration;
-  try {
+  async function readIndex() {
     const payload = await fetchJsonViaSource(
       source,
       buildVodApiUrl(source.url, { ac: 'list' }),
@@ -782,10 +782,16 @@ export async function fetchSourceCategories(
       : [];
     if (cats.length > 0) {
       if (generation === catalogGeneration && !signal?.aborted) sourceCategoryCache.set(key, cats);
-      return cats;
     }
-  } catch {
+    return cats;
+  }
+  let retryIndex = false;
+  try {
+    const cats = await readIndex();
+    if (cats.length) return cats;
+  } catch (error) {
     if (signal?.aborted) return [];
+    retryIndex = interruptedFeed(error);
   }
 
   // Fallback: some stations only return class list on ac=detail&pg=1
@@ -796,6 +802,14 @@ export async function fetchSourceCategories(
     }
   } catch {
     // ignore fallback failure
+  }
+  if (retryIndex && generation === catalogGeneration && !signal?.aborted) {
+    try {
+      await waitForFeedRetry(signal);
+      if (generation === catalogGeneration) return sourceCategoryCache.get(key) ?? await readIndex();
+    } catch {
+      // Feeds without a usable index can still be filtered by their mixed pages.
+    }
   }
   return [];
 }
@@ -969,6 +983,13 @@ export interface FailedSourceInfo {
   id: string;
   name: string;
   error: string;
+  retryPage?: { page: number; typeId?: string; year?: string; area?: string; lang?: string };
+}
+
+export class CategoryLoadError extends Error {
+  constructor(readonly failures: FailedSourceInfo[]) {
+    super(failures[0].error);
+  }
 }
 
 export interface AggregatedCatalogResult {
@@ -1253,6 +1274,30 @@ const categoryLimits = new Map<string, { pages: number; total: number; expires: 
 // configuration changes and an explicit catalog refresh both reset this state.
 const unsupportedFilterHints = new Map<string, number>();
 
+// The native client has already tried the permitted routes. Only a connection
+// interruption merits another attempt here, never a rejected query or bad data.
+function interruptedFeed(error: unknown) {
+  if (!(error instanceof Error) || error.name === 'AbortError') return false;
+  const message = error.message;
+  return !/HTTP \d{3}|证书|业务错误|验证|禁止|无效|字段不完整/.test(message) &&
+    /TLS握手失败|连接被重置|连接被中断|连接意外断开|源连接失败，请检查网络|Failed to fetch|Load failed/.test(message);
+}
+
+function waitForFeedRetry(signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  return new Promise<void>((resolve, reject) => {
+    const abort = () => {
+      clearTimeout(timer);
+      reject(signal!.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', abort);
+      resolve();
+    }, 800);
+    signal?.addEventListener('abort', abort, { once: true });
+  });
+}
+
 export async function scanCatalogWithFilters(
   macCmsSources: VodSource[],
   criteria: CatalogFilterCriteria,
@@ -1352,23 +1397,26 @@ export async function scanCatalogWithFilters(
       updateTotal();
       return;
     }
+    const interrupted: typeof queue = [];
     let next = 0;
-    async function worker() {
-      while (next < queue.length) {
+    async function worker(jobs: typeof queue, retrying: boolean) {
+      while (next < jobs.length) {
         signal?.throwIfAborted();
-        const { pg, target } = queue[next++];
+        const { pg, target } = jobs[next++];
         if (target.limit && pg > target.limit.pages) continue;
         let result: RemoteCatalogPage;
+        const pageOptions = { page: pg, typeId: target.typeId };
+        const optional = (unsupportedFilterHints.get(hintKey) ?? 0) > Date.now() ? {} : hint;
+        let request = { ...pageOptions, ...optional };
         try {
-          const pageOptions = { page: pg, typeId: target.typeId };
-          const optional = (unsupportedFilterHints.get(hintKey) ?? 0) > Date.now() ? {} : hint;
           try {
-            result = await fetchRemoteCatalog(source, { ...pageOptions, ...optional }, signal);
+            result = await fetchRemoteCatalog(source, request, signal);
           } catch (error) {
             signal?.throwIfAborted();
             if (!Object.keys(optional).length || !(error instanceof Error) ||
                 !/业务错误|HTTP (400|403|405|422)\b/.test(error.message)) throw error;
-            result = await fetchRemoteCatalog(source, pageOptions, signal);
+            request = pageOptions;
+            result = await fetchRemoteCatalog(source, request, signal);
             if (generation === catalogGeneration && !signal?.aborted) {
               unsupportedFilterHints.set(hintKey, Date.now() + 10 * 60_000);
               if (unsupportedFilterHints.size > 256) unsupportedFilterHints.delete(unsupportedFilterHints.keys().next().value!);
@@ -1376,10 +1424,17 @@ export async function scanCatalogWithFilters(
           }
         } catch (error) {
           signal?.throwIfAborted();
+          const transient = interruptedFeed(error);
+          if (transient && !retrying) {
+            interrupted.push({ pg, target });
+            continue;
+          }
           failures.set(source.id, {
             id: source.id, name: source.name,
             error: error instanceof Error ? error.message : '分类请求失败',
+            retryPage: request,
           });
+          if (transient) return;
           continue;
         }
         signal?.throwIfAborted();
@@ -1412,7 +1467,14 @@ export async function scanCatalogWithFilters(
         }
       }
     }
-    await Promise.all(Array.from({ length: Math.min(concurrency, queue.length) }, worker));
+    await Promise.all(Array.from({ length: Math.min(concurrency, queue.length) }, () => worker(queue, false)));
+    // Keep successful pages visible. Replay only interrupted pages, one at a
+    // time per source, and stop the replay if connectivity is still down.
+    if (interrupted.length) {
+      await waitForFeedRetry(signal);
+      next = 0;
+      await worker(interrupted, true);
+    }
   }
 
   for (let round = 0; round < (options.maxRounds ?? 4); round++) {
@@ -1420,7 +1482,7 @@ export async function scanCatalogWithFilters(
     // A fast source can start sending posters while another source is still loading its index.
     await Promise.all(plans.map(async plan => readRound(await plan)));
     signal?.throwIfAborted();
-    if (!success && failures.size) throw new Error([...failures.values()][0].error);
+    if (!success && failures.size) throw new CategoryLoadError([...failures.values()]);
     cursor += stride;
     options.onProgress?.({
       scannedPages: Math.max(0, Math.min(cursor - 1, maxPageCount) - start + 1),
@@ -1849,35 +1911,19 @@ export function parseSourceImportDetailed(raw: string, address?: string): Source
         return;
       }
 
-      // Standard HTTP(S) MacCMS JSON API (TVBox type=1)
-      if (siteType === 1 && /^https?:\/\//i.test(rawApi)) {
+      if ((siteType === 0 || siteType === 1) && /^https?:\/\//i.test(rawApi)) {
+        const xml = siteType === 0 || hasXmlApiHint(rawApi);
         sources.push({
           id: `tvbox-${rawKey}-${Date.now()}-${idx}`,
           name: rawName,
           type: 'maccms',
           provider: 'tvbox',
+          ...(xml ? { format: 'xml' as const } : {}),
           url: rawApi,
           enabled: true,
           useProxy: true,
-          priority: 10 + idx,
-          description: '从 TVBox 配置导入（MacCMS JSON 采集接口）',
-        });
-        return;
-      }
-
-      // TVBox type=0 requires the original XML path, including any query parameters.
-      if (siteType === 0 && /^https?:\/\//i.test(rawApi)) {
-        sources.push({
-          id: `tvbox-${rawKey}-${Date.now()}-${idx}`,
-          name: rawName,
-          type: 'maccms',
-          provider: 'tvbox',
-          format: 'xml',
-          url: rawApi,
-          enabled: true,
-          useProxy: true,
-          priority: 20 + idx,
-          description: '从 TVBox 配置导入（MacCMS XML 采集接口）',
+          priority: (siteType === 0 ? 20 : 10) + idx,
+          description: `从 TVBox 配置导入（MacCMS ${xml ? 'XML' : 'JSON'} 采集接口）`,
         });
         return;
       }
@@ -1983,7 +2029,8 @@ export function parseSourceImportDetailed(raw: string, address?: string): Source
             : `imported-${Date.now()}-${idx}`,
         name,
         type,
-        ...(type === 'maccms' && (rawType === 'xml' || obj.format === 'xml') ? {format: 'xml' as const} : {}),
+        ...(type === 'maccms' && (rawType === 'xml' || obj.format === 'xml' || hasXmlApiHint(url))
+          ? { format: 'xml' as const } : {}),
         ...(type === 'maccms' && obj.provider === 'tvbox' ? {provider: 'tvbox' as const} : {}),
         url,
         enabled: obj.enabled !== false,

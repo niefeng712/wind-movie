@@ -14,7 +14,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { probePlayback } from '../services/mediaProbe';
-import { validBackupUrls } from '../services/feedNetwork';
+import { hasXmlApiHint, validBackupUrls } from '../services/feedNetwork';
 import { newSources, saveJsonFile } from '../services/sourceFiles';
 import { DEFAULT_GENRES } from '../data/catalog';
 import {
@@ -106,7 +106,7 @@ export function SourceManagerView({
   const isDesktopApp = useMemo(() => isTauriRuntime(), []);
 
   // In-app update check state
-  const CURRENT_VERSION = '3.3.5';
+  const CURRENT_VERSION = '3.3.6';
   const [pendingBackup, setPendingBackup] = useState<BackupPayload | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
@@ -455,7 +455,7 @@ export function SourceManagerView({
       id: `src-${Date.now()}`,
       name,
       type: isTvBoxSite || newType === 'xml' ? 'maccms' : newType,
-      ...(isXml ? { format: 'xml' } : {}),
+      ...(isXml || ((newType === 'maccms' || isTvBoxSite) && hasXmlApiHint(url)) ? { format: 'xml' } : {}),
       ...(isTvBoxSite ? { provider: 'tvbox' } : {}),
       url,
       enabled: true,

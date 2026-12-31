@@ -65,6 +65,34 @@ def check_header(page, android):
     print('PASS home navigation and header search', 'Android' if android else 'Windows')
 
 
+def check_index_retry(browser, android):
+    page = browser.new_page(viewport=dict(width=390 if android else 1366, height=850))
+    page.add_init_script(INIT + """
+        const readCatalog = window.getFeed;
+        let failIndex = true;
+        window.getFeed = address => {
+          if (new URL(address).searchParams.get('ac') === 'list' && failIndex) {
+            failIndex = false;
+            return Promise.reject(new Error('系统默认:TLS握手失败(154ms)'));
+          }
+          return readCatalog(address);
+        };
+    """ + (ANDROID if android else DESKTOP))
+    def serve(route):
+        url = urlsplit(route.request.url)
+        if url.hostname == 'wind.test' and (url.path == '/' or url.path.startswith('/assets/')):
+            return route.fulfill(path=DIST / (url.path.strip('/') or 'index.html'))
+        route.abort()
+    page.route('**/*', serve)
+    page.goto('https://wind.test')
+    page.get_by_role('button', name='片库', exact=True).first.click()
+    page.get_by_label('选择数据源').select_option(label='暴风模拟')
+    options = page.get_by_role('group', name='源站分类')
+    expect(options.get_by_role('button')).to_have_count(49)
+    page.close()
+    print('PASS recovering the category index when the detail page has no classes', android)
+
+
 def check(browser, android):
     page = browser.new_page(viewport=dict(width=390 if android else 1366, height=850))
     page.set_default_timeout(4500)
@@ -133,5 +161,6 @@ if __name__ == '__main__':
     with sync_playwright() as pw:
         chrome = pw.chromium.launch(channel='chrome', headless=True)
         for mobile in (False, True):
+            check_index_retry(chrome, mobile)
             check(chrome, mobile)
         chrome.close()

@@ -157,6 +157,13 @@ def exercise(browser, platform):
     page.get_by_text('new.invalid', exact=True).wait_for()
     added = page.evaluate('JSON.parse(localStorage.wind_movie_sources_v1).at(-1)')
     assert added['url'] == single and added['enabled'] and added['type'] == 'maccms'
+    click('添加数据源')
+    page.get_by_role('combobox', name='源类型').select_option(label='苹果 CMS v10 JSON 接口')
+    page.get_by_label('源名称', exact=True).fill('自动识别')
+    page.get_by_label('接口地址 (URL)').fill('https://auto.invalid/api.php/provide/vod/at/xml/?key=test')
+    click('保存数据源')
+    page.get_by_text('自动识别', exact=True).wait_for()
+    assert page.evaluate('JSON.parse(localStorage.wind_movie_sources_v1).at(-1).format') == 'xml'
     assert not errors, errors
     print(platform, 'XML round-trip, TVBox JSON/XML sites and subscription import passed')
     page.close()

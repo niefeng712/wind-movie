@@ -115,6 +115,66 @@ def check(browser,android=False):
     print('Android' if android else 'Desktop', 'PASS aggregate filters, all channels, combinations, sorting, previews, 80/80/9 overflow and restored queries')
     page.close()
 
+def check_category_recovery(browser, android=False):
+    fixture = INIT + """
+    const originalFeed = window.getFeed;
+    window.interrupted = false;
+    window.getFeed = async address => {
+      const url = new URL(address);
+      if (url.pathname === '/1' && url.searchParams.get('t') === '2' && !window.interrupted) {
+        window.interrupted = true;
+        if (window.Capacitor) throw new TypeError('Failed to fetch');
+        throw new Error('系统默认:TLS握手失败(123ms)；系统TLS默认:连接意外断开(EOF)(60ms)；兼容TLS IPv4直连:超时(6002ms)；系统TLS直连:连接被重置(267ms)');
+      }
+      return originalFeed(address);
+    };
+    """
+    page = open_catalog(browser, fixture, android)
+    page_names(page)
+    page.get_by_role('group', name='频道').get_by_role('button', name='剧集', exact=True).click()
+    page.wait_for_function('window.interrupted')
+    page.wait_for_function(FINISHED)
+    expect(page.get_by_text('部分分类加载失败', exact=False)).to_have_count(0)
+    seen = page_names(page)
+    for count in (80, 9):
+        page.get_by_role('button', name='下一页', exact=True).click()
+        seen |= page_names(page, count, seen)
+    assert len(seen) == 169
+    print('Android' if android else 'Desktop', 'PASS category retry keeps all 169 results across pages')
+    page.close()
+
+def check_failed_filter(browser, android=False):
+    fixture = INIT + """
+    const origin = window.getFeed;
+    window.recheck = [];
+    window.recovered = false;
+    window.getFeed = async address => {
+      const u = new URL(address), q = u.searchParams;
+      if (u.pathname === '/1') {
+        if (window.recovered) recheck.push([q.get('t'), q.get('area'), q.get('pg')]);
+        else if (q.has('area') && q.has('t')) throw new Error('系统默认:连接被重置(280ms)');
+      }
+      return origin(address);
+    };
+    """
+    page = open_catalog(browser, fixture, android)
+    page_names(page)
+    page.get_by_role('group', name='频道').get_by_role('button', name='剧集', exact=True).click()
+    page.wait_for_function(FINISHED)
+    page.get_by_role('group', name='地区').get_by_role('button', name='中国大陆', exact=True).click()
+    warning = page.get_by_text('部分分类加载失败', exact=False)
+    expect(warning).to_be_visible()
+    page_names(page)
+    page.evaluate("window.recovered=true;document.dispatchEvent(new Event('visibilitychange'))")
+    page.wait_for_function('recheck.length > 0')
+    assert page.evaluate('recheck[0]') == ['2', '大陆', '1'], 'Recovery must check the failed category and filter'
+    expect(warning).to_have_count(0)
+    first = page_names(page)
+    page.get_by_role('button', name='下一页', exact=True).click()
+    page_names(page, 80, first)
+    print('Android' if android else 'Desktop', 'PASS failed filter recovers without a homepage probe')
+    page.close()
+
 def check_edges(browser):
     fixtures=[('年份',f'{decade}年代','q.get(\'year\')||2026',str(1905+decade)) for decade in (90,80,70,60)]
     fixtures += [('地区','其他',"q.get('area')||'大陆'","'巴西'"),
@@ -217,6 +277,8 @@ def check_sparse_pages(browser):
 if __name__=='__main__':
     with sync_playwright() as pw:
         browser=pw.chromium.launch(channel='chrome',headless=True)
+        check_category_recovery(browser);check_category_recovery(browser,android=True)
+        check_failed_filter(browser);check_failed_filter(browser,android=True)
         check_small_upstream_pages(browser);check_small_upstream_pages(browser,android=True)
         check_sparse_pages(browser)
         check(browser);check(browser,android=True);check_edges(browser);check_year246(browser);browser.close()
