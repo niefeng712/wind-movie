@@ -777,7 +777,7 @@ export function SourceManagerView({
         <div className="mt-5 rounded-2xl border border-hairline bg-surface p-5">
           <p className="text-sm font-semibold text-ink">批量导入源</p>
           <p className="mt-1 text-xs text-ink-muted">
-            支持本应用导出的 JSON 源文件、源数组、TVBox JSON 订阅和 XML 源列表。自动跳过重复地址，保留已有源和观看记录。JAR/Spider 规则会停用或跳过。
+            支持本应用导出的 JSON 源文件、源数组、TVBox 订阅和 XML 源列表。也可从链接导入单个 MacCMS JSON 或 XML 接口。自动跳过重复地址，保留已有源和观看记录。JAR/Spider 规则会停用或跳过。
           </p>
 
           <button type="button" onClick={() => sourceFileRef.current?.click()}
@@ -798,7 +798,7 @@ export function SourceManagerView({
               type="url"
               value={importUrl}
               onChange={(e) => setImportUrl(e.target.value)}
-              placeholder="输入 TVBox、JSON 或 XML 订阅链接"
+              placeholder="输入 TVBox 订阅或 MacCMS JSON / XML 接口链接"
               className="flex-1 rounded-lg border border-hairline bg-canvas px-3 py-2 font-mono text-xs text-ink focus:border-accent focus:outline-none"
             />
             <button

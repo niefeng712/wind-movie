@@ -1,4 +1,4 @@
-import { catalogOnlyFeed, networkKey as sourceNetworkKey, readSharedFeed, resetFeedNetwork, validBackupUrls } from './feedNetwork';
+import { catalogOnlyFeed, inspectFeed, networkKey as sourceNetworkKey, readSharedFeed, resetFeedNetwork, validBackupUrls } from './feedNetwork';
 import { isHlsMedia } from './playback';
 import { BUILTIN_SOURCE_ID, CURATED_CATALOG } from '../data/catalog';
 import { xmlSourceList } from './xmlFeed';
@@ -1929,7 +1929,7 @@ export function parseSourceImportDetailed(raw: string, address?: string): Source
   }
 
   // Format 2: wind-movie array or { sources: [...] }
-  const list = Array.isArray(parsed)
+  let list = Array.isArray(parsed)
     ? parsed
     : typeof parsed === 'object' &&
       parsed &&
@@ -1937,6 +1937,16 @@ export function parseSourceImportDetailed(raw: string, address?: string): Source
       ? (parsed as { sources: unknown[] }).sources
       : null;
 
+  // Like XML RSS, a single catalog needs its original URL to load future pages.
+  // Never interpret the individual films as source definitions.
+  if (!list && parsed && typeof parsed === 'object' && ('list' in parsed || 'class' in parsed)) {
+    if (!address) throw new Error('这是 JSON 片单，请用接口地址添加数据源');
+    const query = new URLSearchParams('ac=list');
+    if (inspectFeed(raw, query) !== 'valid' && inspectFeed(raw, new URLSearchParams()) !== 'valid') {
+      throw new Error('未找到有效的 MacCMS 分类或影片');
+    }
+    list = [{ name: new URL(address).hostname, url: address }];
+  }
   if (!list) {
     throw new Error('无法识别的 JSON 格式：请粘贴源数组、{ "sources": [...] } 或 TVBox { "sites": [...] } 配置');
   }

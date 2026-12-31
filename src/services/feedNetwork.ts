@@ -83,7 +83,7 @@ function candidates(source: VodSource, target: string) {
   return urls;
 }
 
-function inspect(text: string, query: URLSearchParams): 'valid' | 'empty' {
+export function inspectFeed(text: string, query: URLSearchParams): 'valid' | 'empty' {
   let data;
   try { data = JSON.parse(text.replace(/^\uFEFF/, '').trim()); }
   catch { throw new Error('接口未返回有效 JSON'); }
@@ -158,7 +158,7 @@ function race(source: VodSource, target: string, signal: AbortSignal, read: Read
           throw new Error('接口禁止关键词搜索');
         }
         const text = xml ? JSON.stringify(parseXmlCatalog(raw)) : raw;
-        if (inspect(text, query) === 'valid') {
+        if (inspectFeed(text, query) === 'valid') {
           if (preferred.size >= 256) preferred.clear();
           preferred.set(key, idx);
           finish({ text, endpoint, xml });

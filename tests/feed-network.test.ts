@@ -8,6 +8,18 @@ const feed = {id:'s', name:'demo', type:'maccms' as const, url:'https://a.invali
 const url = feed.url + '?ac=detail&pg=1';
 const good = JSON.stringify({code:1,list:[{vod_id:7,vod_name:'demo'}]});
 
+test('JSON 片单只从接口链接导入，不接受错误、空片单或无关列表', () => {
+  const address = 'https://new.invalid/api?key=example';
+  assert.throws(() => parseSourceImportDetailed(good), /接口地址/);
+  for (const body of ['{"code":403,"list":[]}', '{"list":[]}', '{"list":[{"name":"example","url":"https://example.invalid/"}]}']) {
+    assert.throws(() => parseSourceImportDetailed(body, address));
+  }
+  const imported = parseSourceImportDetailed(good, address).sources;
+  assert.equal(imported.length, 1);
+  assert.equal(imported[0].url, address);
+  assert.equal(imported[0].type, 'maccms');
+});
+
 test('导入新源后自动测速可切换到自带的 HTTPS 备用，不转发主站的密钥', async t => {
   const original = { name: 'new', url: 'https://new.invalid/api?key=private',
     backupUrls: ['https://backup.invalid/vod?key=second'] };

@@ -138,6 +138,25 @@ def exercise(browser, platform):
     assert page.get_by_text('重复站点', exact=True).count() == 0
     assert page.get_by_text('TVBox XML', exact=True).count() == 3
     assert page.get_by_text('TVBox JSON', exact=True).count() == 2
+    # A link to a single MacCMS JSON catalog is also a valid import, like XML RSS.
+    single = 'https://new.invalid/api.php/provide/vod/?key=example'
+    catalog = json.dumps({'code': 1, 'class': [{'type_id': 17, 'type_name': '国产剧'}],
+                          'list': [{'vod_id': 42, 'vod_name': '样片'}]})
+    if platform == 'desktop':
+        page.evaluate('''([url, data]) => {
+          const orig = __TAURI_INTERNALS__.invoke;
+          __TAURI_INTERNALS__.invoke = (cmd, args) => args?.url === url ? Promise.resolve(data) : orig(cmd, args);
+        }''', [single, catalog])
+    else:
+        page.route('**/api/proxy/config?*' if platform == 'web' else 'https://new.invalid/**',
+                   lambda route: route.fulfill(body=catalog, content_type='application/json',
+                                               headers={'Access-Control-Allow-Origin': '*'}))
+    click('批量导入源')
+    page.get_by_placeholder('输入 TVBox', exact=False).fill(single)
+    click('从链接导入')
+    page.get_by_text('new.invalid', exact=True).wait_for()
+    added = page.evaluate('JSON.parse(localStorage.wind_movie_sources_v1).at(-1)')
+    assert added['url'] == single and added['enabled'] and added['type'] == 'maccms'
     assert not errors, errors
     print(platform, 'XML round-trip, TVBox JSON/XML sites and subscription import passed')
     page.close()
