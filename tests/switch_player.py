@@ -30,9 +30,11 @@ window.__TAURI_INTERNALS__ = { invoke: async (cmd, args) => {
     labels[0] = '20221101期';
     if (i === 0) labels[357] = '20261224';
     if (i === 1) labels[209] = '20261224期';
+    const entries = labels.map((s, j) => s+'$https://wind.test/'+i+'/'+j+'/test.m3u8');
+    // Some feeds repeat an identical date/URL pair in a single line.
+    if (i === 1) entries.push(entries[209]);
     list.push({vod_id:10+i, vod_name:'美凤有约', vod_year:2004, type_name:'综艺',
-      vod_play_from:'线路', vod_play_url:i === 4 ? '' :
-        labels.map((s, j) => s+'$https://wind.test/'+i+'/'+j+'/test.m3u8').join('#')});
+      vod_play_from:'线路', vod_play_url:i === 4 ? '' : entries.join('#')});
   }
   return JSON.stringify({code:1,list,total:list.length,pagecount:1});
 }};
@@ -127,6 +129,7 @@ async def exercise(browser, folder, mobile):
     print('Adjacent segment start gap (ms)', round((requests[1][1] - requests[0][1]) * 1000))
     await panel.get_by_text('非凡', exact=True).click()
     await page.get_by_text('20261224期 · 非凡 · 线路', exact=True).wait_for()
+    await panel.locator('button:enabled').filter(has_text='暴风').wait_for()
     await page.wait_for_function("document.querySelector('video')?.currentTime > 6", timeout=5000)
     assert '/1/209/test.m3u8' in playlists and '/1/0/test.m3u8' not in playlists, playlists
     assert await page.evaluate('window.discoveryCount === 0')

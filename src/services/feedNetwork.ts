@@ -84,10 +84,16 @@ function candidates(source: VodSource, target: string) {
 }
 
 function inspect(text: string, query: URLSearchParams): 'valid' | 'empty' {
+  const payload = text.trim();
+  // Some feeds answer wd with a short HTTP 200 text message instead of JSON.
+  // Never infer a permanent search restriction from arbitrary invalid data.
+  const unsupported = /^(?:暂时?|当前)?不支持(?:关键词|关键字)?搜索[。！!]?$/;
+  if (query.has('wd') && unsupported.test(payload)) throw new Error('接口禁止关键词搜索');
   let data;
-  try { data = JSON.parse(text.replace(/^\uFEFF/, '').trim()); }
+  try { data = JSON.parse(payload); }
   catch { throw new Error('接口未返回有效 JSON'); }
-  if (query.has('wd') && /forbids keyword search|禁止.{0,8}搜索|搜索.{0,8}(?:禁用|关闭)/i.test(data?.msg)) {
+  if (query.has('wd') && (unsupported.test(data?.msg) ||
+      /forbids keyword search|禁止.{0,8}搜索|搜索.{0,8}(?:禁用|关闭)/i.test(data?.msg))) {
     throw new Error('接口禁止关键词搜索');
   }
   if (query.has('wd') && Number(data?.code) === 403) throw new Error('关键词请求暂时受限');

@@ -1653,13 +1653,21 @@ function conflictingYear(a: MediaItem, b: MediaItem) {
   return a.year > 0 && b.year > 0 && a.year !== b.year;
 }
 
+// Keep the season as part of the identity, even when a feed can only find
+// the show by its shorter name. Don't change catalog grouping or display.
+const seasonSuffix = /第([一二三四五六七八九十]|0?[1-9]|10)季$/;
+function switchTitle(title: string) {
+  return normalizeMediaTitle(title).replace(seasonSuffix, (_, label: string) =>
+    `第${Number(label) || '一二三四五六七八九十'.indexOf(label) + 1}季`);
+}
+
 function pickBestTitleMatch(
   candidates: MediaItem[],
   targetItem: MediaItem,
   targetNorm: string
 ): MediaItem | null {
   return candidates
-    .filter(c => targetNorm && normalizeMediaTitle(c.title) === targetNorm && !conflictingYear(targetItem, c))
+    .filter(c => targetNorm && switchTitle(c.title) === targetNorm && !conflictingYear(targetItem, c))
     .sort((a, b) => score(b) - score(a))[0] ?? null;
 
   function score(c: MediaItem) {
@@ -1677,11 +1685,17 @@ export interface SourceLookup {
 
 async function lookupSource(src: VodSource, current: MediaItem, signal?: AbortSignal): Promise<SourceLookup> {
   const start = performance.now();
-  const target = normalizeMediaTitle(current.title);
+  const target = switchTitle(current.title);
   const sourceId = src.id;
-  const found = await keywordSearch(src, extractSearchTitle(current.title), signal, true);
+  const title = extractSearchTitle(current.title);
+  let found = await keywordSearch(src, title, signal, true);
+  const stem = title.replace(seasonSuffix, '').trim();
+  if (found && stem !== title && stem.length >= 2 && !found.some(item => switchTitle(item.title) === target)) {
+    signal?.throwIfAborted();
+    found = await keywordSearch(src, stem, signal, true);
+  }
   const candidates = found ?? await matchCatalog(src, item =>
-    normalizeMediaTitle(item.title) === target && !conflictingYear(current, item), current, signal);
+    switchTitle(item.title) === target && !conflictingYear(current, item), current, signal);
 
   let best = pickBestTitleMatch(candidates, current, target);
   if (!best) return { sourceId, message: found === undefined ? '片单内未找到' : '未搜到同名影片' };
@@ -1690,7 +1704,7 @@ async function lookupSource(src: VodSource, current: MediaItem, signal?: AbortSi
     if (/^\d+$/.test(ids)) {
       const data = await fetchJsonViaSource(src, buildVodApiUrl(src.url, { ac: detailAction(src), ids }), signal);
       const raw = data.list?.find(row => String(row.vod_id) === ids);
-      if (raw && normalizeMediaTitle(raw.vod_name || '') === target) {
+      if (raw && switchTitle(raw.vod_name || '') === target) {
         const detail = mapMacCmsItem(raw, src);
         if (conflictingYear(current, detail) || conflictingYear(best, detail)) return { sourceId, message: '年份不符' };
         best = { ...detail, year: detail.year || best.year };

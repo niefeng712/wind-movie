@@ -78,7 +78,7 @@ export function mediaDiagnostic(status: number, fragment: boolean, details: unkn
 export interface SwitchLineCandidate {
     id: string;
     format: string;
-    episodes: { id: string; name: string; generatedName?: boolean }[];
+    episodes: { id: string; name: string; url?: string; generatedName?: boolean }[];
 }
 
 export interface EpisodeSelection {
@@ -115,7 +115,12 @@ export function resolveSwitchSourceEpisode(
     if (!key) return;
     for (const line of lines) {
         const matches = line.episodes.filter(ep => !ep.generatedName && episodeKey(ep.name) === key);
-        if (matches.length === 1) return { lineId: line.id, episodeId: matches[0].id };
+        const first = matches[0];
+        // Repeated feed rows are safe only when the literal label and the
+        // entire playback URL agree. Keep distinct editions/URLs ambiguous.
+        if (matches.length === 1 || (first?.url && matches.every(ep => ep.name === first.name && ep.url === first.url))) {
+            return { lineId: line.id, episodeId: first.id };
+        }
     }
 }
 
