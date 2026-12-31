@@ -6,6 +6,56 @@ export function formatTransferSpeed(bytesPerSecond: number) {
     : `${Math.max(1, Math.round(bytesPerSecond / 1024))} KB/s`;
 }
 
+export type SpeedSample = { id: string; url: string; hls: boolean };
+
+// The desktop relay serves probes and playback from one origin, where the
+// browser allows about six connections. Keep the rest free for video.
+export function createSpeedSampler(report: (id: string, reading: SpeedReading) => void,
+  probe = (url: string, signal: AbortSignal, hls: boolean) => probeMediaSpeed(url, signal, fetch, hls),
+  limit = 3) {
+  const controller = new AbortController();
+  const entries = new Map<string, { ids: Set<string>; reading: SpeedReading }>();
+  const queue: SpeedSample[] = [];
+  let running = 0;
+  function drain() {
+    while (running < limit && queue.length && !controller.signal.aborted) {
+      const { url, hls } = queue.shift()!;
+      running++;
+      void probe(url, controller.signal, hls).then(
+        (bytesPerSecond): SpeedReading => ({ state: 'ready', bytesPerSecond, sampledAt: Date.now(), sample: true }),
+        (): SpeedReading => ({ state: 'unavailable' }),
+      ).then(reading => {
+        running--;
+        if (controller.signal.aborted) return;
+        const entry = entries.get(url)!;
+        entry.reading = reading;
+        for (const id of entry.ids) report(id, reading);
+        drain();
+      });
+    }
+  }
+  return {
+    // Repeated calls are expected. Each address is sampled once.
+    add(samples: SpeedSample[]) {
+      if (controller.signal.aborted) return;
+      for (const sample of samples) {
+        let entry = entries.get(sample.url);
+        if (!entry) {
+          entry = { ids: new Set(), reading: { state: 'measuring' } };
+          entries.set(sample.url, entry);
+          queue.push(sample);
+        }
+        if (!entry.ids.has(sample.id)) {
+          entry.ids.add(sample.id);
+          report(sample.id, entry.reading);
+        }
+      }
+      drain();
+    },
+    stop: () => controller.abort(),
+  };
+}
+
 // Measure video bytes, never the catalog API. Limit both time and traffic, and
 // cancel the body even when the origin ignores Range.
 export async function probeMediaSpeed(raw: string, signal: AbortSignal, request: typeof fetch = fetch,

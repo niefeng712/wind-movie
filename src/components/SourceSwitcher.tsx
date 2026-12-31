@@ -107,10 +107,10 @@ export function SourceSwitcher({ state, onSelect, sidebar = false, speeds }: {
                   'border-hairline text-ink-muted')}>
             <span className="truncate" title={name}>{name}</span>
             {label && <span className="shrink-0 text-[11px] opacity-80">{label}</span>}
-            {speeds && <span className="shrink-0 text-[11px] opacity-80" title="实测视频下载速度；备用源为有限分片采样，受当前网络和缓存影响">
+            {speeds && <span className="shrink-0 text-[11px] opacity-80" title="实测视频下载速度；备用源为有限分片采样，受当前网络、缓存和正在播放的占用影响">
               {speeds[sourceId]?.state === 'ready'
                 ? `${(speeds[sourceId] as Extract<SpeedReading, { state: 'ready' }>).sample ? '采样 ' : ''}${formatTransferSpeed((speeds[sourceId] as Extract<SpeedReading, { state: 'ready' }>).bytesPerSecond)}`
-                : speeds[sourceId]?.state === 'measuring' ? '测速中' : speeds[sourceId]?.state === 'unavailable' ? '暂无法测速' : current ? '等待视频数据' : '等待空闲测速'}
+                : speeds[sourceId]?.state === 'measuring' ? '测速中' : speeds[sourceId]?.state === 'unavailable' ? '暂无法测速' : current ? '等待视频数据' : '测速中'}
             </span>}
           </button>
         ))}

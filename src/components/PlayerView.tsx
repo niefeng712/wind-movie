@@ -6,7 +6,7 @@ import { supportsDlna } from '../services/dlna';
 import { SourceSwitcher, useSourceChoices } from './SourceSwitcher';
 import { resolveSwitchSourceEpisode, type EpisodeSelection, type PlaybackHandoff, bufferedAhead, refillTarget,
   clientMediaUrl, isRegionBlocked, mediaDiagnostic, preferNativeHls, isHlsMedia, createProgressWatch } from '../services/playback';
-import { probeMediaSpeed, type SpeedReading } from '../services/sourceSpeed';
+import { createSpeedSampler, type SpeedReading } from '../services/sourceSpeed';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -366,7 +366,7 @@ export function PlayerView({
   };
 
   const [speeds, setSpeeds] = useState<Record<string, SpeedReading>>({});
-  const measured = useRef(new Map<string, SpeedReading>());
+  const sampler = useRef<ReturnType<typeof createSpeedSampler>>(undefined);
   const sampleRequests = JSON.stringify(sourceChoices.choices.flatMap(choice => {
     if (choice.current) {
       const native = !isDesktopApp && preferNativeHls(packagedApp, videoRef.current?.canPlayType('application/vnd.apple.mpegurl') ?? '');
@@ -380,37 +380,16 @@ export function PlayerView({
     const url = isDesktopApp ? clientMediaUrl(episode.url, hls, localMediaProxyBase, mode) : episode.url;
     return url ? [{ id: choice.sourceId, url, hls }] : [];
   }));
-  const canMeasure = !casting && !isBuffering && bufferedEnd - currentTime >= 10;
+  // Sample right away, even during playback: a rough number beats no number.
+  // Casting and buffering do not postpone it.
   useEffect(() => {
-    if (!canMeasure) return;
-    const controller = new AbortController();
-    const requests = JSON.parse(sampleRequests) as { id: string; url: string; hls: boolean }[];
-    void (async () => {
-      // One bounded sample at a time, and only while playback has spare buffer.
-      for (const sample of requests) {
-        if (controller.signal.aborted) break;
-        const cached = measured.current.get(sample.url);
-        if (cached) { setSpeeds(old => ({ ...old, [sample.id]: cached })); continue; }
-        setSpeeds(old => ({ ...old, [sample.id]: { state: 'measuring' } }));
-        try {
-          const bytesPerSecond = await probeMediaSpeed(sample.url, controller.signal, fetch, sample.hls);
-          const reading: SpeedReading = { state: 'ready', bytesPerSecond, sampledAt: Date.now(), sample: true };
-          if (!controller.signal.aborted) {
-            measured.current.set(sample.url, reading);
-            setSpeeds(old => ({ ...old, [sample.id]: reading }));
-          }
-        } catch {
-          if (!controller.signal.aborted) {
-            const reading: SpeedReading = { state: 'unavailable' };
-            measured.current.set(sample.url, reading);
-            setSpeeds(old => ({ ...old, [sample.id]: reading }));
-          }
-        }
-      }
-    })();
-    return () => controller.abort();
-  }, [sampleRequests, canMeasure]);
-  useEffect(() => { setSpeeds({}); measured.current.clear(); }, [refreshKey, networkEpoch]);
+    setSpeeds({});
+    const run = createSpeedSampler((id, reading) => setSpeeds(old => ({ ...old, [id]: reading })));
+    sampler.current = run;
+    return () => run.stop();
+  }, [refreshKey, networkEpoch]);
+  // Alternatives arrive one by one. Adding them must not restart running probes.
+  useEffect(() => { sampler.current?.add(JSON.parse(sampleRequests)); }, [sampleRequests, refreshKey, networkEpoch]);
 
   useEffect(() => {
     const stalled = createProgressWatch();
