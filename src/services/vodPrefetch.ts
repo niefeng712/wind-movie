@@ -66,8 +66,17 @@ export function createVodPrefetch(player: () => Hls | null) {
       const started = performance.now();
       const success: Callbacks['onSuccess'] = (...args) => {
         if (main && !this.cancelled) {
-          if (recovery) recovery--;
-          else if (performance.now() - started > Math.max(800, context.frag.duration * 650)) onStall();
+          const { loaded, loading } = args[1];
+          const waited = performance.now() - started;
+          // A claimed prefetch can have spent most of its time in flight
+          // before load(). Don't double the lookahead on a trickling link.
+          const elapsed = Math.max(waited, loading ? loading.end - loading.start : 0);
+          if (elapsed > Math.max(6000, context.frag.duration * 1000) &&
+              loaded > 0 && loaded * 1000 < 100 * 1024 * elapsed) {
+            boost = 0;
+            recovery = 2; // reuse already requested fragments; pause new speculative work
+          } else if (recovery) recovery--;
+          else if (waited > Math.max(800, context.frag.duration * 650)) onStall();
         }
         callbacks.onSuccess(...args);
       };

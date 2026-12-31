@@ -919,11 +919,11 @@ mod media_tests {
         source.join().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut player = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (mut stream, _) = listener.accept().unwrap();
+        let (stream, _) = listener.accept().unwrap();
         // Exaggerate the cost of a blocking peek even on high-resolution timers.
         stream.set_read_timeout(Some(Duration::from_millis(40))).unwrap();
         let started = std::time::Instant::now();
-        let count = tauri::async_runtime::block_on(forward_media_stream(&mut stream, response)).unwrap();
+        let count = tauri::async_runtime::block_on(forward_media_stream(&stream, response)).unwrap();
         drop(stream);
         let mut body = String::new();
         player.read_to_string(&mut body).unwrap();
@@ -1447,6 +1447,8 @@ where
     }
 }
 
+const SEGMENT_ROUTE_BUDGET: Duration = Duration::from_secs(14);
+
 // A route hint belongs to one playlist tree, never to a global host cache.
 async fn fetch_with_fallback<F>(
     route: MediaRoute,
@@ -1464,7 +1466,7 @@ where
         };
     }
     let preferred = if route == MediaRoute::Direct { MediaRoute::Direct } else { MediaRoute::System };
-    let budget = Duration::from_secs(if playlist { 10 } else { 14 });
+    let budget = if playlist { Duration::from_secs(10) } else { SEGMENT_ROUTE_BUDGET };
     let stagger = Duration::from_millis(if playlist { 1500 } else { 2000 });
     fetch_raced(preferred, playlist, progress, stagger, budget, get).await
 }
@@ -1556,7 +1558,8 @@ async fn fetch_media(
     let recovery = route != MediaRoute::Default && network.recovery.lock()
         .is_ok_and(|s| s.active(&request.recovery_key(), std::time::Instant::now()));
     let progress = &AtomicBool::new(false);
-    let mut result = fetch_with_fallback(route, playlist, progress, |direct| async move {
+    let deadline = tokio::time::Instant::now() + SEGMENT_ROUTE_BUDGET;
+    let get = |direct: bool, recovery: bool| async move {
         let pool = match (direct, recovery) {
             (true, true) => &network.direct_ipv4,
             (true, false) => &network.direct_media,
@@ -1571,10 +1574,25 @@ async fn fetch_media(
         let response = send_media_get(&client, request.target, range_header, auto_playlist, progress).await;
         if response.is_err() { pool.invalidate(); }
         response
-    }).await;
+    };
+    let mut result = fetch_with_fallback(route, playlist, progress, |direct| get(direct, recovery)).await;
     if let Ok((response, _)) = &mut result { response.used_recovery = recovery; }
     let status = result.as_ref().ok().map(|(response, _)| response.status_code);
     if should_recover_transport(status) { request.failed(recovery); }
+    // Both normal routes disconnected before we sent headers. Try the existing
+    // compatibility client once within the original first-byte budget, rather
+    // than making the player receive a local 502 to activate recovery.
+    // Neither HTTP responses nor range probes, keys or playlists enter here.
+    if result.is_err() && request.segment && range_header.is_none() && !recovery
+        && deadline.saturating_duration_since(tokio::time::Instant::now()) >= Duration::from_secs(1)
+    {
+        if let Ok(Ok(mut response)) = tokio::time::timeout_at(deadline, get(true, true)).await {
+            if valid_segment(response.status_code, &response.body) {
+                response.used_recovery = true;
+                return Ok((response, MediaRoute::Direct));
+            }
+        }
+    }
     result
 }
 
@@ -1660,7 +1678,7 @@ async fn player_disconnected(stream: &TcpStream) {
     }
 }
 
-async fn forward_media_stream(stream: &mut TcpStream, mut response: MediaUpstreamResponse) -> Result<u64, String> {
+async fn forward_media_stream(mut stream: &TcpStream, mut response: MediaUpstreamResponse) -> Result<u64, String> {
     let mut upstream = response.remaining.take().ok_or("没有媒体流")?;
     let mut header = format!(
         "HTTP/1.1 {} {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: Range, Content-Type\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, X-Wind-Origin\r\nX-Wind-Origin: upstream\r\nAccept-Ranges: bytes\r\nContent-Type: {}\r\nConnection: close\r\n",
@@ -1671,7 +1689,7 @@ async fn forward_media_stream(stream: &mut TcpStream, mut response: MediaUpstrea
     if let Some(range) = response.content_range { header.push_str(&format!("Content-Range: {range}\r\n")); }
     header.push_str("\r\n");
     stream.write_all(header.as_bytes()).map_err(|_| "播放器已关闭")?;
-    let write = |socket: &mut TcpStream, data: &[u8]| -> Result<(), String> {
+    let write = |mut socket: &TcpStream, data: &[u8]| -> Result<(), String> {
         if data.is_empty() { return Ok(()); }
         if chunked { write!(socket, "{:x}\r\n", data.len()).map_err(|_| "播放器已关闭")?; }
         socket.write_all(data).map_err(|_| "播放器已关闭")?;
@@ -1680,9 +1698,13 @@ async fn forward_media_stream(stream: &mut TcpStream, mut response: MediaUpstrea
     };
     write(stream, &response.body)?;
     let mut total = response.body.len() as u64;
+    // Keep the disconnect timer alive across reads. Restarting it per chunk
+    // repeats a blocking peek (often a whole Windows timer tick) on hot streams.
+    let disconnected = player_disconnected(stream);
+    tokio::pin!(disconnected);
     loop {
         let next = tokio::select! {
-            _ = player_disconnected(stream) => return Err("播放器已关闭".into()),
+            _ = &mut disconnected => return Err("播放器已关闭".into()),
             result = tokio::time::timeout(Duration::from_secs(12), upstream.chunk()) => {
                 result.map_err(|_| "分片传输停滞".to_string())?.map_err(media_request_error)?
             },
@@ -1802,7 +1824,7 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
                 let first_byte_ms = started.elapsed().as_millis();
                 let used_recovery = res.used_recovery;
                 let learn = request.segment && range_header.is_none() && res.status_code == 200;
-                match tauri::async_runtime::block_on(forward_media_stream(&mut stream, res)) {
+                match tauri::async_runtime::block_on(forward_media_stream(&stream, res)) {
                     Ok(bytes) => {
                         if learn {
                             let next = if is_slow_segment(bytes, started.elapsed()) { route.other() } else { route };
