@@ -226,7 +226,7 @@ export function DetailModal({
               <div className="border-t border-hairline px-6 py-5 sm:px-8">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <h3 className="text-sm font-semibold text-ink">选择线路与剧集</h3>
-                  <div className="flex flex-wrap items-center max-w-full flex-wrap gap-1 rounded-lg border border-hairline bg-canvas p-1">
+                  <div className="flex max-w-full flex-wrap items-center gap-1 rounded-lg border border-hairline bg-canvas p-1">
                     {item.lines.map((line) => (
                       <button
                         key={line.id}

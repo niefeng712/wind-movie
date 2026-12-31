@@ -177,7 +177,7 @@ export function LibraryView({
 
   return (
     <div className="mx-auto max-w-[1440px] px-5 py-8 sm:px-8">
-      <div className="flex flex-col justify-between gap-4 border-b border-hairline pb-6 sm:flex-row sm:items-end">
+      <div className="flex flex-col justify-between gap-4 border-b border-hairline pb-6 @[640px]:flex-row @[640px]:items-end">
         <div>
           <h1 className="font-display text-3xl font-bold tracking-tight text-ink">历史</h1>
           <p className="mt-1 text-sm text-ink-muted tabular-nums">
@@ -189,7 +189,7 @@ export function LibraryView({
           <button
             type="button"
             onClick={onClearHistory}
-            className="inline-flex cursor-pointer items-center gap-1.5 self-start rounded-lg border border-hairline bg-surface px-3.5 py-2 text-xs font-medium text-ink-muted transition-colors hover:text-ink sm:self-auto"
+            className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 self-start rounded-lg border border-hairline bg-surface px-3.5 py-2 text-xs font-medium text-ink-muted transition-colors hover:text-ink @[640px]:self-auto"
           >
             <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
             <span>清空历史</span>

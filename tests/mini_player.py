@@ -165,7 +165,9 @@ def exercise(browser, size, folder):
         }""", arg=saved)
         page.get_by_role('region',name='播放器区域').get_by_text('从右侧选择影片开始播放',exact=True).wait_for()
     # Two independent history actions, with a saved position on the second episode.
-    page.evaluate("""() => {
+    # Restore the fixture on reload so a write from the first episode cannot
+    # race the independent second-episode resume check on a slower runner.
+    page.add_init_script("""{
       const line = {id:'saved',name:'线路',format:'hls',episodes:[
         {id:'first',name:'第1集',url:'https://wind.test/first/test.m3u8'},
         {id:'second',name:'第2集',url:'https://wind.test/second/test.m3u8'}]};
