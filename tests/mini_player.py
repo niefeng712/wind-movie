@@ -164,7 +164,47 @@ def exercise(browser, size, folder):
           return p && Math.abs(p.getBoundingClientRect().width-innerWidth*ratio)<2;
         }""", arg=saved)
         page.get_by_role('region',name='播放器区域').get_by_text('从右侧选择影片开始播放',exact=True).wait_for()
-    print("OK", size)
+    # Two independent history actions, with a saved position on the second episode.
+    page.evaluate("""() => {
+      const line = {id:'saved',name:'线路',format:'hls',episodes:[
+        {id:'first',name:'第1集',url:'https://wind.test/first/test.m3u8'},
+        {id:'second',name:'第2集',url:'https://wind.test/second/test.m3u8'}]};
+      const film = {id:'local::8',title:'历史影片',sourceId:'local',sourceName:'Local',
+        year:2026,category:'剧集',actors:[],tags:[],isRemote:true,lines:[line]};
+      localStorage.wind_movie_history_v1 = JSON.stringify([{
+        mediaId:film.id,title:film.title,sourceId:film.sourceId,mediaSnapshot:film,
+        lineId:line.id,lineName:line.name,episodeId:'second',episodeName:'第2集',
+        currentTime:16,duration:40,updatedAt:Date.now()}]);
+    }""")
+    page.reload()
+    page.get_by_role('button', name='历史', exact=True).first.click()
+    page.get_by_role('button', name='继续播放', exact=True).wait_for()
+    page.get_by_text('历史影片', exact=True).click()
+    history_detail = page.get_by_role('dialog', name='历史影片 详情')
+    assert history_detail.is_visible(), 'Clicking the history title must open details'
+    assert video.count() == 0
+    history_detail.get_by_role('region', name='片源切换').wait_for()
+    history_detail.get_by_role('button', name='关闭详情').click()
+    page.get_by_role('button', name='打开 历史影片 播放页').focus()
+    page.keyboard.press('Enter')
+    with page.expect_request('**/first/test.m3u8'):
+        history_detail.get_by_role('button', name='第1集', exact=True).click()
+    page.wait_for_function("document.querySelector('video')?.currentTime > 0.1")
+    assert video.evaluate("v=>v.currentTime") < 5
+    assert history_detail.is_visible() == desktop
+    page.reload()
+    page.get_by_role('button', name='历史', exact=True).first.click()
+    with page.expect_request('**/second/test.m3u8'):
+        page.get_by_role('button', name='继续播放', exact=True).click()
+    page.wait_for_function("document.querySelector('video')?.currentTime >= 16 && !document.querySelector('video').paused",
+                           timeout=6000)
+    assert history_detail.count() == 0
+    page.reload()
+    page.get_by_role('button', name='历史', exact=True).first.click()
+    page.get_by_role('button', name='删除 历史影片 历史记录').click()
+    page.get_by_text('暂无观看历史', exact=True).wait_for()
+    assert video.count() == history_detail.count() == 0
+    print('PASS history details, episode selection, resume and delete', size)
     page.close()
 
 

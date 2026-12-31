@@ -447,15 +447,21 @@ async def region_error(browser):
 
 
 async def direct_then_relay(browser, folder):
-    for refused in (False, True):
+    for mode in ('direct', 'refused', 'expired'):
         page = await browser.new_page()
         page.set_default_timeout(20000)
         await page.add_init_script(INIT + """
           localStorage.wind_movie_sources_v1 = JSON.stringify(JSON.parse(localStorage.wind_movie_sources_v1).slice(0,1));
           const invoke = window.__TAURI_INTERNALS__.invoke;
-          window.__TAURI_INTERNALS__.invoke = (cmd, args) =>
-            cmd === 'get_local_media_proxy_base' ? Promise.resolve('http://127.0.0.1:31555') : invoke(cmd, args);
-        """)
+          window.__TAURI_INTERNALS__.invoke = async (cmd, args) => {
+            if (cmd === 'get_local_media_proxy_base') return 'http://127.0.0.1:31555';
+            const result = await invoke(cmd, args);
+            // A fresh lookup returns a new URL that is only reachable without the relay.
+            if (cmd === 'native_fetch_text' && !new URL(args.url).searchParams.has('ids') && expired)
+              return result.replace('/0/0/test.m3u8', '/expired/test.m3u8');
+            return result;
+          };
+        """ + ("const expired = true;" if mode == 'expired' else "const expired = false;"))
         direct, relayed = [], []
 
         async def serve(route):
@@ -465,6 +471,8 @@ async def direct_then_relay(browser, folder):
             if url.hostname == '127.0.0.1':
                 if path == '/media':
                     relayed.append(url.query)
+                    if mode == 'expired':
+                        return await route.fulfill(status=404, headers=headers, body='not found')
                     name, kind = 'test.m3u8', 'application/vnd.apple.mpegurl'
                 else:
                     name, kind = Path(path).name, 'video/mp2t'
@@ -475,7 +483,9 @@ async def direct_then_relay(browser, folder):
                 return await route.fulfill(path=DIST / (path.strip('/') or 'index.html'))
             if path.endswith('.m3u8'):
                 direct.append(path)
-                if refused:
+                if path == '/expired/test.m3u8':
+                    return await route.fulfill(status=404, body='expired')
+                if mode == 'refused':
                     return await route.abort()
                 return await route.fulfill(path=folder/'test.m3u8', content_type='application/vnd.apple.mpegurl')
             if path.endswith('.ts'):
@@ -485,13 +495,19 @@ async def direct_then_relay(browser, folder):
         await page.route('**/*', serve)
         await page.goto('https://wind.test')
         await page.locator('[aria-label="播放 美凤有约"]').first.evaluate("el=>el.click()")
-        await page.wait_for_function("document.querySelector('video')?.currentTime > 4")
-        assert direct and set(direct) == {'/0/0/test.m3u8'}, direct
-        if refused:
-            assert relayed and relayed[0].startswith('route=auto&'), relayed
+        await page.wait_for_function("""document.querySelector('video')?.currentTime > 4 ||
+                                     document.body.innerText.includes('重试播放')""")
+        assert await page.locator('video').evaluate('v=>v.currentTime > 4'), (mode, direct, relayed)
+        if mode == 'expired':
+            assert direct[0] == '/expired/test.m3u8' and direct[-1] == '/0/0/test.m3u8', direct
+            assert relayed and all('expired' in query for query in relayed), relayed
         else:
+            assert direct and set(direct) == {'/0/0/test.m3u8'}, direct
+        if mode == 'refused':
+            assert relayed and relayed[0].startswith('route=auto&'), relayed
+        elif mode == 'direct':
             assert not relayed, relayed
-        print('PASS', 'relay after refused direct playback' if refused else 'direct playback without the relay')
+        print('PASS desktop playback route', mode)
         await page.close()
 
 
