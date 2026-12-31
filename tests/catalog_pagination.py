@@ -175,6 +175,39 @@ def check_failed_filter(browser, android=False):
     print('Android' if android else 'Desktop', 'PASS failed filter recovers without a homepage probe')
     page.close()
 
+def check_later_page_recovery(browser, android=False):
+    # After a retry on logical page two, page one must not be displayed as page two.
+    fixture = INIT + """
+    const readPage = window.getFeed;
+    window.getFeed = async address => {
+      const q = new URL(address).searchParams;
+      if (!q.has('year')) return readPage(address);
+      const page = Number(q.get('pg'));
+      if (page > 4 && !window.recovered) throw new Error('系统默认:连接被重置(280ms)');
+      return JSON.stringify({page,pagecount:8,total:160,list:page > 8 ? [] :
+        Array.from({length:20},(_,i)=>({vod_id:page*100+i,vod_name:'Page'+page+'Title'+i,
+          type_name:'国产剧',vod_year:2026}))});
+    };
+    """
+    page = open_catalog(browser, fixture, android)
+    page.get_by_label('选择数据源').select_option(label='分页源0')
+    page_names(page)
+    page.get_by_role('group', name='频道').get_by_role('button', name='剧集', exact=True).click()
+    page.get_by_role('group', name='年份').get_by_role('button', name='2026', exact=True).click()
+    page.get_by_role('button', name='播放 Page1Title0', exact=True).wait_for()
+    first = page_names(page)
+    page.get_by_role('button', name='下一页', exact=True).click()
+    retry = page.get_by_role('button', name='重试加载', exact=True)
+    expect(retry).to_be_visible()
+    page.evaluate('window.recovered=true')
+    retry.click()
+    page.get_by_role('button', name='播放 Page5Title0', exact=True).wait_for()
+    page_names(page, 80, first)
+    page.get_by_role('button', name='上一页', exact=True).click()
+    assert page_names(page) == first
+    print('Android' if android else 'Desktop', 'PASS filtered page two recovers at the original position')
+    page.close()
+
 def check_edges(browser):
     fixtures=[('年份',f'{decade}年代','q.get(\'year\')||2026',str(1905+decade)) for decade in (90,80,70,60)]
     fixtures += [('地区','其他',"q.get('area')||'大陆'","'巴西'"),
@@ -279,6 +312,7 @@ if __name__=='__main__':
         browser=pw.chromium.launch(channel='chrome',headless=True)
         check_category_recovery(browser);check_category_recovery(browser,android=True)
         check_failed_filter(browser);check_failed_filter(browser,android=True)
+        check_later_page_recovery(browser);check_later_page_recovery(browser,android=True)
         check_small_upstream_pages(browser);check_small_upstream_pages(browser,android=True)
         check_sparse_pages(browser)
         check(browser);check(browser,android=True);check_edges(browser);check_year246(browser);browser.close()

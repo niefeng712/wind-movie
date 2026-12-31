@@ -494,6 +494,10 @@ export function CatalogView({
         }
         // Keep already-collected items if a later refill round fails (e.g. proxy toggle / rate limit)
         if (workingBuffer.length > 0 || fetchedAny) {
+          if (err instanceof CategoryLoadError) {
+            if (background) throw err;
+            err.failures.forEach(f => roundFailed.set(f.id, f));
+          }
           break;
         }
         throw err;
@@ -605,6 +609,16 @@ export function CatalogView({
     onProgress?: (info: { items: MediaItem[]; scannedPages: number }) => void,
     background = false
   ): Promise<ScanCatalogResult> => {
+    // A retry clears the scan cursor and its overflow. Rebuild preceding
+    // logical pages in order before requesting the user's current page.
+    while (targetPage > pageCacheRef.current.size + 1) {
+      const missingPage = pageCacheRef.current.size + 1;
+      const filled = await fetchBufferedFilteredPage(missingPage, signal, maxRounds, undefined, background);
+      signal.throwIfAborted();
+      pageCacheRef.current.set(missingPage, filled);
+      syncCachedPages();
+      if (filled.exhausted || filled.failedSources?.length) return filled;
+    }
     const buffer = [...deepBufferRef.current];
     const seenIds = new Set(deepSeenIdsRef.current);
     const seenKeys = new Set(deepSeenKeysRef.current);
@@ -839,7 +853,8 @@ export function CatalogView({
             matchedChannelByTypeId: res.matchedChannelByTypeId,
             matchedGenreByTypeId: res.matchedGenreByTypeId,
           };
-          pageCacheRef.current.set(page, entry);
+          pageCacheRef.current.set(res.page, entry);
+          if (res.page !== page) setPage(res.page);
           syncCachedPages();
 
           setRemoteItems(finalItems);

@@ -1410,13 +1410,13 @@ export async function scanCatalogWithFilters(
         let request = { ...pageOptions, ...optional };
         try {
           try {
-            result = await fetchRemoteCatalog(source, request, signal);
+            result = await fetchRemoteCatalog(source, retrying ? { ...request, fresh: true } : request, signal);
           } catch (error) {
             signal?.throwIfAborted();
             if (!Object.keys(optional).length || !(error instanceof Error) ||
                 !/业务错误|HTTP (400|403|405|422)\b/.test(error.message)) throw error;
             request = pageOptions;
-            result = await fetchRemoteCatalog(source, request, signal);
+            result = await fetchRemoteCatalog(source, retrying ? { ...request, fresh: true } : request, signal);
             if (generation === catalogGeneration && !signal?.aborted) {
               unsupportedFilterHints.set(hintKey, Date.now() + 10 * 60_000);
               if (unsupportedFilterHints.size > 256) unsupportedFilterHints.delete(unsupportedFilterHints.keys().next().value!);
