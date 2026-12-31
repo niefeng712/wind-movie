@@ -21,7 +21,7 @@ export function Footer({ onNavigate }: FooterProps) {
             onClick={() => onNavigate('discover')}
             className="cursor-pointer transition-colors hover:text-ink"
           >
-            发现
+            首页
           </button>
           <button
             type="button"

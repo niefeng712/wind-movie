@@ -90,7 +90,7 @@ export function LibraryView({
               onClick={onGoDiscover}
               className="mt-5 cursor-pointer rounded-lg bg-accent px-5 py-2 text-xs font-semibold text-accent-ink"
             >
-              去发现影片
+              去首页找片
             </button>
           </div>
         ) : (
@@ -207,7 +207,7 @@ export function LibraryView({
             onClick={onGoDiscover}
             className="mt-5 cursor-pointer rounded-lg bg-accent px-5 py-2 text-xs font-semibold text-accent-ink"
           >
-            去发现影片
+            去首页找片
           </button>
         </div>
       ) : (

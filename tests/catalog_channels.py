@@ -15,7 +15,7 @@ window.getFeed = async address=>{
   const categories = types.map((type_name,i)=>({type_id:String(i+1),type_name}));
   if(q.get('ac')==='list') return JSON.stringify({class:categories, list:[]});
   const id = q.get('t');
-  const type_name = id ? types[Number(id)-1] : '混合';
+  const type_name = q.get('wd') || (id ? types[Number(id)-1] : '混合');
   const page = Number(q.get('pg')||1), year = q.get('year') || 2026;
   if(type_name==='恐怖片') await new Promise(r=>setTimeout(r,800));
   const count=type_name==='体育赛事'?0:3;
@@ -31,6 +31,38 @@ const rawFetch=window.fetch;
 window.fetch=(url,...rest)=>String(url).startsWith('https://feed.invalid/')
   ? getFeed(url).then(data=>new Response(data)) : rawFetch(url,...rest);
 """
+
+
+def check_header(page, android):
+    nav = page.get_by_role('navigation', name='移动端导航' if android else '主导航')
+    if not android:
+        page.set_viewport_size(dict(width=1920, height=850))
+    nav.get_by_role('button', name='首页', exact=True).click()
+    expect(page.get_by_role('button', name='配置数据源', exact=True)).to_be_visible()
+    expect(page.locator('footer').get_by_role('button', name='首页', exact=True)).to_be_visible()
+
+    header = page.locator('header')
+    field = header.get_by_role('searchbox')
+    submit = header.get_by_role('button', name='搜索', exact=True)
+    dialog = page.get_by_role('dialog', name='多源聚合搜索')
+    expect(field).to_be_visible()
+    if not android:
+        page.set_viewport_size(dict(width=960, height=850))
+        expect(page.get_by_role('navigation', name='移动端导航')).to_be_visible()
+    expect(submit).to_be_in_viewport(ratio=1)
+    field.fill('  星河  ')
+    expect(dialog).to_have_count(0)
+    if android:
+        submit.click()
+    else:
+        field.press('Enter')
+    expect(dialog.get_by_role('textbox')).to_have_value('星河')
+    expect(dialog.get_by_text('星河-1-1', exact=True).first).to_be_visible()
+    page.keyboard.press('Escape')
+    submit.click()
+    expect(dialog.get_by_role('button', name='星河', exact=True)).to_be_visible()
+    page.keyboard.press('Escape')
+    print('PASS home navigation and header search', 'Android' if android else 'Windows')
 
 
 def check(browser, android):
@@ -91,6 +123,7 @@ def check(browser, android):
     expect(buttons).to_have_count(2)
     options.get_by_text('日韩综艺', exact=True).click()
     expect(page.get_by_role('button', name='播放 日韩综艺-1-2', exact=True)).to_be_visible()
+    check_header(page, android)
     assert not errors, errors
     print('Android' if android else 'Desktop', 'all channels, 48 categories, pagination, filters and switch passed')
     page.close()

@@ -89,7 +89,9 @@ export default function App() {
   const [danmakuNotes, setDanmakuNotes] = useState<DanmakuNote[]>(() => loadDanmaku());
 
   // Overlay states
-  const [searchOpen, setSearchOpen] = useState(false);
+  // null closes the dialog. An empty query opens recent searches.
+  const [initialSearch, setInitialSearch] = useState<string | null>(null);
+  const searchOpen = initialSearch !== null;
   const [detailItem, setDetailItem] = useState<MediaItem | null>(null);
   const [detailControlsHost, setDetailControlsHost] = useState<HTMLDivElement | null>(null);
   const [playback, setPlayback] = useState<ActivePlayback | null>(null);
@@ -122,7 +124,7 @@ export default function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        setSearchOpen(true);
+        if (!searchOpen) setInitialSearch('');
         return;
       }
       const target = e.target as HTMLElement | null;
@@ -134,7 +136,7 @@ export default function App() {
           target.isContentEditable);
       if (e.key === '/' && !isTyping && !searchOpen && !detailItem) {
         e.preventDefault();
-        setSearchOpen(true);
+        setInitialSearch('');
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -238,7 +240,7 @@ export default function App() {
         setPreviousView(view);
       }
       if (!desktop) setDetailItem(null);
-      setSearchOpen(false);
+      setInitialSearch(null);
       setPlayback({
         item,
         lineId: targetLineId,
@@ -379,7 +381,7 @@ export default function App() {
       dockWidth={dock.width}
       browserControlsHost={detailPlaybackActive ? detailControlsHost : null}
       onRestore={() => {
-        setSearchOpen(false);
+        setInitialSearch(null);
         if (view !== 'player') setPreviousView(view);
         navigate('player');
       }}
@@ -448,7 +450,7 @@ export default function App() {
       <Navbar
         activeView={view}
         onNavigate={navigate}
-        onOpenSearch={() => setSearchOpen(true)}
+        onOpenSearch={setInitialSearch}
       />
 
       <main className="flex-1">
@@ -684,7 +686,7 @@ export default function App() {
                     自定义 VOD 与扩展源管理
                   </h2>
                   <p className="mt-2 text-sm leading-relaxed text-ink-muted">
-                    发现页已启用 {macCmsSources.length} 个苹果 CMS 源。可在源管理中导入、启用或测试数据源。
+                    首页已启用 {macCmsSources.length} 个苹果 CMS 源。可在源管理中导入、启用或测试数据源。
                   </p>
                 </div>
                 <div className="shrink-0">
@@ -759,16 +761,18 @@ export default function App() {
 
       <Footer onNavigate={navigate} />
 
-      <SearchModal
-        open={searchOpen}
-        sources={browsingSources}
-        searchHistory={searchHistory}
-        onClose={() => setSearchOpen(false)}
-        onSaveSearchTerm={handleSaveSearchTerm}
-        onClearSearchHistory={() => setSearchHistory([])}
-        onPlay={(item) => handlePlay(item)}
-        onOpenDetail={(item) => setDetailItem(item)}
-      />
+      {searchOpen && (
+        <SearchModal
+          initialQuery={initialSearch}
+          sources={browsingSources}
+          searchHistory={searchHistory}
+          onClose={() => setInitialSearch(null)}
+          onSaveSearchTerm={handleSaveSearchTerm}
+          onClearSearchHistory={() => setSearchHistory([])}
+          onPlay={(item) => handlePlay(item)}
+          onOpenDetail={(item) => setDetailItem(item)}
+        />
+      )}
 
       <DetailModal
         item={detailItem}

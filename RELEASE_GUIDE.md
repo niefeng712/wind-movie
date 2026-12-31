@@ -26,7 +26,13 @@
 
 1. 统一 package.json、Cargo.toml、tauri.conf.json 和源管理页的版本号。推送到 main 时自动构建 Windows 和 Android，无需预先创建标签。
 2. 需要手动触发时，在 Actions → Build and Release Multi-Platform → Run workflow 中选择 main。标签留空或填写与 package.json 一致的稳定版标签。仅在需要发布 Apple 平台时启用 `include_apple`。
-3. 发布前先由 GitHub Actions 运行播放、片库、文件导入导出和原生转发回归。所选平台构建成功且必需附件均已上传后，流程会生成 latest.json 并公开 Release。失败时检查 Actions 日志，保留草稿以便重试。v3.3.4 仅发布 Windows 和 Android。
+3. 发布前先由 GitHub Actions 运行播放、片库、文件导入导出和原生转发回归。所选平台构建成功且必需附件均已上传后，流程会生成 latest.json 并公开 Release。失败时检查 Actions 日志，保留草稿以便重试。v3.3.5 仅发布 Windows 和 Android。
+
+## v3.3.5 的首页与顶部搜索栏
+
+- 「发现」改为「首页」。导航、页脚、追剧和历史空列表中的入口均指向原来的首页。
+- 右上角直接输入片名，按回车或点放大镜查看多源搜索结果。留空点击放大镜仍可查看最近搜索和推荐词。Windows 保留 / 和 Ctrl+K 快捷键。
+- Android 沿用原包名及长期签名，版本代码从 3003004 升至 3003005。
 
 ## v3.3.4 的历史播放页与 Windows 播放恢复
 

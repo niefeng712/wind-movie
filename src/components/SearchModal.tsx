@@ -4,7 +4,7 @@ import { searchAllSources } from '../services/vodAdapter';
 import type { MediaItem, SourceSearchResult, VodSource } from '../types/movie';
 
 interface SearchModalProps {
-  open: boolean;
+  initialQuery: string;
   sources: VodSource[];
   searchHistory: string[];
   onClose: () => void;
@@ -15,7 +15,7 @@ interface SearchModalProps {
 }
 
 export function SearchModal({
-  open,
+  initialQuery,
   sources,
   searchHistory,
   onClose,
@@ -25,10 +25,10 @@ export function SearchModal({
   onOpenDetail,
 }: SearchModalProps) {
   const inputRef = useRef<HTMLInputElement>(null);
-  const [query, setQuery] = useState('');
-  const [loading, setLoading] = useState(false);
+  const [query, setQuery] = useState(initialQuery);
+  const [loading, setLoading] = useState(Boolean(initialQuery));
   const [results, setResults] = useState<SourceSearchResult[]>([]);
-  const [search, setSearch] = useState<{ term: string } | null>(null);
+  const [search, setSearch] = useState(initialQuery ? { term: initialQuery } : null);
   const [timedOut, setTimedOut] = useState(false);
 
   const resetSearch = () => {
@@ -39,34 +39,26 @@ export function SearchModal({
   };
 
   useEffect(() => {
-    if (open) {
-      const focus = window.setTimeout(() => inputRef.current?.focus(), 40);
-      return () => window.clearTimeout(focus);
-    } else {
-      setQuery('');
-      resetSearch();
-    }
-  }, [open]);
+    if (search) onSaveSearchTerm(search.term);
+  }, [search, onSaveSearchTerm]);
 
   useEffect(() => {
-    if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && !e.isComposing) onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  }, [onClose]);
 
   const executeSearch = (term: string) => {
     const clean = term.trim();
     if (!clean) return;
     setQuery(clean);
     setSearch({ term: clean });
-    onSaveSearchTerm(clean);
   };
 
   useEffect(() => {
-    if (!open || !search) return;
+    if (!search) return;
     setLoading(true);
     setResults([]);
     setTimedOut(false);
@@ -86,9 +78,7 @@ export function SearchModal({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [open, search, sources]);
-
-  if (!open) return null;
+  }, [search, sources]);
 
   const totalCount = results.reduce((sum, r) => sum + r.items.length, 0);
 
@@ -115,11 +105,14 @@ export function SearchModal({
           <Search className="h-4 w-4 shrink-0 text-ink-muted" aria-hidden="true" />
           <input
             ref={inputRef}
+            autoFocus={!initialQuery}
             type="text"
+            aria-label="搜索关键词"
+            enterKeyHint="search"
             value={query}
             onChange={(e) => { setQuery(e.target.value); if (search) resetSearch(); }}
             placeholder="搜索片名、导演、主演或标签，并发检索全部启用源..."
-            className="flex-1 bg-transparent text-sm text-ink placeholder:text-ink-subtle focus:outline-none"
+            className="min-w-0 flex-1 bg-transparent text-sm text-ink placeholder:text-ink-subtle focus:outline-none"
           />
           {query && (
             <button
@@ -137,6 +130,7 @@ export function SearchModal({
           )}
           <button
             type="submit"
+            autoFocus={Boolean(initialQuery)}
             className="cursor-pointer whitespace-nowrap rounded-lg bg-accent px-4 py-1.5 text-xs font-semibold text-accent-ink hover:opacity-90"
           >
             搜索
