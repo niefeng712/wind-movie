@@ -610,6 +610,9 @@ export function PlayerView({
             .catch(() => undefined).then(url => {
               if (refresh.signal.aborted) return;
               if (url && url !== activeEpisode.url) {
+                // The failed route belongs to the expired address. Give the new
+                // URL its own direct attempt without resetting episode progress.
+                setRelayKey('');
                 setRefreshed({ key: refreshKey, url });
               } else {
                 setStreamError(diagnostic);

@@ -98,9 +98,9 @@ export function DetailModal({
           <X className="h-4 w-4" aria-hidden="true" />
         </button>
 
-        <div className="grid grid-cols-1 gap-6 p-6 sm:grid-cols-[200px_1fr] sm:p-8">
+        <div className="grid grid-cols-1 gap-6 p-6 @[640px]:grid-cols-[200px_minmax(0,1fr)] @[640px]:p-8">
           {/* Poster */}
-          <div className="aspect-[3/4] w-44 overflow-hidden rounded-xl border border-hairline bg-canvas sm:w-full">
+          <div className="aspect-[3/4] w-44 overflow-hidden rounded-xl border border-hairline bg-canvas @[640px]:w-full">
             {item.posterUrl && !imgFailed ? (
               <img
                 src={item.posterUrl}
@@ -226,7 +226,7 @@ export function DetailModal({
               <div className="border-t border-hairline px-6 py-5 sm:px-8">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <h3 className="text-sm font-semibold text-ink">选择线路与剧集</h3>
-                  <div className="flex flex-wrap items-center gap-1 rounded-lg border border-hairline bg-canvas p-1">
+                  <div className="flex flex-wrap items-center max-w-full flex-wrap gap-1 rounded-lg border border-hairline bg-canvas p-1">
                     {item.lines.map((line) => (
                       <button
                         key={line.id}
@@ -244,7 +244,7 @@ export function DetailModal({
                   </div>
                 </div>
 
-                <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-4">
+                <div className="mt-4 grid grid-cols-2 gap-2 @[520px]:grid-cols-3 @[720px]:grid-cols-4">
                   {activeLine.episodes.map((ep) => {
                     const isLast = historyEntry?.episodeId === ep.id;
                     return (

@@ -717,34 +717,14 @@ export default function App() {
           </div>
         )}
 
-        {view === 'bookmarks' && (
+        {(view === 'bookmarks' || view === 'history') && (
           <LibraryView
-            mode="bookmarks"
+            key={view}
+            mode={view}
             bookmarks={bookmarks}
             history={history}
             onPlay={handlePlay}
-            onRemoveBookmark={(id) =>
-              setBookmarks((prev) => prev.filter((b) => b.mediaId !== id))
-            }
-            onUpdateBookmarkStatus={(id, status) =>
-              setBookmarks((prev) =>
-                prev.map((b) => (b.mediaId === id ? { ...b, status } : b))
-              )
-            }
-            onRemoveHistory={(id) =>
-              setHistory((prev) => prev.filter((h) => h.mediaId !== id))
-            }
-            onClearHistory={() => setHistory([])}
-            onGoDiscover={() => navigate('discover')}
-          />
-        )}
-
-        {view === 'history' && (
-          <LibraryView
-            mode="history"
-            bookmarks={bookmarks}
-            history={history}
-            onPlay={handlePlay}
+            onOpenDetail={setDetailItem}
             onRemoveBookmark={(id) =>
               setBookmarks((prev) => prev.filter((b) => b.mediaId !== id))
             }

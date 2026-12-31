@@ -106,7 +106,7 @@ export function SourceManagerView({
   const isDesktopApp = useMemo(() => isTauriRuntime(), []);
 
   // In-app update check state
-  const CURRENT_VERSION = '3.3.3';
+  const CURRENT_VERSION = '3.3.4';
   const [pendingBackup, setPendingBackup] = useState<BackupPayload | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
@@ -840,7 +840,7 @@ export function SourceManagerView({
       {/* Sources List */}
       {isDesktopApp && (
         <p className="mt-4 text-xs leading-relaxed text-ink-muted">
-          接口网络控制片库。播放网络控制 M3U8 播放，优先直连时仍会在超时或失败后尝试系统线路。TUN 可能接管两条线路。
+          接口网络控制片库。M3U8 播放选「自动」时，播放器先访问原地址，网络失败时再试本机中转。选「优先直连」时，本机中转先直连，失败后可尝试系统线路。TUN 可能影响实际线路。
         </p>
       )}
       <div className="mt-6 overflow-x-auto rounded-2xl border border-hairline bg-surface">

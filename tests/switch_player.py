@@ -447,21 +447,23 @@ async def region_error(browser):
 
 
 async def direct_then_relay(browser, folder):
-    for mode in ('direct', 'refused', 'expired'):
+    for mode in ('direct', 'refused', 'expired', 'prefer-direct'):
         page = await browser.new_page()
         page.set_default_timeout(20000)
-        await page.add_init_script(INIT + """
-          localStorage.wind_movie_sources_v1 = JSON.stringify(JSON.parse(localStorage.wind_movie_sources_v1).slice(0,1));
+        await page.add_init_script(INIT + f"const mode = '{mode}';" + """
+          const source = JSON.parse(localStorage.wind_movie_sources_v1)[0];
+          if (mode === 'prefer-direct') source.playbackRoute = 'direct';
+          localStorage.wind_movie_sources_v1 = JSON.stringify([source]);
           const invoke = window.__TAURI_INTERNALS__.invoke;
           window.__TAURI_INTERNALS__.invoke = async (cmd, args) => {
             if (cmd === 'get_local_media_proxy_base') return 'http://127.0.0.1:31555';
             const result = await invoke(cmd, args);
             // A fresh lookup returns a new URL that is only reachable without the relay.
-            if (cmd === 'native_fetch_text' && !new URL(args.url).searchParams.has('ids') && expired)
+            if (cmd === 'native_fetch_text' && !new URL(args.url).searchParams.has('ids') && mode === 'expired')
               return result.replace('/0/0/test.m3u8', '/expired/test.m3u8');
             return result;
           };
-        """ + ("const expired = true;" if mode == 'expired' else "const expired = false;"))
+        """)
         direct, relayed = [], []
 
         async def serve(route):
@@ -498,7 +500,9 @@ async def direct_then_relay(browser, folder):
         await page.wait_for_function("""document.querySelector('video')?.currentTime > 4 ||
                                      document.body.innerText.includes('重试播放')""")
         assert await page.locator('video').evaluate('v=>v.currentTime > 4'), (mode, direct, relayed)
-        if mode == 'expired':
+        if mode == 'prefer-direct':
+            assert not direct and relayed and relayed[0].startswith('route=direct&'), (direct, relayed)
+        elif mode == 'expired':
             assert direct[0] == '/expired/test.m3u8' and direct[-1] == '/0/0/test.m3u8', direct
             assert relayed and all('expired' in query for query in relayed), relayed
         else:

@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Clock, Film, Play, Trash2 } from 'lucide-react';
+import { ChevronRight, Clock, Film, Play, Trash2 } from 'lucide-react';
 import { CURATED_CATALOG } from '../data/catalog';
 import { formatTime } from '../services/storage';
 import type {
@@ -14,6 +14,7 @@ interface LibraryViewProps {
   bookmarks: BookmarkItem[];
   history: WatchHistoryItem[];
   onPlay: (item: MediaItem, lineId?: string, episodeId?: string) => void;
+  onOpenDetail: (item: MediaItem) => void;
   onRemoveBookmark: (mediaId: string) => void;
   onUpdateBookmarkStatus: (mediaId: string, status: BookmarkStatus) => void;
   onRemoveHistory: (mediaId: string) => void;
@@ -33,6 +34,7 @@ export function LibraryView({
   bookmarks,
   history,
   onPlay,
+  onOpenDetail,
   onRemoveBookmark,
   onUpdateBookmarkStatus,
   onRemoveHistory,
@@ -179,7 +181,7 @@ export function LibraryView({
         <div>
           <h1 className="font-display text-3xl font-bold tracking-tight text-ink">历史</h1>
           <p className="mt-1 text-sm text-ink-muted tabular-nums">
-            共 {history.length} 条播放记录 · 自动记录精确秒数，点击即可续播
+            共 {history.length} 条播放记录 · 点击海报或片名进入播放页，可选集或换源
           </p>
         </div>
 
@@ -219,49 +221,59 @@ export function LibraryView({
             return (
               <div
                 key={entry.mediaId}
-                className="flex flex-col gap-4 p-4 transition-colors hover:bg-surface-hover/50 sm:flex-row sm:items-center sm:justify-between"
+                className="flex flex-col gap-4 p-4 transition-colors hover:bg-surface-hover/50 @[640px]:flex-row @[640px]:items-center"
               >
-                <div className="flex min-w-0 items-center gap-4">
-                  <div className="aspect-[3/4] w-14 shrink-0 overflow-hidden rounded-lg border border-hairline bg-canvas">
+                <button
+                  type="button"
+                  disabled={!media}
+                  aria-label={media ? `打开 ${entry.title} 播放页` : undefined}
+                  onClick={() => media && onOpenDetail(media)}
+                  className="group flex min-w-0 items-center gap-4 rounded-lg text-left enabled:cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-accent @[640px]:flex-1"
+                >
+                  <span className="aspect-[3/4] w-14 shrink-0 overflow-hidden rounded-lg border border-hairline bg-canvas">
                     {entry.posterUrl ? (
                       <img
                         src={entry.posterUrl}
-                        alt={entry.title}
+                        alt=""
                         referrerPolicy="no-referrer"
                         className="h-full w-full object-cover"
                       />
                     ) : (
-                      <div
+                      <span
                         className={`flex h-full w-full items-center justify-center bg-gradient-to-br ${
                           entry.accentTone || 'from-slate-800 to-zinc-950'
                         }`}
                       >
                         <Film className="h-4 w-4 text-amber-400/80" aria-hidden="true" />
-                      </div>
+                      </span>
                     )}
-                  </div>
+                  </span>
 
-                  <div className="min-w-0 flex-1">
-                    <h2 className="truncate text-sm font-semibold text-ink">{entry.title}</h2>
-                    <p className="mt-0.5 truncate text-xs text-ink-muted tabular-nums">
+                  <span className="min-w-0 flex-1">
+                    <span className="flex items-center gap-2">
+                      <span className="truncate text-sm font-semibold text-ink group-enabled:group-hover:text-accent">{entry.title}</span>
+                      {media && (
+                        <span className="inline-flex shrink-0 items-center text-xs font-medium text-accent">
+                          播放页<ChevronRight className="size-3.5" aria-hidden="true" />
+                        </span>
+                      )}
+                    </span>
+                    <span className="mt-0.5 block truncate text-xs text-ink-muted tabular-nums">
                       {entry.episodeName} · {entry.lineName}
-                    </p>
-                    <div className="mt-2 flex items-center gap-3">
-                      <div className="h-1 w-32 overflow-hidden rounded-full bg-hairline sm:w-44">
-                        <div
-                          className="h-full bg-accent"
-                          style={{ width: `${pct}%` }}
-                        />
-                      </div>
-                      <span className="font-mono text-[11px] text-ink-muted tabular-nums">
+                    </span>
+                    <span className="mt-2 flex items-center gap-3">
+                      <span className="h-1 min-w-0 max-w-44 flex-1 overflow-hidden rounded-full bg-hairline">
+                        <span className="block h-full bg-accent" style={{ width: `${pct}%` }} />
+                      </span>
+                      <span className="shrink-0 font-mono text-[11px] text-ink-muted tabular-nums">
                         {formatTime(entry.currentTime)}
                         {entry.duration > 0 ? ` / ${formatTime(entry.duration)}` : ''}
                       </span>
-                    </div>
-                  </div>
-                </div>
+                    </span>
+                  </span>
+                </button>
 
-                <div className="flex items-center gap-2 self-end sm:self-auto">
+                <div className="flex shrink-0 items-center gap-2 self-end @[640px]:self-auto">
                   {media && (
                     <button
                       type="button"

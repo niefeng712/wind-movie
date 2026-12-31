@@ -26,7 +26,13 @@
 
 1. 统一 package.json、Cargo.toml、tauri.conf.json 和源管理页的版本号。推送到 main 时自动构建 Windows 和 Android，无需预先创建标签。
 2. 需要手动触发时，在 Actions → Build and Release Multi-Platform → Run workflow 中选择 main。标签留空或填写与 package.json 一致的稳定版标签。仅在需要发布 Apple 平台时启用 `include_apple`。
-3. 发布前先由 GitHub Actions 运行播放、片库、文件导入导出和原生转发回归。所选平台构建成功且必需附件均已上传后，流程会生成 latest.json 并公开 Release。失败时检查 Actions 日志，保留草稿以便重试。v3.3.3 仅发布 Windows 和 Android。
+3. 发布前先由 GitHub Actions 运行播放、片库、文件导入导出和原生转发回归。所选平台构建成功且必需附件均已上传后，流程会生成 latest.json 并公开 Release。失败时检查 Actions 日志，保留草稿以便重试。v3.3.4 仅发布 Windows 和 Android。
+
+## v3.3.4 的历史播放页与 Windows 播放恢复
+
+- 在「历史」点击海报、片名或「播放页」打开影片详情，可选集、切换片源或按进度续播。打开详情不会自动开始播放。「继续播放」和删除仍可单独操作。缺少影片快照且无法从内置片库匹配的旧记录仍可删除。
+- Windows 的 HLS 自动模式先让 WebView 访问原地址，遇到网络错误或长时间无进展时尝试本机中转。地址失效后，重新获取的同集链接重新按自动模式选路。「优先直连」沿用中转选路。片源测速和播放样本检测也会在原地址失败时尝试中转。
+- Android 沿用原包名及长期签名，版本代码从 3003003 升至 3003004。
 
 ## v3.3.3 的直接测速与慢速线路切换
 
