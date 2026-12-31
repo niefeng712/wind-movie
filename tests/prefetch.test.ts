@@ -111,6 +111,32 @@ test('502 后立刻取消两片预取，HLS 重试同一片时不加压', () => 
   assert.deepEqual(requests.map(r => r.context.frag.sn), [10, 11, 12, 10]);
 });
 
+test('慢于播放的低速分片成功后不增加并发，连续两片正常后恢复预取', async t => {
+  const { load, requests, fragments, onStall } = fixture();
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  for (const frag of fragments) Object.assign(frag, { duration: 5 });
+  const finish = (i: number) => {
+    const { callbacks, loader, context } = requests[i];
+    loader.stats.loaded = 174 * 1024;
+    callbacks.onSuccess({ url: context.url, data: new ArrayBuffer(1) },
+      loader.stats as Context['frag']['stats'], context, null);
+  };
+  load(0);
+  now = 17627;
+  finish(0);
+  onStall();
+  load(1);
+  assert.deepEqual(requests.map(r => r.context.frag.sn), [10, 11], '复用已发出的请求，不额外抢带宽');
+  finish(1);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  load(2);
+  assert.equal(requests.length, 3);
+  finish(2);
+  load(1);
+  assert.deepEqual(requests.slice(3).map(r => r.context.frag.sn), [11, 12]);
+});
+
 test('已经交给播放器的预取遇到 502 也只补原片，取消后不会重新下载', async () => {
   for (const cancel of [true, false]) {
     const { load, requests } = fixture();

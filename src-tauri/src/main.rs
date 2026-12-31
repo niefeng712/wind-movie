@@ -905,6 +905,66 @@ mod media_tests {
     }
 
     #[test]
+    fn forwarding_many_small_chunks_does_not_wait_for_player_input_per_chunk() {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = format!("http://{}/small.ts", upstream.local_addr().unwrap());
+        let source = std::thread::spawn(move || {
+            let (mut socket, _) = upstream.accept().unwrap();
+            read_request_head(&mut socket).unwrap();
+            write!(socket, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{}0\r\n\r\n",
+                "a\r\n0123456789\r\n".repeat(128)).unwrap();
+        });
+        let request = MediaRequest::new(&target, "route=direct&tree=46").unwrap();
+        let (response, _) = tauri::async_runtime::block_on(fetch_media(&request, None)).unwrap();
+        source.join().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut player = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        // Exaggerate the cost of a blocking peek even on high-resolution timers.
+        stream.set_read_timeout(Some(Duration::from_millis(40))).unwrap();
+        let started = std::time::Instant::now();
+        let count = tauri::async_runtime::block_on(forward_media_stream(&mut stream, response)).unwrap();
+        drop(stream);
+        let mut body = String::new();
+        player.read_to_string(&mut body).unwrap();
+        assert_eq!(count, 1280);
+        assert!(body.ends_with("0\r\n\r\n"));
+        assert!(started.elapsed() < Duration::from_millis(1500), "forwarding took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn segment_recovers_before_returning_a_local_502_after_two_disconnects() {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = format!("http://{}/part.ts?key=a%2Bb", upstream.local_addr().unwrap());
+        let source = std::thread::spawn(move || {
+            for attempt in 1..=3 {
+                let (mut socket, _) = upstream.accept().unwrap();
+                let head = read_request_head(&mut socket).unwrap();
+                assert!(head.starts_with("GET /part.ts?key=a%2Bb "));
+                if attempt == 3 {
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789").unwrap();
+                }
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let relay = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            handle_media_connection(socket, format!("http://{address}"));
+        });
+        let mut player = TcpStream::connect(address).unwrap();
+        player.set_read_timeout(Some(Duration::from_secs(16))).unwrap();
+        write!(player, "GET /media?route=system&tree=45&url={} HTTP/1.1\r\nHost: localhost\r\n\r\n", percent_encode(&target)).unwrap();
+        let mut body = String::new();
+        player.read_to_string(&mut body).unwrap();
+        relay.join().unwrap();
+        assert!(body.starts_with("HTTP/1.1 200 OK"), "{}", body.lines().next().unwrap_or("no response"));
+        assert!(body.ends_with("0123456789"));
+        assert_eq!(body.matches("HTTP/1.1").count(), 1);
+        source.join().unwrap();
+    }
+
+    #[test]
     fn slow_segment_needs_both_long_duration_and_low_speed() {
         let kb = 1024;
         assert!(is_slow_segment(500 * kb, Duration::from_secs(7)));

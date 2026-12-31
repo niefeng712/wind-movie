@@ -208,3 +208,73 @@ test('Android 自动识别新增 TVBox XML 站点的 HTTP 403，无需预置域�
   assert.equal(result.items[0].id, 'xml::42');
   assert.deepEqual(calls.map(u=>u.searchParams.get('wd')), ['美凤',null]);
 });
+
+test('纯文本禁搜回退本源片单，非关键词错误及普通坏响应仍报错', async t => {
+  const limited = { ...bf, id: 'limited', url: 'https://limited.invalid/' };
+  const broken = { ...bf, id: 'broken', url: 'https://broken.invalid/' };
+  const calls = mockFeed(t, u => {
+    if (u.host === 'broken.invalid') return '服务维护中';
+    if (u.host === 'limited.invalid') {
+      if (u.searchParams.has('wd') || u.searchParams.get('pg') === '2') return '\uFEFF 暂不支持搜索\n';
+      if (u.searchParams.get('ac') === 'list') return { class: [{ type_id: 3, type_name: show.type_name }] };
+      if (u.searchParams.get('t') !== '3') return { list: [] };
+    }
+    return { list: [show] };
+  });
+  const [normal, fallback, failed] = await searchAllSources(show.vod_name, [bf, limited, broken]);
+  assert.equal(fallback.catalogOnly, true);
+  assert.equal(fallback.items[0]?.sourceId, limited.id);
+  assert.match(failed.error!, /有效 JSON/);
+  const [, alternative] = await findAlternativeSourcesForMedia(normal.items[0], [bf, limited]);
+  assert.equal(alternative?.sourceId, limited.id);
+  assert.equal(calls.filter(u => u.host === 'limited.invalid' && u.searchParams.has('wd')).length, 1);
+  await assert.rejects(fetchRemoteCatalog(limited, { page: 2 }), /有效 JSON/);
+});
+
+test('同一期在另一源重复收录相同地址时可双向换源，不同地址仍拒绝', async t => {
+  const other = { ...bf, id: 'other', url: 'https://other.invalid/' };
+  const sources = [bf, other];
+  const date = '20250827';
+  mockFeed(t, u => {
+    if (u.host === 'bf.invalid' && u.searchParams.has('wd')) throw new Error('HTTP 403');
+    const entries = u.host === 'bf.invalid' ? [episode(date)] :
+      [episode('20250826'), episode(date), episode(date)];
+    return { list: [{ ...show, vod_play_url: entries.join('#') }] };
+  });
+  const [a] = (await fetchRemoteCatalog(bf)).items;
+  const [, b] = await findAlternativeSourcesForMedia(a, sources);
+  assert.equal(b?.sourceId, other.id);
+  const [, back] = await findAlternativeSourcesForMedia(b.item, sources);
+  assert.equal(back?.sourceId, bf.id);
+  assert.equal(resolveSwitchSourceEpisode(back.item.lines, date)?.episodeId, a.lines[0].episodes[0].id);
+  const line = b.item.lines[0];
+  assert.equal(resolveSwitchSourceEpisode([line], date)?.episodeId, line.episodes[1].id);
+  const different = { ...line.episodes[2], url: 'https://media.invalid/other.m3u8' };
+  assert.equal(resolveSwitchSourceEpisode([{ ...line, episodes: [line.episodes[1], different] }], date), undefined);
+});
+
+test('换源只补查一次季名写法，查片单时同样区分不同季和已知年份', async t => {
+  const other = { ...bf, id: 'other', url: 'https://other.invalid/' };
+  const original = { ...show, vod_name: '示例节目第2季' };
+  const correct = { ...show, vod_name: '示例节目 第二季' };
+  const calls = mockFeed(t, u => {
+    const term = u.searchParams.get('wd');
+    if (u.host === 'bf.invalid') {
+      if (term) throw new Error('HTTP 403');
+      return { list: [original] };
+    }
+    if (term === original.vod_name) return { list: [] };
+    return { list: [
+      { ...correct, vod_id: 8, vod_name: '示例节目第三季' },
+      { ...correct, vod_id: 9, vod_year: '1999' },
+      correct,
+    ] };
+  });
+  const [a] = (await fetchRemoteCatalog(bf)).items;
+  const [, b] = await findAlternativeSourcesForMedia(a, [bf, other]);
+  assert.equal(b?.item.id, 'other::7');
+  assert.deepEqual(calls.filter(u => u.host === 'other.invalid').map(u => u.searchParams.get('wd')),
+    [original.vod_name, '示例节目']);
+  const [, back] = await findAlternativeSourcesForMedia(b.item, [bf, other]);
+  assert.equal(back?.item.id, a.id);
+});
