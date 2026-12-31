@@ -26,7 +26,13 @@
 
 1. 统一 package.json、Cargo.toml、tauri.conf.json 和源管理页的版本号。推送到 main 时自动构建 Windows 和 Android，无需预先创建标签。
 2. 需要手动触发时，在 Actions → Build and Release Multi-Platform → Run workflow 中选择 main。标签留空或填写与 package.json 一致的稳定版标签。仅在需要发布 Apple 平台时启用 `include_apple`。
-3. 发布前先由 GitHub Actions 运行播放、片库、文件导入导出和原生转发回归。所选平台构建成功且必需附件均已上传后，流程会生成 latest.json 并公开 Release。失败时检查 Actions 日志，保留草稿以便重试。v3.3.2 仅发布 Windows 和 Android。
+3. 发布前先由 GitHub Actions 运行播放、片库、文件导入导出和原生转发回归。所选平台构建成功且必需附件均已上传后，流程会生成 latest.json 并公开 Release。失败时检查 Actions 日志，保留草稿以便重试。v3.3.3 仅发布 Windows 和 Android。
+
+## v3.3.3 的直接测速与慢速线路切换
+
+- 片源切换列表在播放、缓冲和投屏时都直接测速，不再等待缓冲充足。每个地址采样一次，最多 256KiB、8 秒，同时最多 3 个，为视频分片保留本机中转连接。播放占用带宽时读数偏低，且可能增加慢速网络下的卡顿。
+- Windows 分片下载成功但耗时超过 6 秒且平均低于 100KB/s 时，下一个分片改走另一条线路。
+- Android 保持原包名及长期签名，版本代码从 3003002 升至 3003003。
 
 ## v3.3.2 的代理切换、搜索与播放恢复
 

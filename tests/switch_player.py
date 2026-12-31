@@ -113,6 +113,8 @@ async def exercise(browser, folder, mobile):
     await page.get_by_role("button", name="20261224", exact=True).click()
     await panel.locator('button:enabled').filter(has_text='非凡').wait_for()
     assert await panel.get_by_text('同集可切换').count() == 0
+    await panel.locator('button').filter(has_text='非凡').get_by_text('采样', exact=False).wait_for()
+    assert await panel.get_by_text('等待空闲测速').count() == 0
     assert await panel.get_by_role('button', name='非凡', exact=False).is_enabled()
     for name in ['无同名', '无本期', '无地址', '禁搜索']:
         assert await panel.get_by_text(name, exact=True).count() == 0

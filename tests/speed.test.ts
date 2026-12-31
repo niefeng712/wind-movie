@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { probeMediaSpeed, formatTransferSpeed } from '../src/services/sourceSpeed';
+import { createSpeedSampler, probeMediaSpeed, formatTransferSpeed, type SpeedReading } from '../src/services/sourceSpeed';
 
 test('speed follows playlists and measures video bytes with a bounded Range', async () => {
   const calls: string[] = [];
@@ -18,6 +18,28 @@ test('speed follows playlists and measures video bytes with a bounded Range', as
   assert.ok(await probeMediaSpeed('https://media.invalid/main.m3u8', new AbortController().signal, fetcher) > 0);
   assert.deepEqual(calls, ['https://media.invalid/main.m3u8', 'https://media.invalid/sub/index.m3u8', 'https://media.invalid/sub/segment.ts?key=x%2By']);
   assert.ok(cancelled, 'Range ignored by server still cancels at the sample budget');
+});
+
+test('sampling starts at once, stays bounded and keeps running probes as sources arrive', async () => {
+  const started: string[] = [];
+  const finish = new Map<string, (speed: number) => void>();
+  const readings = new Map<string, SpeedReading['state']>();
+  const sampler = createSpeedSampler((id, reading) => readings.set(id, reading.state),
+    url => new Promise(resolve => { started.push(url); finish.set(url, resolve); }), 2);
+  const sample = (id: string, url = id) => ({ id, url, hls: true });
+  sampler.add([sample('a')]);
+  sampler.add([sample('a'), sample('b'), sample('c'), sample('mirror', 'a')]);
+  assert.deepEqual(started, ['a', 'b']);
+  assert.deepEqual([...readings.values()], ['measuring', 'measuring', 'measuring', 'measuring']);
+  finish.get('a')!(1024);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(started, ['a', 'b', 'c']);
+  assert.equal(readings.get('a'), 'ready');
+  assert.equal(readings.get('mirror'), 'ready');
+  sampler.stop();
+  finish.get('b')!(1024);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(readings.get('b'), 'measuring', 'a stopped sampler reports nothing more');
 });
 
 test('errors and cancellation do not become a speed reading', async () => {
