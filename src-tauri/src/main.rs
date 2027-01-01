@@ -1246,6 +1246,39 @@ mod media_tests {
         assert!(!is_geo_blocked_response(404, b"Not Found"));
         assert!(!is_geo_blocked_response(200, "请使用中国大陆网络访问".as_bytes()));
     }
+
+    #[test]
+    fn relay_logs_both_failures_without_changing_the_selected_response() {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = format!("http://{}/private.m3u8?signature=hidden", upstream.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for (status, body) in [("404 Not Found", "请使用国内网络访问此页面。private-body"),
+                                   ("502 Bad Gateway", "other-private-body")] {
+                let (mut socket, _) = upstream.accept().unwrap();
+                read_request_head(&mut socket).unwrap();
+                write!(socket, "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let relay = std::thread::spawn(move || {
+            handle_media_connection(listener.accept().unwrap().0, format!("http://{address}"));
+        });
+        let mut player = TcpStream::connect(address).unwrap();
+        player.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        write!(player, "GET /media?route=auto&trace=7301&url={} HTTP/1.1\r\nHost: localhost\r\n\r\n", percent_encode(&target)).unwrap();
+        let mut response = String::new();
+        player.read_to_string(&mut response).unwrap();
+        relay.join().unwrap();
+        assert!(response.starts_with("HTTP/1.1 404") && response.contains("X-Wind-Origin: upstream"));
+        let lines = app_log_store().lock().unwrap().clone();
+        let line = lines.iter().find(|line| line.contains("[播放#7301]")).expect("missing playback trace");
+        assert!(line.contains("System HTTP 404") && line.contains("Direct HTTP 502"));
+        assert!(line.contains("要求国内网络") && line.contains("HTML"));
+        for private in ["127.0.0.1", "private", "signature", "hidden", "请使用"] {
+            assert!(!line.contains(private));
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.async_api import async_playwright
 
@@ -15,7 +15,9 @@ const names = ['暴风', '非凡', '无同名', '无本期', '无地址', '禁�
 localStorage.wind_movie_sources_v1 = JSON.stringify(names.map((name, i) => ({
   name, id:'demo'+i, type:'maccms', enabled:true, priority:i+1, url:'https://wind.test/vod/'+i
 })));
+window.playbackLog = [];
 window.__TAURI_INTERNALS__ = { invoke: async (cmd, args) => {
+  if (cmd === 'log_playback_event') { window.playbackLog.push(args.event); return; }
   if (cmd !== 'native_fetch_text') return '';
   const url = new URL(args.url);
   const i = Number(url.pathname.split('/').pop());
@@ -442,6 +444,9 @@ async def region_error(browser):
     text = await alert.inner_text()
     assert 'wind.test' in text and '直连' in text and 'm3u8' not in text, text
     assert await page.evaluate('window.refreshes') == 0
+    events = await page.evaluate('window.playbackLog')
+    assert any(e.get('origin') == 'geo-blocked' and e.get('status') == 404 for e in events), events
+    assert not any('刷新' in e['action'] for e in events), events
     print('OK region error', text)
     await page.close()
 
@@ -511,6 +516,16 @@ async def direct_then_relay(browser, folder):
             assert relayed and relayed[0].startswith('route=auto&'), relayed
         elif mode == 'direct':
             assert not relayed, relayed
+        if mode in ('expired', 'refused'):
+            events = await page.evaluate('window.playbackLog')
+            trace = int(parse_qs(relayed[0])['trace'][0])
+            assert events and all(e['trace'] == trace for e in events), events
+            assert any(e['route'] == 'WebView' and e['action'] == '播放请求失败' for e in events), events
+            actions = [e['action'] for e in events]
+            assert '改用本机中转' in actions and '恢复播放' in actions, actions
+            if mode == 'expired':
+                assert '刷新地址已变化' in actions, actions
+            assert 'm3u8' not in str(events) and '127.0.0.1' not in str(events), events
         print('PASS desktop playback route', mode)
         await page.close()
 
@@ -572,6 +587,10 @@ async def automatic_failover(browser, folder):
     # No failed source may recur even after every matched source has failed.
     after = lists[lists.index('/3/209/test.m3u8') + 1:]
     assert not any(p.startswith(('/0/', '/1/')) for p in after), lists
+    events = await page.evaluate('window.playbackLog')
+    assert len({e['trace'] for e in events if e['action'] == '自动同集换源'}) == 1, events
+    assert sum(e['action'] == '自动同集换源' for e in events) == 2, events
+    assert any(e['action'] == '恢复播放' for e in events), events
     restored = True
     failures.clear()
     await page.get_by_role('button', name='重试播放', exact=True).click()
