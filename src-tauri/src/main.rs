@@ -3,6 +3,7 @@
 
 mod dlna;
 mod network;
+mod playback_log;
 mod player_dock;
 
 use std::error::Error;
@@ -752,7 +753,7 @@ mod media_tests {
             let feed_ms = started.elapsed().as_millis();
             let target = format!("{origin}/index.m3u8");
             let request = MediaRequest::new(&target, "route=auto").unwrap();
-            let (media, _) = tauri::async_runtime::block_on(fetch_media(&request, None)).unwrap();
+            let (media, _) = tauri::async_runtime::block_on(fetch_media(&request, None, &mut Default::default())).unwrap();
             let text = String::from_utf8(media.body).unwrap();
             assert!(api.contains(expected) && text.contains(expected), "expected {expected}: {api} / {text}");
             println!("loopback {expected}: feed {feed_ms}ms, playlist {}ms", started.elapsed().as_millis() - feed_ms);
@@ -1106,11 +1107,17 @@ mod media_tests {
                     used_recovery: false,
                 }).ok_or_else(|| "offline".to_string()))
             };
+            let mut attempts = Default::default();
             let (res, selected) = tauri::async_runtime::block_on(
-                fetch_with_fallback(route, playlist, &AtomicBool::new(false), get),
+                fetch_with_fallback(route, playlist, &AtomicBool::new(false), &mut attempts, get),
             ).unwrap();
             assert_eq!((res.status_code, selected), expected);
             assert_eq!(seen, calls);
+            let summary = playback_log::route_summary(&attempts);
+            assert!(!summary.contains("明确提示"));
+            if route == Auto && status == 404 && fallback.is_none() {
+                assert!(summary.contains("System HTTP 404") && summary.contains("Direct 传输失败"));
+            }
         }
     }
 
@@ -1136,9 +1143,12 @@ mod media_tests {
                 })
             }
         };
+        let mut routes = Default::default();
         let (response, route) = tauri::async_runtime::block_on(
-            fetch_raced(MediaRoute::System, false, &AtomicBool::new(false), Duration::from_millis(5), Duration::from_secs(1), get)
+            fetch_raced(MediaRoute::System, false, &AtomicBool::new(false), Duration::from_millis(5), Duration::from_secs(1), &mut routes, get)
         ).unwrap();
+        let summary = playback_log::route_summary(&routes);
+        assert!(summary.contains("未完成") && summary.contains("Direct HTTP 206") && !summary.contains("超时"));
         assert_eq!(attempts, [false, true]);
         assert_eq!(route, MediaRoute::Direct);
         assert_eq!(response.content_range.as_deref(), Some("bytes 0-2/6"));
@@ -1168,7 +1178,7 @@ mod media_tests {
             }
         };
         tauri::async_runtime::block_on(fetch_raced(
-            MediaRoute::System, false, &progress, Duration::from_millis(20), Duration::from_secs(1), get,
+            MediaRoute::System, false, &progress, Duration::from_millis(20), Duration::from_secs(1), &mut Default::default(), get,
         )).unwrap();
         assert_eq!(attempts, [false]);
     }
@@ -1222,7 +1232,7 @@ mod media_tests {
     fn stalled_segment_routes_share_a_deadline() {
         let failed = tauri::async_runtime::block_on(fetch_raced(
             MediaRoute::Direct, false, &AtomicBool::new(false), Duration::from_millis(5), Duration::from_millis(50),
-            |_| std::future::pending(),
+            &mut Default::default(), |_| std::future::pending(),
         ));
         assert!(matches!(failed, Err(reason) if reason.contains("超时")));
     }
@@ -1353,6 +1363,7 @@ async fn fetch_raced<F>(
     progress: &AtomicBool,
     stagger: Duration,
     budget: Duration,
+    attempts: &mut [playback_log::Attempt; 2],
     mut get: impl FnMut(bool) -> F,
 ) -> Result<(MediaUpstreamResponse, MediaRoute), String>
 where
@@ -1361,26 +1372,8 @@ where
     let direct = preferred == MediaRoute::Direct;
     let other = if direct { MediaRoute::System } else { MediaRoute::Direct };
     let deadline = tokio::time::Instant::now() + budget;
-    let mut request = |direct| {
-        let upstream = get(direct);
-        async move {
-            let response = tokio::time::timeout_at(deadline, upstream).await
-                .map_err(|_| "媒体请求超时".to_string())??;
-            let status = response.status_code;
-            if matches!(status, 200 | 206) {
-                let valid = if playlist {
-                    valid_playlist(status, &response.body)
-                } else {
-                    valid_segment(status, &response.body)
-                };
-                if !valid {
-                    return Err("媒体内容无效".to_string());
-                }
-            }
-            Ok(response)
-        }
-    };
-    let primary = request(direct);
+    let [preferred_log, alternate_log] = attempts;
+    let primary = preferred_log.run(preferred, playlist, deadline, get(direct));
     tokio::pin!(primary);
     // For segments, a slow but progressing download should not compete with
     // a duplicate of itself. Both routes still share one absolute deadline.
@@ -1395,7 +1388,7 @@ where
         }
     };
 
-    let alternate = request(!direct);
+    let alternate = alternate_log.run(other, playlist, deadline, get(!direct));
     tokio::pin!(alternate);
     let mut second = None;
     while first.is_none() || second.is_none() {
@@ -1425,6 +1418,7 @@ async fn fetch_with_fallback<F>(
     route: MediaRoute,
     playlist: bool,
     progress: &AtomicBool,
+    attempts: &mut [playback_log::Attempt; 2],
     mut get: impl FnMut(bool) -> F,
 ) -> Result<(MediaUpstreamResponse, MediaRoute), String>
 where
@@ -1439,7 +1433,7 @@ where
     let preferred = if route == MediaRoute::Direct { MediaRoute::Direct } else { MediaRoute::System };
     let budget = Duration::from_secs(if playlist { 10 } else { 14 });
     let stagger = Duration::from_millis(if playlist { 1500 } else { 2000 });
-    fetch_raced(preferred, playlist, progress, stagger, budget, get).await
+    fetch_raced(preferred, playlist, progress, stagger, budget, attempts, get).await
 }
 
 // Transient failures can switch TLS stacks without changing the signed URL.
@@ -1475,6 +1469,7 @@ fn is_slow_segment(bytes: u64, elapsed: Duration) -> bool {
 
 struct MediaRequest<'a> {
     target: &'a str,
+    trace: playback_log::Trace,
     network: std::sync::Arc<network::Network>,
     key: (u64, String),
     hint: MediaRoute,
@@ -1495,6 +1490,7 @@ impl<'a> MediaRequest<'a> {
         let tree = parent.unwrap_or_else(|| NEXT_TREE.fetch_add(1, Ordering::Relaxed));
         Some(Self {
             target, network: network::current(), key: (tree, url.origin().ascii_serialization()),
+            trace: playback_log::Trace::parse(query),
             hint, playlist, segment,
         })
     }
@@ -1521,6 +1517,7 @@ impl<'a> MediaRequest<'a> {
 async fn fetch_media(
     request: &MediaRequest<'_>,
     range_header: Option<&str>,
+    attempts: &mut [playback_log::Attempt; 2],
 ) -> Result<(MediaUpstreamResponse, MediaRoute), String> {
     let route = request.route();
     let playlist = request.playlist;
@@ -1529,7 +1526,7 @@ async fn fetch_media(
     let recovery = route != MediaRoute::Default && network.recovery.lock()
         .is_ok_and(|s| s.active(&request.recovery_key(), std::time::Instant::now()));
     let progress = &AtomicBool::new(false);
-    let mut result = fetch_with_fallback(route, playlist, progress, |direct| async move {
+    let mut result = fetch_with_fallback(route, playlist, progress, attempts, |direct| async move {
         let pool = match (direct, recovery) {
             (true, true) => &network.direct_ipv4,
             (true, false) => &network.direct_media,
@@ -1754,19 +1751,21 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_nodelay(true);
     let started = std::time::Instant::now();
+    let mut attempts = Default::default();
     let result = tauri::async_runtime::block_on(async {
         tokio::select! {
-            result = fetch_media(&request, range_header.as_deref()) => result,
+            result = fetch_media(&request, range_header.as_deref(), &mut attempts) => result,
             _ = player_disconnected(&stream) => Err("播放器已关闭".into()),
         }
     });
 
     // Log the host and stage only. Media paths and query parameters can contain signatures.
-    let stage = if request.playlist { "播放列表" } else { "分片或密钥" };
+    let stage = if request.playlist { "播放列表" } else if request.segment { "视频分片" } else { "密钥或资源" };
     let log_media = |outcome: &str| {
         if let Ok(url) = reqwest::Url::parse(&target_url) {
-            append_app_log(&format!("[媒体] {} {stage} {outcome} ({}ms)",
-                url.host_str().unwrap_or("unknown"), started.elapsed().as_millis()));
+            append_app_log(&format!("[媒体] {} {} {stage} {outcome} ({}ms) 网络#{}{}",
+                request.trace.label(), playback_log::domain(url.host_str().unwrap_or("")),
+                started.elapsed().as_millis(), request.network.revision, playback_log::route_summary(&attempts)));
         }
     };
     match result {
@@ -1811,7 +1810,7 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
             if is_m3u8 {
                 if let Some(text) = trimmed_text {
                     log_media(&format!("{route:?} HTTP {}", res.status_code));
-                    let prefix = route.child_prefix(&proxy_base, request.key.0);
+                    let prefix = request.trace.child_prefix(route.child_prefix(&proxy_base, request.key.0));
                     let rewritten = rewrite_m3u8_playlist(text, &res.final_url, &prefix);
                     write_http_response(
                         &mut stream,
@@ -3403,6 +3402,7 @@ fn main() {
             native_fetch_text,
             save_json_file,
             log_webview_result,
+            playback_log::log_playback_event,
             get_local_media_proxy_base,
             check_desktop_update,
             apply_desktop_update,
