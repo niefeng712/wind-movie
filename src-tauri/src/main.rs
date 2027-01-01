@@ -1107,7 +1107,7 @@ mod media_tests {
                     used_recovery: false,
                 }).ok_or_else(|| "offline".to_string()))
             };
-            let mut attempts = Default::default();
+            let mut attempts = std::default::Default::default();
             let (res, selected) = tauri::async_runtime::block_on(
                 fetch_with_fallback(route, playlist, &AtomicBool::new(false), &mut attempts, get),
             ).unwrap();
