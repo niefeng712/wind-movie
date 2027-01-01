@@ -1,9 +1,11 @@
 // 普通视频交给系统按需读取，避免本机 HLS 转发器缓存整个文件。
-export function clientMediaUrl(raw: string, hls: boolean, base: string | null | undefined, playbackRoute?: 'auto' | 'direct'): string {
+export function clientMediaUrl(raw: string, hls: boolean, base: string | null | undefined,
+    playbackRoute?: 'auto' | 'direct', trace?: number | 'speed' | 'sample'): string {
     if (!hls || !/^https?:\/\//i.test(raw)) return raw;
     if (base === undefined) return '';
     if (!base) return raw;
-    return `${base}/media?route=${playbackRoute ?? 'auto'}&playlist=1&url=${encodeURIComponent(raw)}`;
+    const localTag = trace ? `trace=${trace}&` : '';
+    return `${base}/media?route=${playbackRoute ?? 'auto'}&playlist=1&${localTag}url=${encodeURIComponent(raw)}`;
 }
 
 // An explicit episode extension overrides the line's first sample. Query
@@ -31,7 +33,7 @@ export function preferNativeHls(mobile: boolean, support: CanPlayTypeResult): bo
     return mobile && support === 'probably';
 }
 
-function mediaOrigin(details: unknown) {
+export function mediaOrigin(details: unknown) {
     const response = details as { getResponseHeader?: (name: string) => string | null; headers?: Headers } | null;
     try {
         return response?.getResponseHeader?.('X-Wind-Origin') ?? response?.headers?.get('X-Wind-Origin');
@@ -45,7 +47,7 @@ export function isRegionBlocked(details: unknown) {
 }
 
 // Show only the hostname of the failed relay request. Paths and queries can contain signatures.
-function relayMediaHost(details: unknown, base?: string | null) {
+export function relayMediaHost(details: unknown, base?: string | null) {
     if (!base) return;
     try {
         const response = details as { responseURL?: string; url?: string };
@@ -88,6 +90,7 @@ export interface EpisodeSelection {
 
 export interface PlaybackHandoff {
     automatic: boolean;
+    trace?: number;
     failedSourceIds: string[];
     volume: number;
     muted: boolean;

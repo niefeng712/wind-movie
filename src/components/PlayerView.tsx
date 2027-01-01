@@ -7,6 +7,7 @@ import { SourceSwitcher, useSourceChoices } from './SourceSwitcher';
 import { resolveSwitchSourceEpisode, type EpisodeSelection, type PlaybackHandoff, bufferedAhead, refillTarget,
   clientMediaUrl, isRegionBlocked, mediaDiagnostic, preferNativeHls, isHlsMedia, createProgressWatch } from '../services/playback';
 import { createSpeedSampler, type SpeedReading } from '../services/sourceSpeed';
+import { hlsFailure, nextPlaybackTrace, playbackEvent } from '../services/playbackLog';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -36,6 +37,7 @@ import { createVodPrefetch } from '../services/vodPrefetch';
 import { createAdFilterLoader } from '../services/adFilter';
 import {
   refreshEpisodeUrl,
+  logPlaybackEvent,
   getTauriLocalMediaProxyBase,
   isPackagedRuntime,
   isTauriRuntime,
@@ -204,6 +206,14 @@ export function PlayerView({
 
   const [refreshed, setRefreshed] = useState<{ key: string; url: string }>();
   const refreshKey = JSON.stringify([item.id, activeLine?.id, selectedEpisode?.id, selectedEpisode?.url]);
+  const trace = useMemo(() => {
+    if (!isDesktopApp) return;
+    if (initialPreferences?.automatic && initialPreferences.trace && selectedEpisode?.id === initialEpisodeId) {
+      return initialPreferences.trace;
+    }
+    return nextPlaybackTrace();
+  }, [refreshKey, isDesktopApp, initialPreferences, initialEpisodeId]);
+  const awaitingRecovery = useRef(initialPreferences?.trace);
   const recoveryKey = `${refreshKey}:${reloadNonce}`;
   const streamError = failure?.key === recoveryKey ? failure.message : null;
   const setStreamError = (message: string | null) => setFailure(message ? { key: recoveryKey, message } : null);
@@ -255,12 +265,19 @@ export function PlayerView({
   const effectiveUrl = useMemo(() => {
     const raw = activeEpisode?.url || '';
     if (!raw) return '';
-    if (isDesktopApp) return viaRelay ? clientMediaUrl(raw, isHls, localMediaProxyBase, playbackRoute) : raw;
+    if (isDesktopApp) return viaRelay ? clientMediaUrl(raw, isHls, localMediaProxyBase, playbackRoute, trace) : raw;
     if (!packagedApp && useProxyStream && isHls) {
       return `/api/proxy/m3u8?url=${encodeURIComponent(raw)}`;
     }
     return raw;
-  }, [activeEpisode?.url, isHls, isDesktopApp, viaRelay, localMediaProxyBase, playbackRoute, useProxyStream, packagedApp]);
+  }, [activeEpisode?.url, isHls, isDesktopApp, viaRelay, localMediaProxyBase, playbackRoute, useProxyStream, packagedApp, trace]);
+
+  const log = (action: Parameters<typeof playbackEvent>[3], failure?: Parameters<typeof playbackEvent>[4]) => {
+    if (!trace) return;
+    const relay = localMediaProxyBase && effectiveUrl.startsWith(`${localMediaProxyBase}/media?route=`)
+      ? localMediaProxyBase : null;
+    logPlaybackEvent(playbackEvent(trace, activeEpisode?.url || '', relay, action, failure));
+  };
 
   const persistProgress = useCallback(
     (timeOverride?: number, durOverride?: number) => {
@@ -338,12 +355,15 @@ export function PlayerView({
   // True when the second attempt is starting instead of an error.
   const tryRelay = () => {
     if (!isDesktopApp || !isHls || viaRelay || !relayBase.current) return false;
+    log('改用本机中转');
+    awaitingRecovery.current = trace;
     showToast('直接播放失败，改用本机中转重试');
     setIsBuffering(true);
     setRelayKey(refreshKey);
     return true;
   };
   const retryPlayback = () => {
+    awaitingRecovery.current = trace;
     wantsPlayback.current = true;
     setRelayKey('');
     setStreamError(null);
@@ -355,19 +375,35 @@ export function PlayerView({
     previousNetwork.current = networkEpoch;
     refreshAttempt.current = '';
     nativeRetry.current = '';
-    if (!casting && wantsPlayback.current && (streamError || videoRef.current?.error)) retryPlayback();
+    if (!casting && wantsPlayback.current && (streamError || videoRef.current?.error)) {
+      log('网络变化重试');
+      retryPlayback();
+    }
   }, [networkEpoch]);
   const handoff = (automatic: boolean): PlaybackHandoff => ({ automatic,
+    trace: automatic ? trace : undefined,
     failedSourceIds: automatic ? [...new Set([...failures, item.sourceId])] : [],
     volume: videoRef.current?.volume ?? volume, muted: videoRef.current?.muted ?? muted,
     rate: videoRef.current?.playbackRate ?? playbackRate,
   });
+  useEffect(() => {
+    if (!streamError) return;
+    awaitingRecovery.current = undefined;
+    log('当前源播放失败');
+  }, [streamError, recoveryKey]);
+  useEffect(() => {
+    if (streamError && !casting && wantsPlayback.current && !sourceChoices.loading &&
+        !sourceChoices.choices.some(row => row.item && row.selection && !failures.includes(row.sourceId))) {
+      log('无可用同集备用源');
+    }
+  }, [streamError, recoveryKey, sourceChoices.loading, casting]);
   useEffect(() => {
     if (!streamError || casting || !wantsPlayback.current || automaticSwitch.current === recoveryKey) return;
     const next = sourceChoices.choices.find(row => row.item && row.selection &&
       !failures.includes(row.sourceId));
     if (!next?.item || !next.selection) return;
     automaticSwitch.current = recoveryKey;
+    log('自动同集换源');
     const time = videoRef.current?.currentTime || currentTime ||
       (lastPosition.current?.key === refreshKey ? lastPosition.current.time :
         initialEpisodeId === activeEpisode?.id ? initialResumeTime : 0) || 0;
@@ -395,7 +431,7 @@ export function PlayerView({
     const hls = isHlsMedia(episode.url, line?.format);
     if (isDesktopApp && hls && localMediaProxyBase === undefined) return [];
     // Probe the way playback would reach it.
-    const relay = isDesktopApp ? clientMediaUrl(episode.url, hls, localMediaProxyBase, mode) : episode.url;
+    const relay = isDesktopApp ? clientMediaUrl(episode.url, hls, localMediaProxyBase, mode, 'speed') : episode.url;
     const url = mode === 'direct' ? relay : episode.url;
     return [{ id: choice.sourceId, url, hls, fallback: relay !== url ? relay : undefined }];
   }));
@@ -416,7 +452,9 @@ export function PlayerView({
       const video = videoRef.current;
       const playing = !!video && !casting && wantsPlayback.current && !video.paused && !video.ended &&
         !video.seeking && !document.hidden && !streamError;
-      if (stalled(video?.currentTime ?? 0, playing, performance.now()) && !tryRelay()) {
+      if (stalled(video?.currentTime ?? 0, playing, performance.now())) {
+        log('播放停滞', { stage: '播放器', reason: '超时' });
+        if (tryRelay()) return;
         setStreamError('播放长时间无进展，请重试或切换片源。');
         setIsBuffering(false);
       }
@@ -456,6 +494,11 @@ export function PlayerView({
     };
     const onProgress = () => {
       rememberPosition();
+      if (trace && awaitingRecovery.current === trace && !video.paused && !video.seeking &&
+          !video.ended && video.readyState >= 2 && video.currentTime > 0) {
+        awaitingRecovery.current = undefined;
+        log('恢复播放');
+      }
       // Downloading the same damaged fragment again isn't a successful decode.
       if (!video.paused && !video.seeking && video.currentTime >= recoveryPosition + 5) {
         mediaRecoveryAttempts = 0;
@@ -591,7 +634,13 @@ export function PlayerView({
         else video.addEventListener('loadedmetadata', applyInitialSeek, { once: true });
       });
 
+      let lastWarning = -Infinity;
       hls.on(Hls.Events.ERROR, (_evt, data) => {
+        if (trace && !refresh.signal.aborted && (data.fatal || (data.type === Hls.ErrorTypes.NETWORK_ERROR &&
+            /load(error|timeout)/i.test(data.details) && performance.now() - lastWarning > 5000))) {
+          lastWarning = performance.now();
+          log(data.fatal ? '播放请求失败' : '请求异常（非致命）', hlsFailure(data));
+        }
         if (!data.fatal) return;
         if (data.type === Hls.ErrorTypes.NETWORK_ERROR && tryRelay()) return;
         const statusCode = data.response?.code || 0;
@@ -604,17 +653,22 @@ export function PlayerView({
         if (packagedApp && !data.frag && [403, 404, 410].includes(statusCode) &&
             provider && activeLine && activeEpisode && !activeEpisode.generatedName && refreshAttempt.current !== refreshKey) {
           refreshAttempt.current = refreshKey;
+          log('开始刷新地址');
           showToast('正在重新获取本集播放地址');
           const diagnostic = mediaDiagnostic(statusCode, false, localMediaProxyBase ? data.networkDetails : null);
+          let refreshFailed = false;
           void refreshEpisodeUrl(provider, item, activeLine.name, activeEpisode.name, refresh.signal)
-            .catch(() => undefined).then(url => {
+            .catch(() => { refreshFailed = true; return undefined; }).then(url => {
               if (refresh.signal.aborted) return;
               if (url && url !== activeEpisode.url) {
+                log('刷新地址已变化');
+                awaitingRecovery.current = trace;
                 // The failed route belongs to the expired address. Give the new
                 // URL its own direct attempt without resetting episode progress.
                 setRelayKey('');
                 setRefreshed({ key: refreshKey, url });
               } else {
+                log(refreshFailed ? '刷新接口失败' : url ? '刷新地址未变' : '刷新无匹配地址');
                 setStreamError(diagnostic);
                 setIsBuffering(false);
               }
@@ -662,6 +716,8 @@ export function PlayerView({
             // actually issues another manifest GET. Let fatal teardown finish first.
             reconnectTimer = window.setTimeout(() => {
               if (refresh.signal.aborted || hlsRef.current !== hls || castSession.current === refreshKey) return;
+              log('网络重连');
+              awaitingRecovery.current = trace;
               if (manifestParsed) hls.startLoad(video.currentTime);
               else hls.loadSource(effectiveUrl);
             }, 300);
@@ -685,6 +741,8 @@ export function PlayerView({
           if (mediaRecoveryAttempts < 1) {
             mediaRecoveryAttempts += 1;
             recoveryPosition = video.currentTime;
+            log('尝试解码恢复');
+            awaitingRecovery.current = trace;
             showToast('检测到解码异常，正在自动恢复播放');
             hls.recoverMediaError();
           } else {
@@ -701,6 +759,8 @@ export function PlayerView({
     } else {
       const retryNative = () => {
         if (!wantsPlayback.current || castSession.current === refreshKey) return;
+        log('原生视频失败', { stage: '视频',
+          reason: ['未知错误', '中止', '网络异常', '解码异常', '格式不支持'][video.error?.code ?? 0] });
         // Chromium can report a failed first HTTP request as unsupported media
         // because it has not received enough bytes to identify the container.
         const transient = video.error?.code === MediaError.MEDIA_ERR_NETWORK ||
@@ -709,7 +769,10 @@ export function PlayerView({
           nativeRetry.current = refreshKey;
           showToast('网络波动，正在自动重连 (1/1)');
           reconnectTimer = window.setTimeout(() => {
-            if (!refresh.signal.aborted && wantsPlayback.current && castSession.current !== refreshKey) retryPlayback();
+            if (!refresh.signal.aborted && wantsPlayback.current && castSession.current !== refreshKey) {
+              log('网络重连');
+              retryPlayback();
+            }
           }, 500);
           return;
         }
@@ -1310,7 +1373,7 @@ export function PlayerView({
                 <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
                   <button
                     type="button"
-                    onClick={() => { nativeRetry.current = ''; refreshAttempt.current = ''; retryPlayback(); }}
+                    onClick={() => { log('手动重试'); nativeRetry.current = ''; refreshAttempt.current = ''; retryPlayback(); }}
                     className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#f5b742] px-4 py-2 text-xs font-semibold text-[#0a0b0e]"
                   >
                     <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />

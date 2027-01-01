@@ -49,7 +49,7 @@ export async function probePlayback(source: VodSource): Promise<string> {
     const direct = relayOnly ? undefined : await readSample(sample, null, controller.signal);
     if (direct && (direct.ok || !base)) return direct.message;
     const relayed = await readSample(
-      clientMediaUrl(sample, true, base, source.playbackRoute), base, controller.signal);
+      clientMediaUrl(sample, true, base, source.playbackRoute, 'sample'), base, controller.signal);
     if (!direct) return relayed.message;
     return relayed.ok ? '直接播放失败，本机中转可读取样本'
       : `直接播放：${direct.message}；本机中转：${relayed.message}`;

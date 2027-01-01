@@ -124,6 +124,10 @@ pub(crate) struct Attempt {
 }
 
 impl Attempt {
+    pub(crate) fn failed(&self) -> bool {
+        self.failure.is_some()
+    }
+
     // A winner drops the other future. A started but unfinished attempt is
     // neither a timeout nor a second failure.
     pub(crate) async fn run(
@@ -174,7 +178,7 @@ impl Attempt {
 
 pub(crate) fn route_summary(attempts: &[Attempt; 2]) -> String {
     let mut text = String::new();
-    if !attempts.iter().any(|a| a.failure.is_some()) && attempts[1].route.is_none() {
+    if !attempts.iter().any(Attempt::failed) && attempts[1].route.is_none() {
         return text;
     }
     for a in attempts {

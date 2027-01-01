@@ -1780,7 +1780,7 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
                             let next = if is_slow_segment(bytes, started.elapsed()) { route.other() } else { route };
                             request.network.prefer_segment(&request.key, next, started);
                         }
-                        if started.elapsed() >= Duration::from_secs(2) {
+                        if started.elapsed() >= Duration::from_secs(2) || attempts.iter().any(playback_log::Attempt::failed) {
                             log_media(&format!("{route:?} 流式完成 {} KB，首批数据 {first_byte_ms}ms", bytes / 1024));
                         }
                     }
@@ -1831,6 +1831,8 @@ fn handle_media_connection(mut stream: TcpStream, proxy_base: String) {
             };
             if !matches!(res.status_code, 200 | 206) || lower_ct.contains("text/html") {
                 log_media(&format!("{route:?} {origin} HTTP {}", res.status_code));
+            } else if attempts.iter().any(playback_log::Attempt::failed) {
+                log_media(&format!("{route:?} 备用返回 HTTP {}", res.status_code));
             } else if started.elapsed() >= Duration::from_secs(2) {
                 log_media(&format!("{route:?} 慢响应 HTTP {} ({} KB)", res.status_code, res.body.len() / 1024));
             }

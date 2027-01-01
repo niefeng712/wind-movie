@@ -225,6 +225,10 @@ async function invokeNetwork(command: string, args: Record<string, unknown>): Pr
   throw new Error('桌面端原生请求通道未就绪');
 }
 
+export function logPlaybackEvent(event: ReturnType<typeof import('./playbackLog').playbackEvent>) {
+  void invokeNetwork('log_playback_event', { event }).catch(() => {});
+}
+
 export async function tauriOpenExternalUrl(url: string): Promise<void> {
   const w = window as unknown as {
     __TAURI__?: {

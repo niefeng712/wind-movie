@@ -106,7 +106,7 @@ export function SourceManagerView({
   const isDesktopApp = useMemo(() => isTauriRuntime(), []);
 
   // In-app update check state
-  const CURRENT_VERSION = '3.3.6';
+  const CURRENT_VERSION = '3.3.7';
   const [pendingBackup, setPendingBackup] = useState<BackupPayload | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
@@ -1489,7 +1489,7 @@ export function SourceManagerView({
             <div>
               <h2 className="text-sm font-medium text-ink">运行与更新日志</h2>
               <p className="mt-0.5 text-xs text-ink-muted">
-                日志保存在客户端同目录（若目录只读则自动回退到系统临时目录），仅记录域名、通道与耗时，不记录接口密钥。
+                播放失败后点击刷新，按相同的「播放#编号」查看失败原因和重试结果。备用测速与样本检测单独标记。日志保存在客户端同目录，只读时保存到系统临时目录。
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">

@@ -26,7 +26,14 @@
 
 1. 统一 package.json、Cargo.toml、tauri.conf.json 和源管理页的版本号。推送到 main 时自动构建 Windows 和 Android，无需预先创建标签。
 2. 需要手动触发时，在 Actions → Build and Release Multi-Platform → Run workflow 中选择 main。标签留空或填写与 package.json 一致的稳定版标签。仅在需要发布 Apple 平台时启用 `include_apple`。
-3. 发布前先由 GitHub Actions 运行播放、片库、文件导入导出和原生转发回归。所选平台构建成功且必需附件均已上传后，流程会生成 latest.json 并公开 Release。失败时检查 Actions 日志，保留草稿以便重试。v3.3.6 仅发布 Windows 和 Android。
+3. 发布前先由 GitHub Actions 运行播放、片库、文件导入导出和原生转发回归。所选平台构建成功且必需附件均已上传后，流程会生成 latest.json 并公开 Release。失败时检查 Actions 日志，保留草稿以便重试。v3.3.7 仅发布 Windows 和 Android。
+
+## v3.3.7 Windows 播放失败诊断
+
+- 出错后立即进入「源管理 → 运行与更新日志 → 运行日志」，点「刷新」。按相同的 `[播放#编号]` 查看播放器直放、本机中转、刷新地址、自动重试、同集切源和恢复结果。编号仅在本次运行中使用；`[备用测速]` 和 `[样本检测]` 不代表当前影片播放失败。
+- `[媒体]` 行先显示采用的结果，竖线后列出参与请求的各条线路和耗时。`System` 和 `Direct` 代表客户端选用的请求方式，不能证明实际出口。`无可见 HTTP 状态` 表示播放器没有读到状态码。`明确提示:要求国内网络` 仅记录服务端提示，不改变地区判断、地址刷新或换源策略。
+- 页面显示最近 150 行，完整记录见客户端目录下的 `wind-movie.log`，目录只读时回退到系统临时目录。时间为 UTC。反馈时只需提供对应编号的记录。
+- Android 使用原长期签名，版本代码为 3003007。
 
 ## v3.3.6 的单站导入与分类恢复
 

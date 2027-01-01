@@ -1,6 +1,39 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mediaDiagnostic } from '../src/services/playback';
+import { clientMediaUrl, mediaDiagnostic } from '../src/services/playback';
+import { playbackEvent, hlsFailure } from '../src/services/playbackLog';
+
+test('本机编号和测速标记不进入源站地址，日志仅带域名与标准错误', () => {
+    const base = 'http://127.0.0.1:32123';
+    const raw = 'https://video.example/private/index.m3u8?signature=hidden';
+    for (const trace of [31, 'speed', 'sample'] as const) {
+        const local = new URL(clientMediaUrl(raw, true, base, 'auto', trace));
+        assert.equal(local.searchParams.get('trace'), String(trace));
+        assert.equal(local.searchParams.get('url'), raw);
+        assert.equal(clientMediaUrl(raw, true, null, 'auto', trace), raw);
+        const failure = hlsFailure({
+            details: 'keyLoadError', response: { code: 403 },
+            networkDetails: { responseURL: local.href, getResponseHeader: () => 'private-header' },
+        });
+        const event = playbackEvent(31, 'https://fallback.invalid/', base, '播放请求失败', failure);
+        assert.equal(event.host, 'video.example');
+        assert.equal(event.stage, '密钥');
+        assert.equal(event.status, 403);
+        assert.doesNotMatch(JSON.stringify(event), /private|signature|hidden|127\.0|m3u8|https?:/);
+    }
+});
+
+test('WebView 无状态码时保留超时证据，不接受原始错误文本、伪造的中转标记或 IP', () => {
+    const details = { getResponseHeader: () => 'geo-blocked' };
+    const event = playbackEvent(7, 'https://192.0.2.9/a', null, '播放请求失败',
+        hlsFailure({ details: 'manifestLoadTimeOut', networkDetails: details }));
+    assert.equal(event.route, 'WebView');
+    assert.equal(event.reason, '超时');
+    assert.equal(event.status, 0);
+    assert.doesNotMatch(JSON.stringify(event), /192\.0|geo-blocked/);
+    const unknown = hlsFailure({ details: 'raw-secret-error\n[播放#99]' });
+    assert.doesNotMatch(JSON.stringify(unknown), /raw-secret|99/);
+});
 
 test('相同 404 区分本机和上游，仅显示白名单字段', () => {
     const xhr = { getResponseHeader: (key: string) => key === 'X-Wind-Origin' ? 'local' : null };
